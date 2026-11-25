@@ -85,10 +85,11 @@ static int runtime_module_startup(sapi_module_struct *sapi) {
     return php_module_startup(sapi, typephp_runtime_module);
 }
 
-extern "C" int typephp_runtime_start(typephp_module_getter get_module,
-                                     typephp_module_pre_shutdown pre_shutdown,
-                                     int argc,
-                                     char **argv) {
+extern "C" int typephp_runtime_start_with_entry(typephp_module_getter get_module,
+                                                typephp_module_pre_shutdown pre_shutdown,
+                                                typephp_module_entrypoint entrypoint,
+                                                int argc,
+                                                char **argv) {
     if (typephp_runtime_started) {
         return 0;
     }
@@ -130,6 +131,9 @@ extern "C" int typephp_runtime_start(typephp_module_getter get_module,
                 rc = 255;
                 zend_error(E_ERROR, "Failed to initialize request for module [%s]", typephp_runtime_module->name);
             }
+            if (entrypoint) {
+                entrypoint();
+            }
         } catch (zend_object *e) {
             if (!zend_is_graceful_exit(e)) {
                 CG(unclean_shutdown) = 1;
@@ -140,6 +144,14 @@ extern "C" int typephp_runtime_start(typephp_module_getter get_module,
     }
     zend_end_try();
     return rc != 0 ? rc : EG(exit_status);
+}
+
+// Preserve the ABI used by previously generated application entry files.
+extern "C" int typephp_runtime_start(typephp_module_getter get_module,
+                                     typephp_module_pre_shutdown pre_shutdown,
+                                     int argc,
+                                     char **argv) {
+    return typephp_runtime_start_with_entry(get_module, pre_shutdown, nullptr, argc, argv);
 }
 
 extern "C" void typephp_runtime_stop(void) {

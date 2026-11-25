@@ -10,13 +10,22 @@
 
 TYPEPHP_EMBED_GET_MODULE_FUNCTION(TYPEPHP_PROJECT_NAME);
 TYPEPHP_EMBED_PRE_SHUTDOWN_FUNCTION(TYPEPHP_PROJECT_NAME);
+#ifdef TYPEPHP_PROJECT_SEPARATE_ENTRY
+TYPEPHP_EMBED_RUN_MAIN_FUNCTION(TYPEPHP_PROJECT_NAME);
+#endif
 
 TYPEPHP_RUNTIME_INIT_FUNCTION(TYPEPHP_PROJECT_NAME) {
+#ifdef TYPEPHP_PROJECT_SEPARATE_ENTRY
+    return typephp_runtime_start_with_entry(TYPEPHP_EMBED_GET_MODULE(TYPEPHP_PROJECT_NAME),
+                                            TYPEPHP_EMBED_PRE_SHUTDOWN(TYPEPHP_PROJECT_NAME),
+                                            TYPEPHP_EMBED_RUN_MAIN(TYPEPHP_PROJECT_NAME),
+                                            argc,
+                                            argv);
+#else
+    // Existing compiler binaries still generate application entry in RINIT.
     return typephp_runtime_start(
-        TYPEPHP_EMBED_GET_MODULE(TYPEPHP_PROJECT_NAME),
-        TYPEPHP_EMBED_PRE_SHUTDOWN(TYPEPHP_PROJECT_NAME),
-        argc,
-        argv);
+        TYPEPHP_EMBED_GET_MODULE(TYPEPHP_PROJECT_NAME), TYPEPHP_EMBED_PRE_SHUTDOWN(TYPEPHP_PROJECT_NAME), argc, argv);
+#endif
 }
 
 TYPEPHP_RUNTIME_SHUTDOWN_FUNCTION(TYPEPHP_PROJECT_NAME) {
