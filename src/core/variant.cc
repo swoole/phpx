@@ -35,6 +35,17 @@ Variant::Variant(const Reference *ref) {
     addRef();
 }
 
+static void assignTypedReference(zend_reference *reference, const zval *source) {
+    // Direct TypePHP calls in Nano can run without a Zend execute frame.
+    // In that case use TypePHP's strict types policy.
+    const bool strict = !EG(current_execute_data) || ZEND_ARG_USES_STRICT_TYPES();
+    zval value;
+    zval_copy(&value, source);
+    if (UNEXPECTED(zend_try_assign_typed_ref_ex(reference, &value, strict) == FAILURE)) {
+        throwErrorIfOccurred();
+    }
+}
+
 void Variant::copyFrom(const zval *src) {
     if (UNEXPECTED(isByteOfStr())) {
         if (!zval_is_string(src) || Z_STRLEN_P(src) != 1) {
@@ -44,11 +55,7 @@ void Variant::copyFrom(const zval *src) {
         }
     } else {
         if (UNEXPECTED(isReference() && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(ptr())))) {
-            zval value;
-            zval_copy(&value, src);
-            if (UNEXPECTED(zend_try_assign_typed_ref(Z_REF_P(ptr()), &value) == FAILURE)) {
-                throwErrorIfOccurred();
-            }
+            assignTypedReference(Z_REF_P(ptr()), src);
             return;
         }
         auto zv = unwrap_ptr();
@@ -1195,24 +1202,90 @@ Reference Variant::itemRef(const Variant &key) {
     }
 }
 
+static Variant readPropertyForUpdate(zend_object *object,
+                                     zend_string *name,
+                                     const zend_class_entry *scope) {
+    zval rv;
+    zval *member;
+    {
+        // BP_VAR_RW lets overloaded properties return a writable reference.
+        FakeScopeGuard guard{const_cast<zend_class_entry *>(scope)};
+        member = object->handlers->read_property(object, name, BP_VAR_RW, nullptr, &rv);
+    }
+    throwErrorIfOccurred();
+
+    if (zval_is_null(member)) {
+        {
+            FakeScopeGuard guard{const_cast<zend_class_entry *>(scope)};
+            member = object->handlers->write_property(object, name, undef(), nullptr);
+        }
+        throwErrorIfOccurred();
+        if (member == undef()) {
+            throwError("Dynamic property `%s` assignment is not supported", ZSTR_VAL(name));
+        }
+    }
+
+    if (member == &rv) {
+        return Variant{member, Ctor::Move};
+    }
+    return Variant{member, zval_wrap(member)};
+}
+
 Reference Variant::attrRef(const String &prop_name) {
-    auto member = attr(prop_name, AttrMode::Update);
+    return referenceFromProperty(attr(prop_name, AttrMode::Update));
+}
+
+Reference Variant::attrRef(const String &prop_name, const zend_class_entry *scope) {
+    if (UNEXPECTED(!isObject())) {
+        throwError("Attempt to read property `%s` on %s", prop_name.toCString(), typeStr());
+        return {};
+    }
+    return referenceFromProperty(readPropertyForUpdate(object(), prop_name.str(), scope));
+}
+
+static Reference referencePropertySlot(zval *slot, zend_property_info *info) {
+    if (!Z_ISREF_P(slot)) {
+        ZVAL_MAKE_REF(slot);
+        if (info && ZEND_TYPE_IS_SET(info->type)) {
+            ZEND_REF_ADD_TYPE_SOURCE(Z_REF_P(slot), info);
+        }
+    }
+    return Reference(slot);
+}
+
+Reference Variant::attrRef(uintptr_t offset, const char *name, const zend_class_entry *scope) {
+    if (EXPECTED(isObject() && IS_VALID_PROPERTY_OFFSET(offset))) {
+        auto *obj = object();
+        auto *ce = obj->ce;
+        const auto index = OBJ_PROP_TO_NUM(offset);
+        if (EXPECTED(obj->handlers->read_property == zend_std_read_property
+                     && !zend_object_is_lazy(obj)
+                     && index < static_cast<uintptr_t>(ce->default_properties_count))) {
+            auto *slot = OBJ_PROP_NUM(obj, index);
+            auto *info = ce->properties_info_table[index];
+            if (EXPECTED(info && info->offset == offset && !info->hooks
+                         && !(info->flags & (ZEND_ACC_READONLY | ZEND_ACC_PPP_SET_MASK))
+                         && !Z_ISUNDEF_P(slot))) {
+                return referencePropertySlot(slot, info);
+            }
+        }
+    }
+    return attrRef(String(name), scope);
+}
+
+Reference Variant::referenceFromProperty(Variant member) {
     if (zval_is_ref(member.const_ptr())) {
         return Reference(member.const_ptr());
     } else if (!member.isIndirect()) {
         return {};
     }
 
-    auto ref = member.toReference();
-    auto obj = object();
-    auto slot = member.direct_ptr();
+    auto *obj = object();
+    auto *slot = member.direct_ptr();
     if (slot >= obj->properties_table && slot < obj->properties_table + obj->ce->default_properties_count) {
-        auto prop_info = zend_get_property_info_for_slot(obj, slot);
-        if (prop_info && ZEND_TYPE_IS_SET(prop_info->type)) {
-            ZEND_REF_ADD_TYPE_SOURCE(ref.reference(), prop_info);
-        }
+        return referencePropertySlot(slot, zend_get_property_info_for_slot(obj, slot));
     }
-    return ref;
+    return member.toReference();
 }
 
 Variant Variant::attr(const String &name, AttrMode mode) const {
@@ -1220,42 +1293,18 @@ Variant Variant::attr(const String &name, AttrMode mode) const {
         throwError("Attempt to read property `%s` on %s", name.toCString(), typeStr());
         return {};
     }
-
-    auto prop_name = name.str();
-    zval rv;
-    zval *member_p;
     if (mode == AttrMode::Update) {
-        // zend_read_property_ex() only exposes BP_VAR_R and BP_VAR_IS. Indirect
-        // modification must use BP_VAR_RW so overloaded properties invoke
-        // __get() directly and can return a writable reference.
-        do {
-            FakeScopeGuard fake_scope_guard{ce()};
-            member_p = object()->handlers->read_property(object(), prop_name, BP_VAR_RW, nullptr, &rv);
-        } while (0);
-    } else {
-        // BP_VAR_IS is needed by empty() and by intermediate property reads in
-        // an isset() chain. A final isset() uses has_property() instead.
-        member_p = zend_read_property_ex(ce(), object(), prop_name, mode == AttrMode::Isset, &rv);
+        return readPropertyForUpdate(object(), name.str(), ce());
     }
+
+    // BP_VAR_IS is needed by empty() and intermediate reads in an isset() chain.
+    zval rv;
+    auto member = zend_read_property_ex(ce(), object(), name.str(), mode == AttrMode::Isset, &rv);
     throwErrorIfOccurred();
-
-    if (zval_is_null(member_p) && mode == AttrMode::Update) {
-        do {
-            FakeScopeGuard fake_scope_guard{ce()};
-            member_p = object()->handlers->write_property(object(), prop_name, undef(), NULL);
-        } while (0);
-        throwErrorIfOccurred();
-
-        if (member_p == undef()) {
-            throwError("Dynamic property `%s` assignment is not supported", ZSTR_VAL(prop_name));
-        }
+    if (member == &rv) {
+        return Variant{member, Ctor::Move};
     }
-
-    if (member_p == &rv) {
-        return Variant{member_p, Ctor::Move};
-    } else {
-        return Variant{member_p, zval_wrap(member_p)};
-    }
+    return Variant{member, zval_wrap(member)};
 }
 
 Variant Variant::newItem() {
@@ -1415,11 +1464,7 @@ Reference &Reference::operator=(const Variant &v) {
                 destroy();
                 zval_copy(ptr(), v.direct_ptr());
             } else if (UNEXPECTED(ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(ptr())))) {
-                zval value;
-                zval_copy(&value, v.direct_ptr());
-                if (UNEXPECTED(zend_try_assign_typed_ref(Z_REF_P(ptr()), &value) == FAILURE)) {
-                    throwErrorIfOccurred();
-                }
+                assignTypedReference(Z_REF_P(ptr()), v.direct_ptr());
             } else {
                 zval *target = refval();
                 zval old = *target;

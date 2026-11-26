@@ -1517,6 +1517,10 @@ class Variant {
     Reference itemRef(const Variant &key);
     Variant newItem();
     Reference attrRef(const String &name);
+    // Use the calling PHP code's visibility scope when acquiring a reference.
+    Reference attrRef(const String &name, const zend_class_entry *scope);
+    // Use a proven declared slot. The name and scope are for the Zend fallback.
+    Reference attrRef(uintptr_t offset, const char *name, const zend_class_entry *scope);
     Variant attr(const char *name, AttrMode mode = AttrMode::Get) const;
     Variant attr(const String &name, AttrMode mode = AttrMode::Get) const;
     Variant attr(const Variant &name, AttrMode mode = AttrMode::Get) const;
@@ -1562,6 +1566,8 @@ class Variant {
     bool operator>=(const Variant &v) const;
 
   private:
+    Reference referenceFromProperty(Variant member);
+
     template <detail::CompareRelation Relation>
     bool comparePrimitiveFallback(const Variant &right) const {
         if constexpr (Relation == detail::CompareRelation::Less) {
