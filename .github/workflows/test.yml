@@ -12,7 +12,9 @@ jobs:
         arch: [ x64, arm64 ]
         include:
           - arch: x64
-            runner: ubuntu-latest
+            # Keep coverage on the validated GCC/gcov 13 + lcov 2.0 toolchain.
+            # Ubuntu 26.04 reports conflicting GTest function end lines.
+            runner: ubuntu-24.04
             coverage: "ON"
           - arch: arm64
             runner: ubuntu-24.04-arm
