@@ -113,6 +113,12 @@ extern "C" int typephp_runtime_start_with_entry(typephp_module_getter get_module
     }
     // Even a failed application entry must shut down the active PHP request.
     typephp_runtime_started = true;
+    // PHP can finish embed startup after rejecting this module's dependencies.
+    // Zend has already reported that failure and removed the module; its
+    // request initializer and compiled entry must never run in that state.
+    if (!typephp_runtime_module->module_started) {
+        return 255;
+    }
     defer_main_request = false;
     typephp_opcode_table_install();
 
