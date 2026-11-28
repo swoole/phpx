@@ -2,6 +2,7 @@
 
 #include <phpx.h>
 #include <phpx_helper.h>
+#include <typephp_resolved_call.h>
 
 #include <zend_attributes.h>
 #include <cstddef>
