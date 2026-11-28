@@ -220,7 +220,16 @@ php::Var typephp_fiber_suspend(const php::Var &value, bool *closed) {
     if (UNEXPECTED(EG(active_fiber) == nullptr || (fiber->flags & ZEND_FIBER_FLAG_DESTROYED))) {
         zval_ptr_dtor(&retval);
         if (EG(exception) != nullptr) {
-            php::throwErrorIfOccurred();
+            // Zend destroys a suspended Fiber by injecting GracefulExit,
+            // which is not Throwable. Statement-level yield callers use the
+            // closed flag to leave through their lowered finally cleanup;
+            // rethrowing this sentinel would bypass that cleanup entirely.
+            if (closed != nullptr && (fiber->flags & ZEND_FIBER_FLAG_DESTROYED) &&
+                zend_is_graceful_exit(EG(exception))) {
+                zend_clear_exception();
+            } else {
+                php::throwErrorIfOccurred();
+            }
         }
         if (closed != nullptr) {
             *closed = true;
