@@ -595,6 +595,24 @@ php::Variant typephp_read_property_scoped(const php::Variant &object,
     return php::Variant{member_p, php::zval_wrap(member_p)};
 }
 
+php::Int typephp_read_integer_property(const php::Variant &object, uint32_t offset,
+                               zend_class_entry *expected, const php::String &name,
+                               zend_class_entry *scope) {
+    // Exact standard-layout receivers cannot add an overriding getter. An
+    // uninitialized/retyped slot or a runtime subclass still goes through
+    // Zend's checked read, preserving hooks, errors and lexical visibility.
+    if (EXPECTED(object.isObject() && object.ce() == expected
+        && object.object()->handlers->read_property == zend_std_read_property
+        && !(OBJ_EXTRA_FLAGS(object.object()) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)))) {
+        zval *value = OBJ_PROP(object.object(), offset);
+        ZVAL_DEREF(value);
+        if (EXPECTED(Z_TYPE_P(value) == IS_LONG)) {
+            return Z_LVAL_P(value);
+        }
+    }
+    return php::toInt(typephp_read_property_scoped(object, name, scope, php::AttrMode::Get));
+}
+
 php::Variant typephp_read_property_cached(const php::Variant &object,
                                           const php::String &member,
                                           php::AttrMode mode,

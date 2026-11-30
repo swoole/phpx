@@ -1313,6 +1313,13 @@ PHPX_API php::Variant typephp_read_property_scoped(const php::Variant &object,
                                                    zend_class_entry *scope,
                                                    php::AttrMode mode);
 
+/** Read a declared integer value, falling back to Zend for subclasses, hooks and lazy objects. */
+PHPX_API php::Int typephp_read_integer_property(const php::Variant &object,
+                                                uint32_t offset,
+                                                zend_class_entry *expected,
+                                                const php::String &name,
+                                                zend_class_entry *scope);
+
 /**
  * Read a statically named property through its normal object handler while
  * supplying one request-local cache entry dedicated to this read site.
