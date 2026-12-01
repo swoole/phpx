@@ -2351,6 +2351,15 @@ class Array : public Variant {
     // PHP's ordinary array writes dereference the source zval. The lower-level
     // set()/append() APIs deliberately preserve references for explicit =& use.
     void setValue(const Variant &key, const Variant &v);
+    // Ordinary integer assignment updates existing references and validates
+    // typed property references; set() instead replaces the bucket itself.
+    void assignInteger(Int key, Int value);
+    void assignInteger(const String &key, Int value);
+    // Presence rejects null/undefined and optionally captures an owned value.
+    bool issetValue(Int key) const;
+    bool issetValue(const String &key) const;
+    bool issetValue(Int key, Variant &result) const;
+    bool issetValue(const String &key, Variant &result) const;
     template <typename T, enable_if_integral_non_bool<T> = 0>
     void appendValue(T value) {
         zval *target = unwrap_ptr();

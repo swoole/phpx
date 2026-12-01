@@ -16,6 +16,10 @@
 
 #include "phpx.h"
 
+BEGIN_EXTERN_C()
+#include "zend_execute.h"
+END_EXTERN_C()
+
 #include "slice.h"
 
 #include "zend_closures.h"
@@ -265,6 +269,77 @@ void Array::set(zend_ulong i, const Variant &v) {
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
     updateFreshIntKey(Z_ARRVAL_P(zarr), i, v);
+}
+
+// Use Zend's assignment primitive so references into typed properties retain
+// their type sources, and install the new value before releasing an old value
+// whose destructor can reenter PHP and replace the array.
+static void assignIntegerSlot(zval *slot, Int value) {
+    zval replacement;
+    ZVAL_LONG(&replacement, value);
+    const auto *execute_data = EG(current_execute_data);
+    // Assignment follows the executing function's policy, rather than the
+    // policy of its caller used for argument coercion.
+    const bool strict = execute_data == nullptr || execute_data->func == nullptr
+        || ZEND_CALL_USES_STRICT_TYPES(execute_data);
+    zend_assign_to_variable(slot, &replacement, IS_TMP_VAR, strict);
+    throwErrorIfOccurred();
+}
+
+void Array::assignInteger(Int key, Int value) {
+    zval *root = unwrap_ptr();
+    SEPARATE_ARRAY(root);
+    zval *slot;
+    ZEND_HASH_INDEX_LOOKUP(Z_ARRVAL_P(root), static_cast<zend_ulong>(key), slot);
+    assignIntegerSlot(slot, value);
+}
+
+void Array::assignInteger(const String &key, Int value) {
+    zval *root = unwrap_ptr();
+    SEPARATE_ARRAY(root);
+    zend_ulong index;
+    zval *slot;
+    if (ZEND_HANDLE_NUMERIC(key.str(), index)) {
+        ZEND_HASH_INDEX_LOOKUP(Z_ARRVAL_P(root), index, slot);
+    } else {
+        slot = zend_hash_lookup(Z_ARRVAL_P(root), key.str());
+    }
+    assignIntegerSlot(slot, value);
+}
+
+static bool arrayValueIsset(zval *value) {
+    if (value == nullptr) {
+        return false;
+    }
+    ZVAL_DEREF(value);
+    return Z_TYPE_P(value) != IS_NULL && Z_TYPE_P(value) != IS_UNDEF;
+}
+
+static bool captureArrayPresence(zval *value, Variant &result) {
+    // Compute presence before overwriting result: releasing its old value may
+    // reenter PHP and invalidate the source bucket. copyFrom() copies the
+    // fetched value before releasing the destination's old value.
+    const bool present = arrayValueIsset(value);
+    zval missing;
+    ZVAL_NULL(&missing);
+    result = present ? value : &missing;
+    return present;
+}
+
+bool Array::issetValue(Int key) const {
+    return arrayValueIsset(zend_hash_index_find(array(), static_cast<zend_ulong>(key)));
+}
+
+bool Array::issetValue(const String &key) const {
+    return arrayValueIsset(zend_symtable_find(array(), key.str()));
+}
+
+bool Array::issetValue(Int key, Variant &result) const {
+    return captureArrayPresence(zend_hash_index_find(array(), static_cast<zend_ulong>(key)), result);
+}
+
+bool Array::issetValue(const String &key, Variant &result) const {
+    return captureArrayPresence(zend_symtable_find(array(), key.str()), result);
 }
 
 void Array::setValue(const Variant &key, const Variant &v) {
