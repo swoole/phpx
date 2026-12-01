@@ -291,10 +291,14 @@ String dirname(const String &path, int levels) {
     buf[len] = '\0';
     size_t new_len = len;
     for (int i = 0; i < levels; i++) {
+        const size_t previous_len = new_len;
         new_len = php_dirname(buf, new_len);
         if (new_len == 0) {
             efree(buf);
             return String(".", 1);
+        }
+        if (new_len >= previous_len) {
+            break;
         }
     }
     String result(buf, new_len);

@@ -345,6 +345,25 @@ TEST(std_array, array_keys) {
     ASSERT_TRUE(fn::array_keys(Array{}).empty());
 }
 
+TEST(std_array, array_keys_are_packed_with_mixed_keys_and_holes) {
+    for (const char *source : {
+             "return ['first' => 1, -7 => 2, 'last' => 3];",
+             "$a = [1, 2, 3, 4]; unset($a[0], $a[2]); return $a;",
+             "$a = ['keep' => 1, 'remove' => 2, 90 => 3]; unset($a['remove']); return $a;",
+             "return [\"binary\\0key\" => 1, 4 => 2];",
+         }) {
+        SCOPED_TRACE(source);
+        Array input = eval(source);
+        auto expected = call("array_keys", {input});
+        auto result = fn::array_keys(input);
+        ASSERT_TRUE(HT_IS_PACKED(result.array()));
+        ASSERT_TRUE(HT_IS_WITHOUT_HOLES(result.array()));
+        ASSERT_TRUE(result.same(expected));
+        input.unset();
+        ASSERT_TRUE(result.same(expected));
+    }
+}
+
 TEST(std_array, array_values) {
     Array a;
     a.set(String("x"), 1);
@@ -383,6 +402,27 @@ TEST(std_array, array_key_first_last) {
     numeric.set(9, "last");
     ASSERT_EQ(fn::array_key_first(numeric).toInt(), 4);
     ASSERT_EQ(fn::array_key_last(numeric).toInt(), 9);
+}
+
+TEST(std_array, array_key_last_preserves_order_pointer_and_key_lifetime) {
+    for (const char *source : {
+             "$a = [1, 2, 3, 4]; unset($a[1], $a[3]); return $a;",
+             "$a = [100 => 1, -7 => 2, 'removed' => 3]; unset($a['removed']); return $a;",
+             "return [100 => 1, 'first' => 2, \"binary\\0last\" => 3];",
+             "return [];",
+         }) {
+        SCOPED_TRACE(source);
+        Array input = eval(source);
+        SEPARATE_ARRAY(input.unwrap_ptr());
+        zend_hash_internal_pointer_end(input.array());
+        const auto pointer = input.array()->nInternalPointer;
+        auto expected = call("array_key_last", {input});
+        auto result = fn::array_key_last(input);
+        ASSERT_EQ(input.array()->nInternalPointer, pointer);
+        ASSERT_TRUE(result.same(expected));
+        input.unset();
+        ASSERT_TRUE(result.same(expected));
+    }
 }
 
 TEST(std_array, array_merge) {

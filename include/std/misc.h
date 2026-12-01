@@ -128,13 +128,10 @@ inline String serialize(const Variant &value) {
     php_serialize_data_t data = php_var_serialize_init();
     php_var_serialize(&buf, const_cast<zval *>(value.unwrap_ptr()), &data);
     php_var_serialize_destroy(data);
-    smart_str_0(&buf);
     if (!buf.s) {
         return String();
     }
-    String result(ZSTR_VAL(buf.s), ZSTR_LEN(buf.s));
-    smart_str_free(&buf);
-    return result;
+    return String(smart_str_extract(&buf), Ctor::Move);
 }
 
 // ========================

@@ -128,9 +128,9 @@ Array array_keys(const Array &array) {
     }
 
     Array result(static_cast<size_t>(elem_count));
+    zend_hash_real_init_packed(result.array());
 
     if (HT_IS_PACKED(arrval) && HT_IS_WITHOUT_HOLES(arrval)) {
-        zend_hash_real_init_packed(result.array());
         ZEND_HASH_FILL_PACKED(result.array()) {
             for (zend_ulong i = 0; i < elem_count; i++) {
                 ZEND_HASH_FILL_SET_LONG(static_cast<zend_long>(i));
@@ -139,21 +139,20 @@ Array array_keys(const Array &array) {
         }
         ZEND_HASH_FILL_END();
     } else {
-        zend_hash_real_init_mixed(result.array());
         zend_ulong num_idx;
         zend_string *str_idx;
-        ZEND_HASH_FOREACH_KEY(arrval, num_idx, str_idx) {
-            if (str_idx) {
-                zval zv;
-                ZVAL_STR_COPY(&zv, str_idx);
-                zend_hash_next_index_insert_new(result.array(), &zv);
-            } else {
-                zval zv;
-                ZVAL_LONG(&zv, static_cast<zend_long>(num_idx));
-                zend_hash_next_index_insert_new(result.array(), &zv);
+        ZEND_HASH_FILL_PACKED(result.array()) {
+            ZEND_HASH_FOREACH_KEY(arrval, num_idx, str_idx) {
+                if (str_idx) {
+                    ZEND_HASH_FILL_SET_STR_COPY(str_idx);
+                } else {
+                    ZEND_HASH_FILL_SET_LONG(static_cast<zend_long>(num_idx));
+                }
+                ZEND_HASH_FILL_NEXT();
             }
+            ZEND_HASH_FOREACH_END();
         }
-        ZEND_HASH_FOREACH_END();
+        ZEND_HASH_FILL_END();
     }
 
     return result;
@@ -372,21 +371,18 @@ Variant array_key_last(const Array &array) {
         return Variant(nullptr);
     }
 
-    zend_ulong last_num = 0;
-    zend_string *last_str = nullptr;
     zend_ulong num_idx;
     zend_string *str_idx;
 
-    ZEND_HASH_FOREACH_KEY(ht, num_idx, str_idx) {
-        last_num = num_idx;
-        last_str = str_idx;
+    ZEND_HASH_REVERSE_FOREACH_KEY(ht, num_idx, str_idx) {
+        if (str_idx) {
+            return Variant(str_idx, Ctor::Copy);
+        }
+        return Variant(static_cast<Int>(num_idx));
     }
     ZEND_HASH_FOREACH_END();
 
-    if (last_str) {
-        return Variant(String(last_str));
-    }
-    return Variant(static_cast<Int>(last_num));
+    return Variant(nullptr);
 }
 
 // ========================

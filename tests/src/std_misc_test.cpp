@@ -284,6 +284,28 @@ TEST(std_misc, serialize_unserialize) {
     ASSERT_EQ(unser.length(), 3);
 }
 
+TEST(std_misc, serialize_owns_binary_and_large_results) {
+    for (const char *source : {
+             "return \"before\\0after\";",
+             "return str_repeat('payload', 150000);",
+             "$value = ['nested' => 42]; return [&$value, &$value];",
+             "return (object) ['value' => \"binary\\0value\"];",
+         }) {
+        SCOPED_TRACE(source);
+        Variant input = eval(source);
+        auto expected = call("serialize", {input});
+        auto member_result = input.serialize();
+        auto standard_result = fn::serialize(input);
+        input.unset();
+        ASSERT_TRUE(member_result.same(expected));
+        ASSERT_TRUE(standard_result.same(expected));
+        ASSERT_EQ(member_result.getRefCount(), 1);
+        ASSERT_EQ(standard_result.getRefCount(), 1);
+        ASSERT_EQ(Z_STRVAL_P(member_result.ptr())[member_result.length()], '\0');
+        ASSERT_EQ(standard_result.data()[standard_result.length()], '\0');
+    }
+}
+
 // ========================
 // print_r
 // ========================

@@ -702,9 +702,7 @@ Variant Variant::serialize() {
         return {};
     }
 
-    Variant retval(serialized_data.s->val, serialized_data.s->len);
-    smart_str_free(&serialized_data);
-    return retval;
+    return Variant(smart_str_extract(&serialized_data), Ctor::Move);
 }
 
 Variant &Variant::operator++() {

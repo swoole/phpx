@@ -583,3 +583,14 @@ TEST(std_string, dirname_invalid_levels) {
         }
     }
 }
+
+TEST(std_string, dirname_stable_results_match_php_at_large_levels) {
+    for (const char *path : {"", "/", "////", ".", "..", "a", "a/b/c/", "/a/b/c", "C:", "C:.", "C:/a/b"}) {
+        SCOPED_TRACE(path);
+        for (int levels : {1, 2, 5, std::numeric_limits<int>::max()}) {
+            SCOPED_TRACE(levels);
+            auto expected = call("dirname", {path, levels});
+            ASSERT_TRUE(fn::dirname(path, levels).same(expected));
+        }
+    }
+}
