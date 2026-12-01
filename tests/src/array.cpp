@@ -177,6 +177,62 @@ TEST(array, append_self_creates_value_snapshot) {
     ASSERT_EQ(snapshot.get(0).toInt(), 1);
 }
 
+TEST(array, append_failure_releases_the_copied_value) {
+    Array original;
+    original.set(ZEND_LONG_MAX, "occupied");
+    Array array = original;
+    Variant value = newObject("stdClass");
+    const auto refcount = value.getRefCount();
+
+    try_call([&]() { array.append(value); },
+             "Cannot add element to the array as the next element is already occupied");
+
+    EXPECT_EQ(value.getRefCount(), refcount);
+    EXPECT_EQ(array.count(), 1);
+    EXPECT_STREQ(array.get(ZEND_LONG_MAX).toCString(), "occupied");
+    EXPECT_EQ(original.count(), 1);
+    EXPECT_STREQ(original.get(ZEND_LONG_MAX).toCString(), "occupied");
+}
+
+TEST(array, append_failure_destroys_the_moved_value) {
+    Array array;
+    array.set(ZEND_LONG_MAX, "occupied");
+    eval("$GLOBALS['phpx_failed_append_destructed'] = 0;");
+    Variant value = eval(R"(
+        return new class {
+            public function __destruct() { ++$GLOBALS['phpx_failed_append_destructed']; }
+        };
+    )");
+
+    try_call([&]() { array.append(std::move(value)); },
+             "Cannot add element to the array as the next element is already occupied");
+
+    EXPECT_TRUE(value.isUndef());
+    EXPECT_EQ(global("phpx_failed_append_destructed").toInt(), 1);
+    EXPECT_EQ(array.count(), 1);
+    EXPECT_STREQ(array.get(ZEND_LONG_MAX).toCString(), "occupied");
+    eval("unset($GLOBALS['phpx_failed_append_destructed']);");
+}
+
+TEST(array, append_failure_releases_an_indirect_source) {
+    Array array;
+    Variant value = newObject("stdClass");
+    array.set(0, value);
+    array.set(ZEND_LONG_MAX, "occupied");
+    Variant source = array.item(0);
+    ASSERT_TRUE(source.isIndirect());
+    const auto refcount = value.getRefCount();
+
+    try_call([&]() { array.append(std::move(source)); },
+             "Cannot add element to the array as the next element is already occupied");
+
+    EXPECT_TRUE(source.isUndef());
+    EXPECT_EQ(value.getRefCount(), refcount);
+    EXPECT_EQ(array.count(), 2);
+    EXPECT_TRUE(array.get(0).equals(value, true));
+    EXPECT_STREQ(array.get(ZEND_LONG_MAX).toCString(), "occupied");
+}
+
 TEST(array, value_writes_dereference_source_references) {
     Variant source = 1;
     Reference reference = source.toReference();

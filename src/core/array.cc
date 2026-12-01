@@ -401,12 +401,15 @@ void Array::appendValue(Variant &&v) {
 }
 
 void Array::append(const Variant &v) {
-    zval copied;
-    zval_copy(&copied, v.direct_ptr());
+    Variant copied(v.direct_ptr(), Ctor::CopyRef);
 
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
-    add_next_index_zval(zarr, &copied);
+    if (UNEXPECTED(add_next_index_zval(zarr, copied.ptr()) == FAILURE)) {
+        throwError("Cannot add element to the array as the next element is already occupied");
+        return;
+    }
+    ZVAL_UNDEF(copied.ptr());
 }
 
 void Array::append(Variant &&v) {
@@ -419,12 +422,14 @@ void Array::append(Variant &&v) {
     // bucket or object property. The move constructor materializes such values
     // before structural array mutation can invalidate the borrowed address.
     Variant owned(std::move(v));
-    zval moved;
-    owned.moveTo(&moved);
 
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
-    add_next_index_zval(zarr, &moved);
+    if (UNEXPECTED(add_next_index_zval(zarr, owned.ptr()) == FAILURE)) {
+        throwError("Cannot add element to the array as the next element is already occupied");
+        return;
+    }
+    ZVAL_UNDEF(owned.ptr());
 }
 
 Variant Array::get(const Variant &key) const {
