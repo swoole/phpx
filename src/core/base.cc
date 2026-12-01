@@ -65,7 +65,7 @@ void echo(Int val) {
 }
 
 void echo(Float val) {
-    echo("%f", val);
+    echo(Variant(val));
 }
 
 String concat(const Variant &a, const Variant &b) {

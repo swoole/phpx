@@ -1,6 +1,7 @@
 #include "phpx_test.h"
 #include "phpx_func.h"
 
+#include <limits>
 #include <type_traits>
 
 using namespace php;
@@ -113,6 +114,57 @@ TEST(base, echo) {
     echo("\n");
     echo(3.1415926);
     echo("\n");
+}
+
+TEST(base, echo_float_matches_php) {
+    Variant native_echo = eval("return static function (float $value): void { echo $value; };");
+    const Float values[] = {0.0,
+                            -0.0,
+                            1.0,
+                            -42.5,
+                            0.1 + 0.2,
+                            1.23456789,
+                            1.0e20,
+                            1.0e-20,
+                            std::numeric_limits<Float>::max(),
+                            std::numeric_limits<Float>::min(),
+                            std::numeric_limits<Float>::denorm_min(),
+                            std::numeric_limits<Float>::infinity(),
+                            -std::numeric_limits<Float>::infinity(),
+                            std::numeric_limits<Float>::quiet_NaN()};
+
+    for (Float value : values) {
+        SCOPED_TRACE(value);
+        ob_start();
+        native_echo({value});
+        const auto expected = ob_get_clean().toStdString();
+
+        ob_start();
+        echo(value);
+        EXPECT_EQ(ob_get_clean().toStdString(), expected);
+    }
+}
+
+TEST(base, echo_float_honors_precision) {
+    Variant native_echo = eval("return static function (float $value): void { echo $value; };");
+    const Variant previous_precision = call("ini_get", {"precision"});
+
+    for (const auto *precision : {"3", "14", "17", "-1"}) {
+        SCOPED_TRACE(precision);
+        call("ini_set", {"precision", precision});
+        for (Float value : {1.23456789, 0.1 + 0.2, 1.0e20}) {
+            SCOPED_TRACE(value);
+            ob_start();
+            native_echo({value});
+            const auto expected = ob_get_clean().toStdString();
+
+            ob_start();
+            echo(value);
+            EXPECT_EQ(ob_get_clean().toStdString(), expected);
+        }
+    }
+
+    call("ini_set", {"precision", previous_precision});
 }
 
 TEST(base, define) {
