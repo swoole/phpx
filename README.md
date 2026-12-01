@@ -287,7 +287,19 @@ if (str_var.equals("Hello PHPX")) {
 // Serialization
 Variant serialized = str_var.serialize();
 Variant unserialized = serialized.unserialize();
+
+// Restrict object restoration using PHP-style options.
+Array options;
+options.set("allowed_classes", false);
+options.set("max_depth", 64);
+Variant data_only = serialized.unserialize(options);
+options.set("allowed_classes", Array{"MyData"});
+Variant whitelisted = serialized.unserialize(options);
 ```
+
+The member `unserialize()` allows objects by default and returns `null` on parse failure.
+Valid serialized `false` stays `false`; exceptions from callbacks or invalid options propagate.
+`allowed_classes => false` restores objects as `__PHP_Incomplete_Class` without calling their hooks.
 
 ### 2. Array Type Usage
 

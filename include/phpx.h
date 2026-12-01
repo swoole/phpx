@@ -1675,7 +1675,11 @@ class Variant {
         return equals(v, true);
     }
     Variant serialize();
+    // Objects are allowed by default. Parse failures return null, while a
+    // serialized boolean false remains false. PHP callback exceptions propagate.
     Variant unserialize();
+    // PHP-style allowed_classes (bool or class-name array) and max_depth options.
+    Variant unserialize(const Array &options);
     bool isCallable();
 
     // Incrementing/Decrementing Operators

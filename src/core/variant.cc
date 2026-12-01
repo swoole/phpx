@@ -1060,10 +1060,121 @@ Variant Variant::operator()(const std::initializer_list<Variant> &args) const {
     return call_impl(nullptr, unwrap_ptr(), _args);
 }
 
-Variant Variant::unserialize() {
-    php_unserialize_data_t var_hash;
+namespace {
+
+class UnserializeContext {
+    HashTable *previous_classes_;
+    zend_long previous_max_depth_;
+    zend_long previous_depth_;
+    HashTable classes_;
+    bool has_classes_ = false;
+    bool active_ = true;
+
+  public:
+    php_unserialize_data_t data;
+
+    UnserializeContext() {
+        PHP_VAR_UNSERIALIZE_INIT(data);
+        previous_classes_ = php_var_unserialize_get_allowed_classes(data);
+        previous_max_depth_ = php_var_unserialize_get_max_depth(data);
+        previous_depth_ = php_var_unserialize_get_cur_depth(data);
+    }
+
+    UnserializeContext(const UnserializeContext &) = delete;
+    UnserializeContext &operator=(const UnserializeContext &) = delete;
+
+    bool configure(const Array &options) {
+        // Class-name conversion can execute __toString(). Keep the options
+        // array alive even if that callback replaces the caller's variable.
+        Array snapshot(options);
+        auto classes = zend_hash_str_find_deref(snapshot.array(), ZEND_STRL("allowed_classes"));
+        if (classes && Z_TYPE_P(classes) != IS_ARRAY && Z_TYPE_P(classes) != IS_TRUE && Z_TYPE_P(classes) != IS_FALSE) {
+            zend_type_error(
+                "php::Variant::unserialize(): Option \"allowed_classes\" must be of type array|bool, %s given",
+                zend_zval_value_name(classes));
+            return false;
+        }
+        if (classes && (Z_TYPE_P(classes) == IS_ARRAY || Z_TYPE_P(classes) == IS_FALSE)) {
+            zend_hash_init(&classes_,
+                           Z_TYPE_P(classes) == IS_ARRAY ? zend_hash_num_elements(Z_ARRVAL_P(classes)) : 0,
+                           nullptr,
+                           nullptr,
+                           0);
+            has_classes_ = true;
+            if (Z_TYPE_P(classes) == IS_ARRAY) {
+                // The option itself may be a reference that __toString()
+                // replaces; pin the list independently of the outer array.
+                Array names(classes);
+                zval *entry;
+                ZEND_HASH_FOREACH_VAL(names.array(), entry) {
+                    ZVAL_DEREF(entry);
+                    if (Z_TYPE_P(entry) != IS_STRING && Z_TYPE_P(entry) != IS_OBJECT) {
+                        zend_type_error("php::Variant::unserialize(): Option \"allowed_classes\" must be an array of "
+                                        "class names, %s given",
+                                        zend_zval_value_name(entry));
+                        return false;
+                    }
+                    zend_string *name = zval_try_get_string(entry);
+                    if (!name) {
+                        return false;
+                    }
+                    if (!zend_is_valid_class_name(name)) {
+                        zend_value_error("php::Variant::unserialize(): Option \"allowed_classes\" must be an array of "
+                                         "class names, \"%s\" given",
+                                         ZSTR_VAL(name));
+                        zend_string_release(name);
+                        return false;
+                    }
+                    zend_string *lowercase = zend_string_tolower(name);
+                    zend_hash_add_empty_element(&classes_, lowercase);
+                    zend_string_release(lowercase);
+                    zend_string_release(name);
+                }
+                ZEND_HASH_FOREACH_END();
+            }
+        }
+        php_var_unserialize_set_allowed_classes(data, has_classes_ ? &classes_ : nullptr);
+
+        auto depth = zend_hash_str_find_deref(snapshot.array(), ZEND_STRL("max_depth"));
+        if (depth) {
+            if (Z_TYPE_P(depth) != IS_LONG) {
+                zend_type_error("php::Variant::unserialize(): Option \"max_depth\" must be of type int, %s given",
+                                zend_zval_value_name(depth));
+                return false;
+            }
+            if (Z_LVAL_P(depth) < 0) {
+                zend_value_error(
+                    "php::Variant::unserialize(): Option \"max_depth\" must be greater than or equal to 0");
+                return false;
+            }
+            php_var_unserialize_set_max_depth(data, Z_LVAL_P(depth));
+            php_var_unserialize_set_cur_depth(data, 0);
+        }
+        return true;
+    }
+
+    void close() {
+        if (!active_) {
+            return;
+        }
+        active_ = false;
+        php_var_unserialize_set_allowed_classes(data, previous_classes_);
+        php_var_unserialize_set_max_depth(data, previous_max_depth_);
+        php_var_unserialize_set_cur_depth(data, previous_depth_);
+        if (has_classes_) {
+            zend_hash_destroy(&classes_);
+        }
+        PHP_VAR_UNSERIALIZE_DESTROY(data);
+    }
+
+    ~UnserializeContext() {
+        close();
+    }
+};
+
+Variant unserializeValue(const Variant &value, const Array *options) {
     Variant retval;
-    auto zv = unwrap_ptr();
+    auto zv = value.unwrap_ptr();
 
     if (UNEXPECTED(Z_TYPE_P(zv) != IS_STRING)) {
         zend_type_error("php::Variant::unserialize() expects a string, %s given", zend_zval_type_name(zv));
@@ -1071,23 +1182,56 @@ Variant Variant::unserialize() {
         return {};
     }
 
-    PHP_VAR_UNSERIALIZE_INIT(var_hash);
-    const unsigned char *data = reinterpret_cast<const unsigned char *>(Z_STRVAL_P(zv));
-    size_t length = Z_STRLEN_P(zv);
+    // Options and deserialization hooks may replace the source variable.
+    String input(zv);
+    if (input.length() == 0) {
+        return {};
+    }
+    UnserializeContext context;
+    bool configured = !options || context.configure(*options);
+    bool parsed = false;
+    const unsigned char *data = reinterpret_cast<const unsigned char *>(input.data());
+    size_t length = input.length();
     const unsigned char *end = data + length;
-    auto rs = php_var_unserialize(retval.ptr(), &data, end, &var_hash);
-    PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
+    if (configured && !EG(exception)) {
+        // Nested calls share Zend's reference table. Keep their result zvals
+        // in that table's storage until the outermost parse has finished.
+        zval *target = BG(unserialize).level > 1 ? var_tmp_var(&context.data) : retval.ptr();
+        parsed = php_var_unserialize(target, &data, end, &context.data);
+        if (!parsed && target == retval.ptr()) {
+            zval_ptr_dtor(retval.ptr());
+            ZVAL_NULL(retval.ptr());
+        } else if (parsed && target != retval.ptr()) {
+            ZVAL_COPY(retval.ptr(), target);
+        } else if (parsed && Z_REFCOUNTED_P(retval.ptr())) {
+            gc_check_possible_root(Z_COUNTED_P(retval.ptr()));
+        }
+    }
+    // Deferred __wakeup()/__unserialize() callbacks run during destruction.
+    context.close();
 
     if (UNEXPECTED(EG(exception) != nullptr)) {
         throwErrorIfOccurred();
         return {};
     }
 
-    if (rs) {
-        return retval;
-    } else {
+    if (!parsed) {
         return {};
     }
+    if (Z_ISREF_P(retval.ptr())) {
+        zend_unwrap_reference(retval.ptr());
+    }
+    return retval;
+}
+
+}  // namespace
+
+Variant Variant::unserialize() {
+    return unserializeValue(*this, nullptr);
+}
+
+Variant Variant::unserialize(const Array &options) {
+    return unserializeValue(*this, &options);
 }
 
 bool Variant::isCallable() {

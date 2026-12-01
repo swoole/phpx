@@ -285,7 +285,19 @@ if (str_var.equals("Hello PHPX")) {
 // 序列化
 Variant serialized = str_var.serialize();
 Variant unserialized = serialized.unserialize();
+
+// 使用 PHP 风格的选项限制对象还原。
+Array options;
+options.set("allowed_classes", false);
+options.set("max_depth", 64);
+Variant data_only = serialized.unserialize(options);
+options.set("allowed_classes", Array{"MyData"});
+Variant whitelisted = serialized.unserialize(options);
 ```
+
+成员方法 `unserialize()` 默认允许对象，解析失败返回 `null`。
+合法的序列化 `false` 仍返回 `false`；回调异常和无效选项异常会继续抛出。
+`allowed_classes => false` 将对象还原为 `__PHP_Incomplete_Class`，不调用原类的反序列化钩子。
 
 ### 2. Array 类型使用
 
