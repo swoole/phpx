@@ -352,6 +352,11 @@ php::sort(ref);                     // 原地排序
 php::array_push(ref, 10, 11);       // 添加元素
 ```
 
+原生数组的浮点型 key（例如 `Variant(1.9)`）会向零截断为整数键：`1.9` 转为 `1`，`-1.9` 转为 `-1`。
+PHPX 不提供这一转换的精度丢失诊断（PHP 的 `E_DEPRECATED`）。字符串键 `"1.9"` 仍保留为字符串。
+`Variant::offsetGet()` 读取 `ArrayAccess` 对象时传递原始键类型。
+`offsetSet(null, value)` 始终表示追加；写入空字符串键请使用 `offsetSet("", value)`。
+
 ### 3. Object 类型使用
 
 Object 封装了 PHP 对象并提供方法调用功能：

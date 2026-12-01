@@ -1064,6 +1064,62 @@ TEST(variant, offsetGet) {
     ASSERT_FALSE(a2.offsetExists("golang"));
 }
 
+TEST(variant, offsetGet_float_array_keys_truncate_without_precision_diagnostics) {
+    const std::pair<double, Int> cases[] = {{1.9, 1}, {-1.9, -1}, {0.9, 0}, {-0.9, 0}, {2.0, 2}, {-2.9, -2}};
+    Array input;
+    for (const auto &entry : cases) {
+        input.set(entry.second, entry.second + 100);
+    }
+    input.set("1.9", "string-key");
+    Variant value = input;
+    eval(R"PHP(
+        $GLOBALS['phpx_float_key_diagnostics'] = [];
+        set_error_handler(static function ($severity, $message) {
+            $GLOBALS['phpx_float_key_diagnostics'][] = $message;
+            return true;
+        }, E_DEPRECATED);
+    )PHP");
+    Array results;
+    for (const auto &entry : cases) {
+        results.append(value.offsetGet(Variant(entry.first)));
+    }
+    eval("restore_error_handler();");
+
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        SCOPED_TRACE(cases[i].first);
+        ASSERT_TRUE(results.get(i).same(Variant(cases[i].second + 100)));
+    }
+    ASSERT_EQ(global("phpx_float_key_diagnostics").length(), 0);
+    ASSERT_EQ(value.offsetGet(Variant("1.9")), "string-key");
+    Variant key(1.9);
+    auto reference = key.toReference();
+    ASSERT_EQ(value.offsetGet(reference), 101);
+}
+
+TEST(variant, offsetGet_float_object_keys_preserve_the_original_type) {
+    eval(R"PHP(
+        class PhpxFloatOffsetGet implements ArrayAccess {
+            public function offsetExists(mixed $offset): bool { return true; }
+            public function offsetGet(mixed $offset): mixed { return [get_debug_type($offset), $offset]; }
+            public function offsetSet(mixed $offset, mixed $value): void {}
+            public function offsetUnset(mixed $offset): void {}
+        }
+    )PHP");
+    Variant value = newObject("PhpxFloatOffsetGet");
+    auto result = value.offsetGet(Variant(1.9));
+    ASSERT_EQ(result.offsetGet(0), "float");
+    ASSERT_DOUBLE_EQ(result.offsetGet(1).toFloat(), 1.9);
+}
+
+TEST(variant, offsetSet_null_key_remains_append_after_float_reads) {
+    Variant value = eval("return [5 => 'existing', '' => 'empty-string'];");
+    ASSERT_EQ(value.offsetGet(Variant(5.9)), "existing");
+    value.offsetSet(Variant(), "appended");
+    ASSERT_EQ(value.offsetGet(6), "appended");
+    ASSERT_EQ(value.offsetGet(""), "empty-string");
+    ASSERT_EQ(value.length(), 3);
+}
+
 TEST(variant, offsetGet2) {
     var sk = "hello";
     auto o = newObject("ArrayObject");

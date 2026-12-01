@@ -1491,6 +1491,7 @@ class Variant {
     }
 
     Variant offsetGet(zend_long offset) const;
+    // For arrays, float keys truncate to integers without a precision-loss deprecation.
     Variant offsetGet(const Variant &key) const;
     bool offsetExists(zend_long offset) const;
     bool offsetExists(const Variant &key) const;

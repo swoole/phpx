@@ -375,6 +375,11 @@ Variant Variant::offsetGet(const Variant &key) const {
         String tmp(zvar, Ctor::Indirect);
         return tmp.offsetGet(key.toInt());
     } else if (zval_is_array(zvar)) {
+        if (key.isFloat()) {
+            const auto offset = key.toInt();
+            throwErrorIfOccurred();
+            return offsetGet(offset);
+        }
         auto skey = key.toString();
         Array tmp(zvar);
         return tmp.get(skey);

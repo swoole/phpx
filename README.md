@@ -354,6 +354,12 @@ php::sort(ref);                     // Sort in place
 php::array_push(ref, 10, 11);       // Push elements
 ```
 
+For native arrays, floating-point keys such as `Variant(1.9)` are truncated toward zero to integer keys
+(`1.9` becomes `1`, `-1.9` becomes `-1`). PHPX does not emit PHP's precision-loss `E_DEPRECATED`
+diagnostic for this conversion. The string key `"1.9"` remains a string. When reading with
+`Variant::offsetGet()`, `ArrayAccess` objects receive the original key type.
+`offsetSet(null, value)` always appends; `offsetSet("", value)` writes the empty-string key.
+
 ### 3. Object Type Usage
 
 Object wraps PHP objects and provides method calling capabilities:
