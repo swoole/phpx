@@ -1313,6 +1313,18 @@ PHPX_API php::Variant typephp_read_property_scoped(const php::Variant &object,
                                                    zend_class_entry *scope,
                                                    php::AttrMode mode);
 
+/** Write a proven mutable bool/float declaration; return the assigned scalar value. */
+PHPX_API php::Bool typephp_write_bool_property(const php::Variant &object,
+                                               uint32_t offset,
+                                               zend_class_entry *expected,
+                                               zend_class_entry *scope,
+                                               php::Bool value);
+PHPX_API php::Float typephp_write_float_property(const php::Variant &object,
+                                                 uint32_t offset,
+                                                 zend_class_entry *expected,
+                                                 zend_class_entry *scope,
+                                                 php::Float value);
+
 /** Read a declared integer value, falling back to Zend for subclasses, hooks and lazy objects. */
 PHPX_API php::Int typephp_read_integer_property(const php::Variant &object,
                                                 uint32_t offset,

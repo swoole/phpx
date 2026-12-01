@@ -1577,42 +1577,36 @@ class Variant {
   private:
     Reference referenceFromProperty(Variant member);
 
-    template <detail::CompareRelation Relation>
-    bool comparePrimitiveFallback(const Variant &right) const {
-        if constexpr (Relation == detail::CompareRelation::Less) {
-            return operator<(right);
-        } else if constexpr (Relation == detail::CompareRelation::LessOrEqual) {
-            return operator<=(right);
-        } else if constexpr (Relation == detail::CompareRelation::Greater) {
-            return operator>(right);
-        } else {
-            return operator>=(right);
-        }
-    }
+    bool comparePrimitiveFallback(Int right, detail::CompareRelation relation) const;
+    bool comparePrimitiveFallback(Float right, detail::CompareRelation relation) const;
 
     template <detail::CompareRelation Relation, typename T>
     bool comparePrimitive(T raw) const {
+        using Primitive = std::conditional_t<is_integral_non_bool_v<T>, Int, Float>;
+        const Primitive right = static_cast<Primitive>(raw);
         const zval *left = unwrap_ptr();
         const uint8_t left_type = Z_TYPE_P(left);
         if constexpr (is_integral_non_bool_v<T>) {
-            const Int right = static_cast<Int>(raw);
             if (EXPECTED(left_type == IS_LONG)) {
                 return detail::compareRelation<Relation>(Z_LVAL_P(left), right);
             }
             if (EXPECTED(left_type == IS_DOUBLE)) {
                 return detail::compareRelation<Relation>(Z_DVAL_P(left), static_cast<double>(right));
             }
-            return comparePrimitiveFallback<Relation>(Variant(right));
         } else {
-            const double right = static_cast<double>(raw);
             if (EXPECTED(left_type == IS_DOUBLE)) {
                 return detail::compareRelation<Relation>(Z_DVAL_P(left), right);
             }
             if (EXPECTED(left_type == IS_LONG)) {
                 return detail::compareRelation<Relation>(static_cast<double>(Z_LVAL_P(left)), right);
             }
-            return comparePrimitiveFallback<Relation>(Variant(right));
         }
+        // PHP compares null/bool with a number as two booleans, including
+        // negative numbers and NaN. Undefined values still use Zend.
+        if (left_type >= IS_NULL && left_type <= IS_TRUE) {
+            return detail::compareRelation<Relation>(left_type == IS_TRUE, static_cast<bool>(right));
+        }
+        return comparePrimitiveFallback(right, Relation);
     }
 
     template <typename T, enable_if_arithmetic_non_bool<T> = 0>
@@ -1789,6 +1783,9 @@ class Variant {
             return UNEXPECTED(detail::intAddOverflow(a, v, &result)) ? Variant((double) a + (double) v)
                                                                      : Variant(result);
         }
+        if (EXPECTED(Z_TYPE_P(left) == IS_DOUBLE)) {
+            return Variant(Z_DVAL_P(left) + static_cast<double>(v));
+        }
         return *this + Variant(v);
     }
     template <typename T, enable_if_integral_non_bool<T> = 0>
@@ -1801,6 +1798,9 @@ class Variant {
             return UNEXPECTED(detail::intSubOverflow(a, v, &result)) ? Variant((double) a - (double) v)
                                                                      : Variant(result);
         }
+        if (EXPECTED(Z_TYPE_P(left) == IS_DOUBLE)) {
+            return Variant(Z_DVAL_P(left) - static_cast<double>(v));
+        }
         return *this - Variant(v);
     }
     template <typename T, enable_if_integral_non_bool<T> = 0>
@@ -1812,6 +1812,9 @@ class Variant {
             zend_long result;
             return UNEXPECTED(detail::intMulOverflow(a, v, &result)) ? Variant((double) a * (double) v)
                                                                      : Variant(result);
+        }
+        if (EXPECTED(Z_TYPE_P(left) == IS_DOUBLE)) {
+            return Variant(Z_DVAL_P(left) * static_cast<double>(v));
         }
         return *this * Variant(v);
     }

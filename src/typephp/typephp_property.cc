@@ -595,6 +595,68 @@ php::Variant typephp_read_property_scoped(const php::Variant &object,
     return php::Variant{member_p, php::zval_wrap(member_p)};
 }
 
+namespace {
+
+template <typename T>
+zend_never_inline ZEND_COLD T write_declared_scalar_property_slow(const php::Variant &object, uint32_t offset,
+                                                                zend_class_entry *expected,
+                                                                zend_class_entry *scope, T value) {
+    // Resolve the name only on the slow path. Inherited private declarations
+    // carry a mangled name; Zend's write handler needs its unmangled spelling
+    // and the lexical scope supplied by the compiled caller.
+    const auto *property = expected->properties_info_table[OBJ_PROP_TO_NUM(offset)];
+    php::String member;
+    if (ZSTR_VAL(property->name)[0] == '\0') {
+        const char *declaring_class;
+        const char *name;
+        size_t length;
+        zend_unmangle_property_name_ex(property->name, &declaring_class, &name, &length);
+        member = php::String(name, length);
+    } else {
+        member = php::String(property->name);
+    }
+    typephp_write_property_scoped(object, member, php::Variant(value), scope);
+    return value;
+}
+
+template <typename T>
+T write_declared_scalar_property(const php::Variant &object, uint32_t offset,
+                                 zend_class_entry *expected, zend_class_entry *scope, T value) {
+    // Compiler callers prove an accessible, mutable, non-nullable declaration
+    // without hooks. Runtime subclasses/handlers/lazy state still use Zend.
+    if (EXPECTED(object.isObject() && object.ce() == expected
+        && object.object()->handlers->write_property == zend_std_write_property
+        && !(OBJ_EXTRA_FLAGS(object.object()) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)))) {
+        zval *slot = OBJ_PROP(object.object(), offset);
+        if (EXPECTED(Z_PROP_FLAG_P(slot) == 0)) {
+            if constexpr (std::is_same_v<T, php::Bool>) {
+                if (EXPECTED(Z_TYPE_P(slot) == IS_FALSE || Z_TYPE_P(slot) == IS_TRUE)) {
+                    ZVAL_BOOL(slot, value);
+                    return value;
+                }
+            } else {
+                if (EXPECTED(Z_TYPE_P(slot) == IS_DOUBLE)) {
+                    ZVAL_DOUBLE(slot, value);
+                    return value;
+                }
+            }
+        }
+    }
+    return write_declared_scalar_property_slow(object, offset, expected, scope, value);
+}
+
+}  // namespace
+
+php::Bool typephp_write_bool_property(const php::Variant &object, uint32_t offset,
+                                      zend_class_entry *expected, zend_class_entry *scope, php::Bool value) {
+    return write_declared_scalar_property(object, offset, expected, scope, value);
+}
+
+php::Float typephp_write_float_property(const php::Variant &object, uint32_t offset,
+                                        zend_class_entry *expected, zend_class_entry *scope, php::Float value) {
+    return write_declared_scalar_property(object, offset, expected, scope, value);
+}
+
 php::Int typephp_read_integer_property(const php::Variant &object, uint32_t offset,
                                zend_class_entry *expected, const php::String &name,
                                zend_class_entry *scope) {

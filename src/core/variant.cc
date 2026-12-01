@@ -961,6 +961,34 @@ void Variant::append(const Variant &v) {
     }
 }
 
+// Primitive callers already ruled out numeric LHS values. Materialize only
+// a plain zval here, keeping Variant ownership/cleanup off the inline hot path.
+static bool compare_primitive_fallback(const Variant &left, const zval *right, detail::CompareRelation relation) {
+    switch (relation) {
+    case detail::CompareRelation::Less:
+        return compare_op(is_smaller_function, left.unwrap_ptr(), right);
+    case detail::CompareRelation::LessOrEqual:
+        return compare_op(is_smaller_or_equal_function, left.unwrap_ptr(), right);
+    case detail::CompareRelation::Greater:
+        return compare_op(is_smaller_function, right, left.unwrap_ptr());
+    case detail::CompareRelation::GreaterOrEqual:
+        return compare_op(is_smaller_or_equal_function, right, left.unwrap_ptr());
+    }
+    ZEND_UNREACHABLE();
+}
+
+bool Variant::comparePrimitiveFallback(Int right, detail::CompareRelation relation) const {
+    zval value;
+    ZVAL_LONG(&value, right);
+    return compare_primitive_fallback(*this, &value, relation);
+}
+
+bool Variant::comparePrimitiveFallback(Float right, detail::CompareRelation relation) const {
+    zval value;
+    ZVAL_DOUBLE(&value, right);
+    return compare_primitive_fallback(*this, &value, relation);
+}
+
 bool Variant::operator<(const Variant &v) const {
     return compare_fast_impl<detail::CompareRelation::Less>(*this, v);
 }
