@@ -1349,7 +1349,8 @@ bool hasStaticProperty(const String &class_name, const String &prop) {
         throwError("class '%s' is undefined.", class_name.toCString());
         return {};
     }
-    return zend_hash_exists(&ce->properties_info, prop.str());
+    const auto *prop_info = static_cast<zend_property_info *>(zend_hash_find_ptr(&ce->properties_info, prop.str()));
+    return prop_info != nullptr && (prop_info->flags & ZEND_ACC_STATIC) != 0;
 }
 
 bool setStaticProperty(const String &class_name, const String &prop, const Variant &v) {

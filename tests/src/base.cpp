@@ -448,6 +448,11 @@ TEST(base, hasStaticProperty) {
 
     ASSERT_TRUE(hasStaticProperty("TestClass", "propInt"));
     ASSERT_TRUE(hasStaticProperty("TestClass", "propString"));
+    ASSERT_TRUE(hasStaticProperty("TestClass2", "propInt"));
+
+    ASSERT_FALSE(hasStaticProperty("TestClass", "propBool"));
+    ASSERT_FALSE(hasStaticProperty("TestClass2", "propInt2"));
+    ASSERT_FALSE(hasStaticProperty("TestClass2", "propBool"));
 
     ASSERT_FALSE(hasStaticProperty("TestClass", "nonExistentProp"));
 
