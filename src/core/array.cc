@@ -154,11 +154,6 @@ static void updateFreshIntKey(zend_array *ht, zend_ulong index, const Variant &v
     zend_hash_index_update(ht, index, &copied);
 }
 
-void Array::copyFrom(const ArrayList &list) {
-    for (const auto &val : list) {
-        append(val);
-    }
-}
 
 // The copyFrom() helpers below are only reached from constructors and
 // operator=(), which call initArray()/rebuild() first: the destination is always
@@ -187,7 +182,21 @@ void Array::copyFrom(const IntKeyMap &list) {
 
 Array::Array(const ArrayList &list) {
     initArray(&val, list.size());
-    copyFrom(list);
+    if (list.size() == 0) {
+        return;
+    }
+    // Fill fresh, preallocated constructor storage.
+    // Copy the same zvals as append(), including explicit references, while
+    // filling consecutive packed slots without per-item mutation dispatch.
+    auto *ht = Z_ARRVAL(val);
+    zend_hash_real_init(ht, true);
+    ZEND_HASH_FILL_PACKED(ht) {
+        for (const auto &value : list) {
+            zval copied;
+            ZVAL_COPY(&copied, value.direct_ptr());
+            ZEND_HASH_FILL_ADD(&copied);
+        }
+    } ZEND_HASH_FILL_END();
 }
 
 Array::Array(const StrKeyMap &list) {
@@ -206,8 +215,10 @@ Array::Array(const IntKeyMap &list) {
 }
 
 Array &Array::operator=(const ArrayList &list) {
-    rebuild();
-    copyFrom(list);
+    // A list element can borrow a bucket from *this. Capture all values before
+    // releasing the old array, then retain ordinary reference assignment rules.
+    Array replacement(list);
+    Variant::operator=(std::move(replacement));
     return *this;
 }
 

@@ -125,6 +125,26 @@ String concat(const ArgList &args) {
     return String{result_str, Ctor::Move};
 }
 
+String concatStrings(std::initializer_list<const String *> parts) {
+    size_t length = 0;
+    for (const auto *part : parts) {
+        if (UNEXPECTED(part->length() > ZSTR_MAX_LEN - length)) {
+            throwError("String size overflow");
+            return {};
+        }
+        length += part->length();
+    }
+
+    zend_string *result = zend_string_alloc(length, false);
+    char *position = ZSTR_VAL(result);
+    for (const auto *part : parts) {
+        memcpy(position, part->data(), part->length());
+        position += part->length();
+    }
+    *position = '\0';
+    return String(result, Ctor::Move);
+}
+
 Variant global(const String &name) {
     zend_is_auto_global(name.str());
     zval *var = zend_hash_find_ind(&EG(symbol_table), name.str());

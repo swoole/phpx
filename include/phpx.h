@@ -356,6 +356,8 @@ inline void throwExceptionEx(zend_class_entry *ce, int code, const char *format,
 PHPX_API Object catchException();
 PHPX_API String concat(const Variant &a, const Variant &b);
 PHPX_API String concat(const ArgList &args);
+// Every pointer borrows a live String for the duration of this call.
+PHPX_API String concatStrings(std::initializer_list<const String *> parts);
 PHPX_API void exit(const Variant &status);
 PHPX_API bool same(const Variant &a, const Variant &b);
 PHPX_API bool equals(const Variant &a, const Variant &b);
@@ -2161,7 +2163,6 @@ class Array : public Variant {
         }
     }
 
-    void copyFrom(const ArrayList &list);
     void copyFrom(const StrKeyMap &list);
     void copyFrom(const StdStrKeyMap &list);
     void copyFrom(const IntKeyMap &list);

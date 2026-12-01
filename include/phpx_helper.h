@@ -68,6 +68,21 @@ static inline bool same(Int a, Float b) {
     return same(static_cast<Float>(a), b);
 }
 
+// Literal identity checks keep exact PHP types without boxing the RHS.
+static inline bool sameInteger(const Variant &value, Int expected) {
+    const zval *actual = value.unwrap_ptr();
+    return Z_TYPE_P(actual) == IS_LONG && Z_LVAL_P(actual) == expected;
+}
+
+static inline bool sameString(const Variant &value, const String &expected) {
+    const zval *actual = value.unwrap_ptr();
+    return Z_TYPE_P(actual) == IS_STRING && zend_string_equals(Z_STR_P(actual), expected.str());
+}
+
+static inline bool sameString(const String &value, const String &expected) {
+    return zend_string_equals(value.str(), expected.str());
+}
+
 static inline bool equals(Int a, Int b) {
     return a == b;
 }
