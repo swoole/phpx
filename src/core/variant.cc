@@ -1379,29 +1379,32 @@ Variant Variant::attr(const String &name, AttrMode mode) const {
     return Variant{member, zval_wrap(member)};
 }
 
-Variant Variant::newItem() {
-    auto zvar = unwrap_ptr();
+static Variant fetchAppendDimension(Variant &value, bool require_slot) {
+    auto zvar = value.unwrap_ptr();
     zval *retval;
     zval rv;
     ZVAL_UNDEF(&rv);
 
     if (Z_TYPE_P(zvar) <= IS_FALSE) {
-        if (!initializeArrayForWrite(*this)) {
+        if (!initializeArrayForWrite(value)) {
             return {};
         }
-        zvar = unwrap_ptr();
+        zvar = value.unwrap_ptr();
     }
 
     if (zval_is_array(zvar)) {
         SEPARATE_ARRAY(zvar);
         retval = zend_hash_next_index_insert(Z_ARRVAL_P(zvar), undef());
+        if (UNEXPECTED(retval == nullptr)) {
+            throwError("Cannot add element to the array as the next element is already occupied");
+            return {};
+        }
     } else if (zval_is_object(zvar)) {
-        auto obj = object();
-        zval key;
-        ZVAL_LONG(&key, length());
-        obj->handlers->write_dimension(obj, &key, undef());
-        throwErrorIfOccurred();
-        retval = obj->handlers->read_dimension(obj, &key, BP_VAR_RW, &rv);
+        // A getter may change the receiver. Keep it alive while resolving the
+        // slot, and use the omitted-offset protocol rather than a count/key.
+        Object owner(zvar);
+        auto obj = owner.object();
+        retval = obj->handlers->read_dimension(obj, nullptr, BP_VAR_W, &rv);
         if (UNEXPECTED(EG(exception) != nullptr)) {
             if (!Z_ISUNDEF(rv)) {
                 zval_ptr_dtor(&rv);
@@ -1409,12 +1412,24 @@ Variant Variant::newItem() {
             throwErrorIfOccurred();
             return {};
         }
-        if (UNEXPECTED(retval == &rv)) {
-            return Variant{retval, Ctor::Move};
+        // Only a reference backed by storage outside rv is writable. A
+        // by-value result (even an object) cannot receive replacement writes;
+        // an unshared reference returned from a local is equally ineffective.
+        if (retval != nullptr && Z_ISREF_P(retval)
+            && (retval != &rv || Z_REFCOUNT(rv) > 1)) {
+            return Variant{retval, retval == &rv ? Ctor::Move : Ctor::CopyRef};
         }
-        if (UNEXPECTED(retval == NULL || retval == &EG(uninitialized_zval))) {
-            return Variant{retval};
+        // An intermediate dimension may return an object by value: mutating
+        // that object's dimensions/properties does not replace the outer slot.
+        if (!require_slot && retval != nullptr && Z_TYPE_P(unwrap_zval(retval)) == IS_OBJECT) {
+            return Variant{retval, retval == &rv ? Ctor::Move : Ctor::Copy};
         }
+        if (!Z_ISUNDEF(rv)) {
+            zval_ptr_dtor(&rv);
+        }
+        throwErrorIfOccurred();
+        throwError("Cannot obtain a writable append slot for object of type %s", ZSTR_VAL(obj->ce->name));
+        return {};
     } else if (zval_is_string(zvar)) {
         throwError("[] operator not supported for strings");
         return Variant{};
@@ -1425,6 +1440,14 @@ Variant Variant::newItem() {
 
     throwErrorIfOccurred();
     return Variant{retval, Ctor::Indirect};
+}
+
+Variant Variant::newItem() {
+    return fetchAppendDimension(*this, true);
+}
+
+Variant Variant::fetchAppendForWrite() {
+    return fetchAppendDimension(*this, false);
 }
 
 Variant Variant::call(const Variant &fn, const ArgList &args, zend_array *named_args) {

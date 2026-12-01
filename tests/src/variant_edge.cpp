@@ -137,7 +137,9 @@ TEST(variant_edge, newItem_null_becomes_array) {
 TEST(variant_edge, newItem_object) {
     auto o = newObject("ArrayObject");
     var v = o;
-    v.newItem() = 2025;
+    try_call([&]() { v.newItem() = 2025; }, "Cannot obtain a writable append slot");
+    ASSERT_EQ(v.length(), 0);
+    v.offsetSet(null, 2025);
     ASSERT_EQ(v.offsetGet(0).toInt(), 2025);
 }
 

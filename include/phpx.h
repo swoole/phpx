@@ -1524,7 +1524,13 @@ class Variant {
     Variant item(const Variant &key, bool update = false);
     Reference itemRef(zend_long offset);
     Reference itemRef(const Variant &key);
+    // Arrays append a writable bucket. Objects must expose a backed reference
+    // from read_dimension(nullptr, BP_VAR_W); otherwise this throws Error.
+    // Use offsetSet(null, value) for ordinary object append assignments.
     Variant newItem();
+    // Resolve an intermediate [] receiver for a dimension/property write.
+    // Also accepts an object returned by value; scalar/array copies still fail.
+    Variant fetchAppendForWrite();
     Reference attrRef(const String &name);
     // Use the calling PHP code's visibility scope when acquiring a reference.
     Reference attrRef(const String &name, const zend_class_entry *scope);

@@ -709,12 +709,12 @@ TEST(object, unsetAttr) {
 
 TEST(object, newItem) {
     auto o1 = newObject("ArrayObject");
-    auto prop1 = o1.newItem();
-    prop1 = 2025;
+    try_call([&]() { o1.newItem(); }, "Cannot obtain a writable append slot for object of type ArrayObject");
+    ASSERT_EQ(o1.count(), 0);
+    o1.offsetSet(null, 2025);
     ASSERT_EQ(o1.offsetGet(0), 2025);
 
-    auto prop2 = o1.newItem();
-    prop2 = 1999;
+    o1.offsetSet(null, 1999);
     ASSERT_EQ(o1.offsetGet(1), 1999);
 
     auto arr = create_list();

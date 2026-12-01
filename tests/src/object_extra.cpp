@@ -426,14 +426,16 @@ TEST(object_extra, temporary_dimension_result_is_released) {
     }
     ASSERT_EQ(global("phpx_dimension_result_destructed").toInt(), 3);
 
+    try_call([&]() { value.newItem(); }, "Cannot obtain a writable append slot");
+    ASSERT_EQ(global("phpx_dimension_result_destructed").toInt(), 4);
     {
-        auto result = value.newItem();
+        auto result = value.fetchAppendForWrite();
         ASSERT_TRUE(result.isObject());
     }
-    ASSERT_EQ(global("phpx_dimension_result_destructed").toInt(), 4);
+    ASSERT_EQ(global("phpx_dimension_result_destructed").toInt(), 5);
 }
 
-TEST(object_extra, new_item_stops_after_dimension_write_exception) {
+TEST(object_extra, append_stops_after_dimension_write_exception) {
     eval(R"PHP(
         $GLOBALS['phpx_new_item_reads'] = 0;
         class PhpxThrowingDimensionWrite implements ArrayAccess {
@@ -450,8 +452,136 @@ TEST(object_extra, new_item_stops_after_dimension_write_exception) {
     )PHP");
 
     var value = newObject("PhpxThrowingDimensionWrite");
-    try_call([&value]() { value.newItem(); }, "dimension write failed");
+    try_call([&value]() { value.offsetSet(null, 123); }, "dimension write failed");
     ASSERT_EQ(global("phpx_new_item_reads").toInt(), 0);
+}
+
+TEST(object_extra, new_item_uses_a_backed_append_reference_without_count_or_set) {
+    eval(R"PHP(
+        class PhpxReferenceAppend implements ArrayAccess, Countable {
+            public array $data = [100 => 'old'];
+            public array $calls = [];
+            public function count(): int { throw new RuntimeException('count must not be called'); }
+            public function offsetExists(mixed $offset): bool { return false; }
+            public function &offsetGet(mixed $offset): mixed {
+                $this->calls[] = $offset;
+                $this->data[] = null;
+                return $this->data[array_key_last($this->data)];
+            }
+            public function offsetSet(mixed $offset, mixed $value): void {
+                throw new RuntimeException('offsetSet must not be called');
+            }
+            public function offsetUnset(mixed $offset): void {}
+        }
+    )PHP");
+    var value = newObject("PhpxReferenceAppend");
+    auto slot = value.newItem();
+    ASSERT_TRUE(slot.isReference());
+    slot = 2025;
+    ASSERT_EQ(value.attr("data").offsetGet(101), 2025);
+    ASSERT_EQ(value.attr("data").offsetGet(100), "old");
+    ASSERT_EQ(value.attr("calls").length(), 1);
+    ASSERT_TRUE(value.attr("calls").offsetGet(0).isNull());
+    value.fetchAppendForWrite().offsetSet("key", "nested");
+    ASSERT_EQ(value.attr("data").offsetGet(102).offsetGet("key"), "nested");
+
+    // Retaining the reference must keep the slot alive independently of its
+    // owner, rather than borrowing the getter's stack-local result zval.
+    value = null;
+    slot = 2026;
+    ASSERT_EQ(slot.toInt(), 2026);
+}
+
+TEST(object_extra, new_item_rejects_unbacked_results_without_a_placeholder_write) {
+    eval(R"PHP(
+        class PhpxUnbackedAppend implements ArrayAccess, Countable {
+            public mixed $result = 123;
+            public int $reads = 0;
+            public function count(): int { throw new RuntimeException('count must not be called'); }
+            public function offsetExists(mixed $offset): bool { return false; }
+            public function offsetGet(mixed $offset): mixed {
+                ++$this->reads;
+                if ($offset !== null) { throw new RuntimeException('expected null offset'); }
+                return $this->result;
+            }
+            public function offsetSet(mixed $offset, mixed $value): void {
+                throw new RuntimeException('offsetSet must not be called');
+            }
+            public function offsetUnset(mixed $offset): void {}
+        }
+        class PhpxLocalReferenceAppend extends PhpxUnbackedAppend {
+            public function &offsetGet(mixed $offset): mixed {
+                ++$this->reads;
+                $local = $this->result;
+                return $local;
+            }
+        }
+    )PHP");
+    for (auto name : {"PhpxUnbackedAppend", "PhpxLocalReferenceAppend"}) {
+        var value = newObject(name);
+        try_call([&]() { value.newItem() = 456; }, "Cannot obtain a writable append slot");
+        ASSERT_EQ(value.attr("result"), 123);
+        value.attr("result", AttrMode::Update) = Array{1, 2};
+        try_call([&]() { value.fetchAppendForWrite(); }, "Cannot obtain a writable append slot");
+        ASSERT_EQ(value.attr("result").length(), 2);
+        ASSERT_EQ(value.attr("reads"), 2);
+    }
+}
+
+TEST(object_extra, new_item_preserves_getter_exceptions) {
+    eval(R"PHP(
+        class PhpxThrowingAppendRead implements ArrayAccess {
+            public function offsetExists(mixed $offset): bool { return false; }
+            public function offsetGet(mixed $offset): mixed { throw new RuntimeException('append read failed'); }
+            public function offsetSet(mixed $offset, mixed $value): void {
+                throw new RuntimeException('offsetSet must not be called');
+            }
+            public function offsetUnset(mixed $offset): void {}
+        }
+    )PHP");
+    var value = newObject("PhpxThrowingAppendRead");
+    try_call([&]() { value.newItem(); }, "append read failed");
+}
+
+TEST(object_extra, append_receiver_accepts_an_object_returned_by_value) {
+    eval(R"PHP(
+        class PhpxObjectAppendRead implements ArrayAccess {
+            public mixed $nested;
+            public function __construct() { $this->nested = new ArrayObject([100 => 'old']); }
+            public function offsetExists(mixed $offset): bool { return false; }
+            public function offsetGet(mixed $offset): mixed {
+                if ($offset !== null) { throw new RuntimeException('expected null offset'); }
+                return $this->nested;
+            }
+            public function offsetSet(mixed $offset, mixed $value): void {
+                throw new RuntimeException('offsetSet must not be called on outer object');
+            }
+            public function offsetUnset(mixed $offset): void {}
+        }
+    )PHP");
+    var value = newObject("PhpxObjectAppendRead");
+    try_call([&]() { value.newItem(); }, "Cannot obtain a writable append slot");
+    value.fetchAppendForWrite().offsetSet(null, 2025);
+    value.fetchAppendForWrite().offsetSet("key", 2026);
+    ASSERT_EQ(value.attr("nested").offsetGet(100), "old");
+    ASSERT_EQ(value.attr("nested").offsetGet(101), 2025);
+    ASSERT_EQ(value.attr("nested").offsetGet("key"), 2026);
+}
+
+TEST(object_extra, new_item_array_overflow_does_not_return_a_null_indirect_slot) {
+    var value = Array();
+    value.offsetSet(ZEND_LONG_MAX, "old");
+    try_call([&]() { value.newItem(); }, "Cannot add element to the array as the next element is already occupied");
+    ASSERT_EQ(value.length(), 1);
+    ASSERT_EQ(value.offsetGet(ZEND_LONG_MAX), "old");
+}
+
+TEST(object_extra, append_receiver_separates_shared_arrays) {
+    var value = Array{1};
+    var copy = value;
+    value.fetchAppendForWrite().offsetSet("key", 2);
+    ASSERT_EQ(value.offsetGet(1).offsetGet("key"), 2);
+    ASSERT_EQ(copy.length(), 1);
 }
 
 // Test offsetSet on stdClass (not ArrayAccess)

@@ -123,10 +123,10 @@ TEST(helper, same) {
 TEST(helper, clone) {
     try_call([]() { clone(null); }, "Attempt to clone on null");
     var o1 = newObject("ArrayObject");
-    o1.newItem() = "hello";
+    o1.offsetSet(null, "hello");
 
     var o2 = clone(o1);
-    o1.newItem() = "world";
+    o1.offsetSet(null, "world");
 
     ASSERT_EQ(o1.length(), 2);
     ASSERT_EQ(o2.length(), 1);
