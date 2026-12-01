@@ -16,6 +16,7 @@
 
 #include "phpx.h"
 #include "phpx_fake_scope_guard.h"
+#include "exception_state.h"
 #include "runtime_init.h"
 
 #include <zend_observer.h>
@@ -388,9 +389,15 @@ Variant throwException(const Object &e) {
         throwErrorIfOccurred();
         return {};
     }
-    auto zv = NO_CONST_V(e);
-    zval_add_ref(zv);
-    EG(exception) = Z_OBJ_P(zv);
+    zval exception;
+    ZVAL_OBJ_COPY(&exception, e.object());
+    if (EG(current_execute_data) != nullptr) {
+        zend_throw_exception_object(&exception);
+    } else {
+        // AOT callers can propagate PHPX's C++ exception carrier without a
+        // Zend frame. The regular Zend API would dispatch an uncaught error.
+        detail::restoreOwnedException(Z_OBJ(exception));
+    }
     throwErrorIfOccurred();
     return {};
 }

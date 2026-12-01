@@ -333,6 +333,147 @@ TEST(base, throw_non_throwable_object) {
     try_call([&object]() { throwException(object); }, "Cannot throw objects that do not implement Throwable");
 }
 
+TEST(base, throw_object_chains_an_existing_exception_without_leaking) {
+    Object original = newObject("RuntimeException", {"original"});
+    Object replacement = newObject("RuntimeException", {"replacement"});
+    const auto original_refs = original.getRefCount();
+    const auto replacement_refs = replacement.getRefCount();
+
+    try {
+        throwException(original);
+    } catch (zend_object *) {
+        // Leave the first exception pending while throwing the replacement.
+    }
+    Object caught;
+    try {
+        throwException(replacement);
+    } catch (zend_object *) {
+        caught = catchException();
+    }
+
+    ASSERT_TRUE(caught.isObject());
+    EXPECT_EQ(caught.object(), replacement.object());
+    {
+        Variant previous = caught.call("getPrevious");
+        ASSERT_TRUE(previous.isObject());
+        EXPECT_EQ(previous.object(), original.object());
+    }
+    EXPECT_EQ(original.getRefCount(), original_refs + 1);
+    EXPECT_EQ(replacement.getRefCount(), replacement_refs + 1);
+    caught.unset();
+    replacement.unset();
+    EXPECT_EQ(original.getRefCount(), original_refs);
+}
+
+TEST(base, throw_object_preserves_its_existing_previous_chain) {
+    Object original = newObject("RuntimeException", {"original"});
+    Object previous = newObject("RuntimeException", {"previous"});
+    Object replacement = newObject("RuntimeException", {"replacement", 0, previous});
+    try {
+        throwException(original);
+    } catch (zend_object *) {
+    }
+    Object caught;
+    try {
+        throwException(replacement);
+    } catch (zend_object *) {
+        caught = catchException();
+    }
+
+    ASSERT_TRUE(caught.isObject());
+    Object first = caught.call("getPrevious");
+    ASSERT_TRUE(first.isObject());
+    EXPECT_EQ(first.object(), previous.object());
+    Variant last = first.call("getPrevious");
+    ASSERT_TRUE(last.isObject());
+    EXPECT_EQ(last.object(), original.object());
+}
+
+TEST(base, throw_object_can_rethrow_the_same_object) {
+    Object exception = newObject("RuntimeException", {"same object"});
+    const auto refs = exception.getRefCount();
+    try {
+        throwException(exception);
+    } catch (zend_object *) {
+    }
+    Object caught;
+    try {
+        throwException(exception);
+    } catch (zend_object *) {
+        caught = catchException();
+    }
+
+    ASSERT_TRUE(caught.isObject());
+    EXPECT_EQ(caught.object(), exception.object());
+    EXPECT_TRUE(caught.call("getPrevious").isNull());
+    EXPECT_EQ(exception.getRefCount(), refs + 1);
+    caught.unset();
+    EXPECT_EQ(exception.getRefCount(), refs);
+}
+
+TEST(base, throw_object_preserves_a_pending_unwind_exit) {
+    Object replacement = newObject("RuntimeException", {"replacement"});
+    const auto refs = replacement.getRefCount();
+    auto *exit = zend_create_unwind_exit();
+    EG(exception) = exit;
+    zend_object *caught = nullptr;
+    try {
+        throwException(replacement);
+    } catch (zend_object *exception) {
+        caught = exception;
+    }
+    EXPECT_EQ(caught, exit);
+    EXPECT_EQ(EG(exception), exit);
+    catchException();
+    EXPECT_EQ(replacement.getRefCount(), refs);
+}
+
+TEST(base, throw_object_without_a_zend_frame) {
+    const auto result = run_in_child_capture_stdout([]() {
+        Object exception = newObject("RuntimeException", {"without frame"});
+        auto *frame = EG(current_execute_data);
+        zend_object *caught = nullptr;
+        EG(current_execute_data) = nullptr;
+        try {
+            throwException(exception);
+        } catch (zend_object *value) {
+            caught = value;
+        }
+        const bool matched = caught == exception.object() && EG(exception) == caught;
+        EG(current_execute_data) = frame;
+        catchException();
+        return matched ? 0 : 1;
+    });
+    EXPECT_TRUE(result.exited);
+    EXPECT_EQ(result.exit_code, 0) << result.output;
+}
+
+TEST(base, throw_object_chains_exceptions_without_a_zend_frame) {
+    const auto result = run_in_child_capture_stdout([]() {
+        Object original = newObject("RuntimeException", {"original"});
+        Object replacement = newObject("RuntimeException", {"replacement"});
+        auto *frame = EG(current_execute_data);
+        EG(current_execute_data) = nullptr;
+        try {
+            throwException(original);
+        } catch (zend_object *) {
+        }
+        try {
+            throwException(replacement);
+        } catch (zend_object *) {
+        }
+        EG(current_execute_data) = frame;
+        Object caught = catchException();
+        if (!caught.isObject() || caught.object() != replacement.object()) {
+            return 1;
+        }
+        Variant previous = caught.call("getPrevious");
+        return previous.isObject() && previous.object() == original.object() ? 0 : 1;
+    });
+    EXPECT_TRUE(result.exited);
+    EXPECT_EQ(result.exit_code, 0) << result.output;
+}
+
 TEST(base, toSize) {
     auto i1 = php::toSize("hello");
     ASSERT_EQ(i1, 0);

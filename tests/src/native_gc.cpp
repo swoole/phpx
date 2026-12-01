@@ -10,6 +10,7 @@ namespace {
 struct NativeGcCounters {
     int finalized = 0;
     int destroyed = 0;
+    int phpCalls = 0;
 };
 
 struct NativeGcNode {
@@ -115,6 +116,30 @@ const php::NativeTypeDescriptor throwingZendFinalizerType = {
     nullptr,
     destroyNativeNode,
 };
+
+void finalizeAndCallPhp(void *object) {
+    auto *counters = static_cast<NativeGcNode *>(object)->counters;
+    counters->finalized++;
+    if (php::call("strlen", {"cleanup"}).toInt() == 7) {
+        counters->phpCalls++;
+    }
+}
+
+const php::NativeTypeDescriptor phpCallingFinalizerType = {
+    "PhpCallingFinalizerNode",
+    sizeof(NativeGcNode),
+    alignof(NativeGcNode),
+    traceNativeNode,
+    finalizeAndCallPhp,
+    nullptr,
+    destroyNativeNode,
+};
+
+void setPendingException(const php::Object &exception) {
+    zval value;
+    ZVAL_OBJ_COPY(&value, exception.object());
+    zend_throw_exception_object(&value);
+}
 }  // namespace
 
 TEST(wren_gc, uses_stable_native_heap_defaults) {
@@ -542,4 +567,266 @@ TEST(native_gc, finalizer_chain_clears_zend_state_between_callbacks) {
         EXPECT_EQ("first Zend finalizer", exception.call("getMessage").toStdString());
     }
     EXPECT_EQ(nullptr, EG(exception));
+}
+
+TEST(native_gc, collection_preserves_an_existing_exception_and_runs_php_callbacks) {
+    NativeGcCounters counters;
+    auto *node = php::nativeNew<NativeGcNode>(phpCallingFinalizerType);
+    node->counters = &counters;
+    php::Object original = php::newObject("RuntimeException", {"outer"});
+    setPendingException(original);
+    auto *frame = EG(current_execute_data);
+    const bool user_frame = ZEND_USER_CODE(frame->func->type);
+    const auto *opline = user_frame ? frame->opline : nullptr;
+    const auto *before = EG(opline_before_exception);
+    zend_object *unexpected = nullptr;
+    try {
+        php::nativeGcCollect();
+    } catch (zend_object *exception) {
+        unexpected = exception;
+    }
+    EXPECT_EQ(unexpected, nullptr);
+    EXPECT_EQ(EG(exception), original.object());
+    if (user_frame) {
+        EXPECT_EQ(frame->opline, opline);
+    }
+    EXPECT_EQ(EG(opline_before_exception), before);
+    php::catchException();
+    EXPECT_EQ(counters.phpCalls, 1);
+    EXPECT_EQ(counters.finalized, 1);
+    EXPECT_EQ(counters.destroyed, 1);
+}
+
+TEST(native_gc, collection_chains_a_finalizer_exception_to_the_outer_exception) {
+    NativeGcCounters counters;
+    auto *node = php::nativeNew<NativeGcNode>(throwingZendFinalizerType);
+    node->counters = &counters;
+    php::Object original = php::newObject("RuntimeException", {"outer"});
+    setPendingException(original);
+    php::Object caught;
+    try {
+        php::nativeGcCollect();
+    } catch (zend_object *) {
+        caught = php::catchException();
+    }
+    ASSERT_TRUE(caught.isObject());
+    EXPECT_EQ(caught.call("getMessage").toStdString(), "native Zend finalizer failure");
+    EXPECT_EQ(caught.call("getPrevious").object(), original.object());
+    EXPECT_EQ(counters.finalized, 1);
+    EXPECT_EQ(counters.destroyed, 1);
+    EXPECT_NO_THROW(php::nativeGcCollect());
+}
+
+TEST(native_gc, collection_from_php_finally_keeps_the_php_exception_chain) {
+    NativeGcCounters counters;
+    auto *node = php::nativeNew<NativeGcNode>(throwingZendFinalizerType);
+    node->counters = &counters;
+    auto collect = php::newClosure([](INTERNAL_FUNCTION_PARAMETERS, php::Object &, php::Args &) -> php::Variant {
+        php::nativeGcCollect();
+        return {};
+    });
+    php::Variant wrapper = php::eval(R"(
+        return static function ($collect) {
+            try {
+                try { throw new RuntimeException('outer'); }
+                finally { $collect(); }
+            } catch (Throwable $exception) {
+                return [$exception->getMessage(), $exception->getPrevious()?->getMessage()];
+            }
+        };
+    )");
+    php::Array result = php::call(wrapper, {collect});
+    EXPECT_EQ(result.get(0).toStdString(), "native Zend finalizer failure");
+    EXPECT_EQ(result.get(1).toStdString(), "outer");
+    EXPECT_EQ(counters.finalized, 1);
+    EXPECT_EQ(counters.destroyed, 1);
+    EXPECT_EQ(php::call("strlen", {"after exception"}).toInt(), 15);
+}
+
+#ifndef PHP_NANO
+TEST(native_gc, finalizer_chain_preserves_outer_state_and_the_first_exception) {
+    php::NativeFinalizerChain chain;
+    php::Object original = php::newObject("RuntimeException", {"outer"});
+    php::Object first = php::newObject("RuntimeException", {"first"});
+    php::Object second = php::newObject("RuntimeException", {"second"});
+    php::Object saved = php::newObject("RuntimeException", {"saved"});
+    setPendingException(original);
+    GC_ADDREF(saved.object());
+    EG(prev_exception) = saved.object();
+    auto *frame = EG(current_execute_data);
+    const bool user_frame = ZEND_USER_CODE(frame->func->type);
+    const auto *opline = user_frame ? frame->opline : nullptr;
+    const auto *before = EG(opline_before_exception);
+    int callbacks = 0;
+    chain.run([&]() {
+        EXPECT_EQ(EG(exception), nullptr);
+        EXPECT_EQ(EG(prev_exception), nullptr);
+        EXPECT_EQ(php::call("strlen", {"cleanup"}).toInt(), 7);
+        callbacks++;
+        php::throwException(first);
+    });
+    EXPECT_EQ(EG(exception), original.object());
+    EXPECT_EQ(EG(prev_exception), saved.object());
+    if (user_frame) {
+        EXPECT_EQ(frame->opline, opline);
+    }
+    EXPECT_EQ(EG(opline_before_exception), before);
+    chain.run([&]() {
+        callbacks++;
+        php::throwException(second);
+    });
+    php::Object caught;
+    try {
+        chain.rethrow();
+    } catch (zend_object *) {
+        EXPECT_EQ(EG(prev_exception), saved.object());
+        caught = php::catchException();
+    }
+    EXPECT_EQ(callbacks, 2);
+    ASSERT_TRUE(caught.isObject());
+    EXPECT_EQ(caught.object(), first.object());
+    EXPECT_EQ(caught.call("getPrevious").object(), original.object());
+    EXPECT_EQ(saved.getRefCount(), 1);
+    EXPECT_EQ(second.getRefCount(), 1);
+}
+
+TEST(native_gc, shutdown_discards_its_errors_and_preserves_the_callers_exception) {
+    NativeGcCounters counters;
+    auto *node = php::nativeNew<NativeGcNode>(throwingZendFinalizerType);
+    node->counters = &counters;
+    php::Object original = php::newObject("RuntimeException", {"outer"});
+    php::Object saved = php::newObject("RuntimeException", {"saved"});
+    setPendingException(original);
+    GC_ADDREF(saved.object());
+    EG(prev_exception) = saved.object();
+    php::request_shutdown();
+    EXPECT_EQ(EG(exception), original.object());
+    EXPECT_EQ(EG(prev_exception), saved.object());
+    php::request_init();
+    EXPECT_EQ(EG(exception), original.object());
+    EXPECT_EQ(EG(prev_exception), saved.object());
+    php::catchException();
+    EXPECT_EQ(counters.finalized, 1);
+    EXPECT_EQ(counters.destroyed, 1);
+    EXPECT_EQ(saved.getRefCount(), 1);
+}
+#endif
+
+TEST(native_gc, finalizer_chain_restores_outer_state_before_a_bailout) {
+    const auto result = run_in_child_capture_stdout([]() {
+        php::Object original = php::newObject("RuntimeException", {"outer"});
+        setPendingException(original);
+        auto *frame = EG(current_execute_data);
+        const bool user_frame = ZEND_USER_CODE(frame->func->type);
+        const auto *opline = user_frame ? frame->opline : nullptr;
+        const auto *before = EG(opline_before_exception);
+        bool bailed_out = false;
+        zend_try {
+            php::NativeFinalizerChain chain;
+            chain.run([]() { zend_bailout(); });
+        }
+        zend_catch {
+            bailed_out = true;
+        }
+        zend_end_try();
+        const bool restored = EG(exception) == original.object() && (!user_frame || frame->opline == opline) &&
+                              EG(opline_before_exception) == before;
+        php::catchException();
+        return bailed_out && restored ? 0 : 1;
+    });
+    EXPECT_TRUE(result.exited);
+    EXPECT_EQ(result.exit_code, 0) << result.output;
+}
+
+TEST(native_gc, finalizer_chain_rethrow_does_not_repeat_the_throw_hook) {
+    php::NativeFinalizerChain chain;
+    php::Object exception = php::newObject("RuntimeException", {"finalizer"});
+    static int hook_calls = 0;
+    hook_calls = 0;
+    auto *previous_hook = zend_throw_exception_hook;
+    zend_throw_exception_hook = [](zend_object *) { hook_calls++; };
+    chain.run([&]() { php::throwException(exception); });
+    php::Object caught;
+    try {
+        chain.rethrow();
+    } catch (zend_object *) {
+        caught = php::catchException();
+    }
+    zend_throw_exception_hook = previous_hook;
+    EXPECT_EQ(hook_calls, 1);
+    ASSERT_TRUE(caught.isObject());
+    EXPECT_EQ(caught.object(), exception.object());
+}
+
+TEST(native_gc, finalizer_rethrow_preserves_a_pending_unwind_exit) {
+    php::NativeFinalizerChain chain;
+    php::Object exception = php::newObject("RuntimeException", {"finalizer"});
+    auto *exit = zend_create_unwind_exit();
+    EG(exception) = exit;
+    chain.run([&]() { php::throwException(exception); });
+    zend_object *caught = nullptr;
+    try {
+        chain.rethrow();
+    } catch (zend_object *value) {
+        caught = value;
+    }
+    EXPECT_EQ(caught, exit);
+    EXPECT_EQ(EG(exception), exit);
+    php::catchException();
+    EXPECT_EQ(exception.getRefCount(), 1);
+}
+
+TEST(native_gc, finalizer_chain_restores_a_user_frames_exception_instruction) {
+    php::eval("function phpx_finalizer_frame_anchor(): void {}");
+    auto *function = php::getFunction("phpx_finalizer_frame_anchor");
+    php::Object original = php::newObject("RuntimeException", {"outer"});
+    php::Object replacement = php::newObject("RuntimeException", {"finalizer"});
+    setPendingException(original);
+    auto *caller = EG(current_execute_data);
+    const auto *caller_before = EG(opline_before_exception);
+    zend_execute_data frame{};
+    frame.func = function;
+    frame.prev_execute_data = caller;
+    frame.opline = EG(exception_op);
+    EG(current_execute_data) = &frame;
+    EG(opline_before_exception) = function->op_array.opcodes;
+    php::NativeFinalizerChain chain;
+    chain.run([&]() {
+        EXPECT_EQ(frame.opline, function->op_array.opcodes);
+        EXPECT_EQ(php::call("strlen", {"cleanup"}).toInt(), 7);
+        php::throwException(replacement);
+    });
+    EXPECT_EQ(frame.opline, EG(exception_op));
+    EXPECT_EQ(EG(opline_before_exception), function->op_array.opcodes);
+    EXPECT_EQ(EG(exception), original.object());
+    zend_object *caught = nullptr;
+    try {
+        chain.rethrow();
+    } catch (zend_object *exception) {
+        caught = exception;
+    }
+    EG(current_execute_data) = caller;
+    EG(opline_before_exception) = caller_before;
+    php::Object exception = php::catchException();
+    EXPECT_EQ(caught, replacement.object());
+    ASSERT_TRUE(exception.isObject());
+    EXPECT_EQ(exception.call("getPrevious").object(), original.object());
+}
+
+TEST(native_gc, finalizer_cpp_exception_does_not_replace_the_outer_php_exception) {
+    php::NativeFinalizerChain chain;
+    php::Object original = php::newObject("RuntimeException", {"outer"});
+    setPendingException(original);
+    chain.run([]() { throw std::runtime_error("native failure"); });
+    EXPECT_EQ(EG(exception), original.object());
+    bool caught = false;
+    try {
+        chain.rethrow();
+    } catch (const std::runtime_error &exception) {
+        caught = true;
+        EXPECT_STREQ(exception.what(), "native failure");
+    }
+    EXPECT_TRUE(caught);
+    EXPECT_EQ(EG(exception), original.object());
+    php::catchException();
 }

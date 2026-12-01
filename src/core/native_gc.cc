@@ -1,4 +1,5 @@
 #include "phpx.h"
+#include "exception_state.h"
 
 extern "C" {
 #include "wren_gc.h"
@@ -106,6 +107,9 @@ void finalizeObject(void *object) noexcept {
     }
     try {
         type->finalize(object);
+        if (EG(exception) != nullptr) {
+            rememberZendException(EG(exception));
+        }
     } catch (zend_object *exception) {
         rememberZendException(exception);
     } catch (...) {
@@ -126,8 +130,8 @@ void rethrowFinalizerException() {
     if (pending_zend_exception != nullptr) {
         zend_object *exception = pending_zend_exception;
         pending_zend_exception = nullptr;
-        EG(exception) = exception;
-        throw exception;
+        detail::restoreOwnedException(exception);
+        throw EG(exception);
     }
     if (pending_cpp_exception) {
         std::exception_ptr exception = pending_cpp_exception;
@@ -137,14 +141,12 @@ void rethrowFinalizerException() {
 }
 
 void discardPendingFinalizerException() noexcept {
-    if (pending_zend_exception != nullptr) {
-        OBJ_RELEASE(pending_zend_exception);
-        pending_zend_exception = nullptr;
+    zend_object *exception = pending_zend_exception;
+    pending_zend_exception = nullptr;
+    if (exception != nullptr) {
+        OBJ_RELEASE(exception);
     }
     pending_cpp_exception = nullptr;
-    if (EG(exception) != nullptr) {
-        zend_clear_exception();
-    }
 }
 }  // namespace
 
@@ -230,6 +232,21 @@ NativeFinalizerChain::~NativeFinalizerChain() noexcept {
     delete cppException_;
 }
 
+void NativeFinalizerChain::runImpl(void (*callback)(void *), void *context) noexcept {
+    detail::withIsolatedExceptionState([&]() {
+        try {
+            callback(context);
+            if (EG(exception) != nullptr) {
+                remember(EG(exception));
+            }
+        } catch (zend_object *exception) {
+            remember(exception);
+        } catch (...) {
+            rememberCurrentException();
+        }
+    });
+}
+
 void NativeFinalizerChain::remember(zend_object *exception) noexcept {
     if (!failed_) {
         failed_ = true;
@@ -257,8 +274,8 @@ void NativeFinalizerChain::rethrow() {
     if (zendException_ != nullptr) {
         zend_object *exception = zendException_;
         zendException_ = nullptr;
-        EG(exception) = exception;
-        throw exception;
+        detail::restoreOwnedException(exception);
+        throw EG(exception);
     }
     if (cppException_ != nullptr) {
         CppExceptionState *state = cppException_;
@@ -270,7 +287,10 @@ void NativeFinalizerChain::rethrow() {
 }
 
 void *nativeGcAllocate(const NativeTypeDescriptor &type) {
-    void *object = wren_gc_allocate(heap(), type.alignment, &type);
+    void *object = nullptr;
+    detail::withIsolatedExceptionState([&]() {
+        object = wren_gc_allocate(heap(), type.alignment, &type);
+    });
     if (UNEXPECTED(object == nullptr)) {
         throw std::bad_alloc();
     }
@@ -311,7 +331,7 @@ void nativeGcCollect() {
     if (native_heap == nullptr) {
         return;
     }
-    wren_gc_collect(native_heap);
+    detail::withIsolatedExceptionState([&]() { wren_gc_collect(native_heap); });
     rethrowFinalizerException();
 }
 
@@ -333,37 +353,45 @@ void nativeGcRequestInit() noexcept {
     ZEND_ASSERT(native_root_top == nullptr);
     ZEND_ASSERT(native_container_root_top == nullptr);
     ZEND_ASSERT(native_request_roots.empty());
-    discardPendingFinalizerException();
+    detail::withIsolatedExceptionState([]() {
+        discardPendingFinalizerException();
+        zend_clear_exception();
+    });
 }
 
 void nativeGcRequestShutdown() noexcept {
-    // Suspended Fibers may still own C++ root frames when PHP reaches module
-    // RSHUTDOWN. Detach the complete registry in O(1); their later stack
-    // unwinding observes the old epoch and safely skips unlinking.
-    native_root_top = nullptr;
-    native_container_root_top = nullptr;
-    native_root_request_epoch++;
-    const auto clear_request_roots = []() noexcept {
-        for (NativeRootSlot slot : native_request_roots) {
-            slot.clear();
+    detail::withIsolatedExceptionState([]() {
+        // Suspended Fibers may still own C++ root frames when PHP reaches module
+        // RSHUTDOWN. Detach the complete registry in O(1); their later stack
+        // unwinding observes the old epoch and safely skips unlinking.
+        native_root_top = nullptr;
+        native_container_root_top = nullptr;
+        native_root_request_epoch++;
+        const auto clear_request_roots = []() noexcept {
+            for (NativeRootSlot slot : native_request_roots) {
+                slot.clear();
+            }
+        };
+        clear_request_roots();
+        if (native_heap != nullptr) {
+            wren_gc_heap_free(native_heap);
+            native_heap = nullptr;
         }
-    };
-    clear_request_roots();
-    if (native_heap != nullptr) {
-        wren_gc_heap_free(native_heap);
-        native_heap = nullptr;
-    }
-    // A shutdown finalizer may publish its object back into a registered
-    // global/static slot. The heap is nevertheless being destroyed, so clear
-    // those slots again to prevent a dangling pointer from crossing requests.
-    clear_request_roots();
-    native_request_roots.clear();
-    // A finalizer is allowed to call back into TypePHP and may therefore have
-    // created another frame. No such frame may survive into the next request.
-    native_root_top = nullptr;
-    native_container_root_top = nullptr;
-    native_root_request_epoch++;
-    discardPendingFinalizerException();
+        // A shutdown finalizer may publish its object back into a registered
+        // global/static slot. The heap is nevertheless being destroyed, so clear
+        // those slots again to prevent a dangling pointer from crossing requests.
+        clear_request_roots();
+        native_request_roots.clear();
+        // A finalizer is allowed to call back into TypePHP and may therefore have
+        // created another frame. No such frame may survive into the next request.
+        native_root_top = nullptr;
+        native_container_root_top = nullptr;
+        native_root_request_epoch++;
+        discardPendingFinalizerException();
+        // Only this shutdown's errors are visible here; the caller's state is
+        // detached until the isolated callback returns.
+        zend_clear_exception();
+    });
 }
 
 }  // namespace php

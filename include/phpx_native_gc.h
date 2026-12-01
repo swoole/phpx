@@ -127,13 +127,10 @@ class PHPX_API NativeFinalizerChain final {
 
     template <typename Callback>
     void run(Callback &&callback) noexcept {
-        try {
-            std::forward<Callback>(callback)();
-        } catch (zend_object *exception) {
-            remember(exception);
-        } catch (...) {
-            rememberCurrentException();
-        }
+        // Synchronous, non-owning type erasure keeps Zend state management in
+        // the implementation without allocating or changing this class layout.
+        auto invoke = [&callback]() { std::forward<Callback>(callback)(); };
+        runImpl([](void *context) { (*static_cast<decltype(invoke) *>(context))(); }, &invoke);
     }
 
     void rethrow();
@@ -141,6 +138,7 @@ class PHPX_API NativeFinalizerChain final {
   private:
     struct CppExceptionState;
 
+    void runImpl(void (*callback)(void *), void *context) noexcept;
     void remember(zend_object *exception) noexcept;
     void rememberCurrentException() noexcept;
 
