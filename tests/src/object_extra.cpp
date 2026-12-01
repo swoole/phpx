@@ -46,6 +46,52 @@ TEST(object_extra, count_exception) {
     try_call([&obj]() { obj.count(); }, "count failed");
 }
 
+TEST(object_extra, count_user_defined) {
+    eval(R"(
+        class PhpxUserCountable implements Countable {
+            public function __construct(private array $items = []) {}
+            public function count(): int { return count($this->items); }
+        }
+        class PhpxInheritedUserCountable extends PhpxUserCountable {}
+    )");
+
+    for (const auto *class_name : {"PhpxUserCountable", "PhpxInheritedUserCountable"}) {
+        auto obj = newObject(class_name, {Array{1, 2, 3}});
+        ASSERT_EQ(obj.count(), 3);
+        Variant value = obj;
+        ASSERT_EQ(value.length(), 3);
+
+        auto empty = newObject(class_name);
+        ASSERT_EQ(empty.count(), 0);
+        value = empty;
+        ASSERT_EQ(value.length(), 0);
+    }
+}
+
+TEST(object_extra, count_user_defined_exception) {
+    Object obj = eval(R"(
+        return new class implements Countable {
+            public function count(): int { throw new RuntimeException('user count failed'); }
+        };
+    )");
+
+    try_call([&obj]() { obj.count(); }, "user count failed");
+    Variant value = obj;
+    try_call([&value]() { value.length(); }, "user count failed");
+}
+
+TEST(object_extra, count_requires_countable_interface) {
+    Object obj = eval(R"(
+        return new class {
+            public function count(): int { throw new RuntimeException('count must not be called'); }
+        };
+    )");
+
+    ASSERT_EQ(obj.count(), 0);
+    Variant value = obj;
+    ASSERT_EQ(value.length(), 0);
+}
+
 TEST(object_extra, property_exists_exception) {
     eval(R"(
         class PhpxThrowingIsset {

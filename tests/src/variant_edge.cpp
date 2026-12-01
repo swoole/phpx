@@ -50,10 +50,8 @@ TEST(variant_edge, offsetSet_object) {
 }
 
 TEST(variant_edge, offsetSet_rejects_unsupported_scalars) {
-    constexpr const char *error = "Only array/object/string support the offsetSet() method";
+    constexpr const char *error = "Cannot use a scalar value as an array";
 
-    var false_value(false);
-    try_call([&false_value]() { false_value.offsetSet("key", 1); }, error);
     var true_value(true);
     try_call([&true_value]() { true_value.offsetSet("key", 1); }, error);
     var int_value(1);
@@ -143,8 +141,8 @@ TEST(variant_edge, newItem_object) {
     ASSERT_EQ(v.offsetGet(0).toInt(), 2025);
 }
 
-TEST(variant_edge, itemRef_scalar_becomes_array) {
-    var v(42);
+TEST(variant_edge, itemRef_null_becomes_array) {
+    var v;
     auto ref = v.itemRef(0);
     ASSERT_TRUE(v.isArray());
     ASSERT_TRUE(ref.isReference());

@@ -1471,16 +1471,14 @@ TEST(variant, itemUpdate2) {
 
     var arr3 = 1992;
     ASSERT_FALSE(arr3.isArray());
-    arr3.item(2020, true) = "hello";
-    ASSERT_TRUE(arr3.isArray());
-    ASSERT_STREQ(arr3.offsetGet(2020).toCString(), "hello");
+    try_call([&arr3]() { arr3.item(2020, true) = "hello"; }, "Cannot use a scalar value as an array");
+    ASSERT_EQ(arr3.toInt(), 1992);
 
     var arr4 = 1992;
     var sk = "hello";
     ASSERT_FALSE(arr4.isArray());
-    arr4.item(sk, true) = 2026;
-    ASSERT_TRUE(arr4.isArray());
-    ASSERT_EQ(arr4.offsetGet(sk).toInt(), 2026);
+    try_call([&]() { arr4.item(sk, true) = 2026; }, "Cannot use a scalar value as an array");
+    ASSERT_EQ(arr4.toInt(), 1992);
 }
 
 TEST(variant, itemUpdateNumericStringKeyOnNewArray) {
@@ -1547,7 +1545,7 @@ TEST(variant, item5) {
             var arr4 = 1234;
             arr4.newItem();
         },
-        "Only array/object support the newItem() method");
+        "Cannot use a scalar value as an array");
 
     try_call(
         []() {

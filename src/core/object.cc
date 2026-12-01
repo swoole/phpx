@@ -106,10 +106,19 @@ zend_long Object::count() {
         zend_long rv;
         auto rc = obj->handlers->count_elements(obj, &rv);
         throwErrorIfOccurred();
-        return rc == SUCCESS ? rv : 0;
-    } else {
-        return 0;
+        if (rc == SUCCESS) {
+            return rv;
+        }
     }
+    if (instanceof_function(obj->ce, zend_ce_countable)) {
+        auto *count_fn = static_cast<zend_function *>(
+            zend_hash_find_ptr(&obj->ce->function_table, ZSTR_KNOWN(ZEND_STR_COUNT)));
+        Variant retval;
+        zend_call_known_instance_method_with_0_params(count_fn, obj, retval.ptr());
+        throwErrorIfOccurred();
+        return retval.toInt();
+    }
+    return 0;
 }
 
 bool Object::propertyExists(const String &name, PropertyOperation op) const {

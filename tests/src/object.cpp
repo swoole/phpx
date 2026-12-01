@@ -636,7 +636,7 @@ TEST(object, array_property_via_attr) {
     ASSERT_STREQ(prop3.offsetGet(6).toCString(), "erlang");
 
     try_call([&]() { o1.attr("propInt", AttrMode::Update).newItem() = 1899; },
-             "Only array/object support the newItem() method");
+             "Cannot use a scalar value as an array");
 }
 
 TEST(object, update_magic_property_uses_read_write_context) {

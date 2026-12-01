@@ -18,6 +18,7 @@
 #include "phpx_fake_scope_guard.h"
 
 BEGIN_EXTERN_C()
+#include "zend_execute.h"
 #include "zend_smart_str.h"
 END_EXTERN_C()
 
@@ -44,6 +45,36 @@ static void assignTypedReference(zend_reference *reference, const zval *source) 
     if (UNEXPECTED(zend_try_assign_typed_ref_ex(reference, &value, strict) == FAILURE)) {
         throwErrorIfOccurred();
     }
+}
+
+static bool initializeArrayForWrite(Variant &value, bool direct_assignment = false) {
+    zval *source = value.direct_ptr();
+    zval *container = unwrap_zval(source);
+    const auto type = Z_TYPE_P(container);
+    if (UNEXPECTED(type > IS_FALSE)) {
+        throwError("Cannot use a scalar value as an array");
+        return false;
+    }
+    if (Z_ISREF_P(source) && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(source)) &&
+        UNEXPECTED(!zend_verify_ref_array_assignable(Z_REF_P(source)))) {
+        throwErrorIfOccurred();
+        return false;
+    }
+
+    array_init(container);
+    // Zend's writable dimension fetch promotes an existing reference without
+    // reporting false-to-array. Direct dimension assignment still reports it.
+    if (UNEXPECTED(type == IS_FALSE) && (direct_assignment || !Z_ISREF_P(source))) {
+        // Zend converts before reporting the deprecation. Keep the array alive
+        // across the callback, which may throw or replace the original value.
+        Variant converted(container);
+        zend_false_to_array_deprecated();
+        if (!value.isArray() || value.array() != converted.array()) {
+            throwErrorIfOccurred();
+            return false;
+        }
+    }
+    return true;
 }
 
 void Variant::copyFrom(const zval *src) {
@@ -400,8 +431,11 @@ bool Variant::offsetExists(const Variant &key) const {
 void Variant::offsetSet(zend_long offset, const Variant &value) {
     auto zvar = unwrap_ptr();
 
-    if (Z_TYPE_P(zvar) == IS_UNDEF || Z_TYPE_P(zvar) == IS_NULL) {
-        array_init(zvar);
+    if (Z_TYPE_P(zvar) <= IS_FALSE) {
+        if (!initializeArrayForWrite(*this, true)) {
+            return;
+        }
+        zvar = unwrap_ptr();
     }
 
     if (zval_is_array(zvar)) {
@@ -414,20 +448,28 @@ void Variant::offsetSet(zend_long offset, const Variant &value) {
         String tmp(zvar, Ctor::Indirect);
         tmp.offsetSet(offset, value);
     } else {
-        throwError("Only array/object/string support the offsetSet() method, type `%s` given", typeStr());
+        throwError("Cannot use a scalar value as an array");
     }
+    throwErrorIfOccurred();
 }
 
 void Variant::offsetSet(const Variant &key, const Variant &value) {
     auto zvar = unwrap_ptr();
 
-    if (Z_TYPE_P(zvar) == IS_UNDEF || Z_TYPE_P(zvar) == IS_NULL) {
-        array_init(zvar);
+    if (Z_TYPE_P(zvar) <= IS_FALSE) {
+        if (!initializeArrayForWrite(*this, true)) {
+            return;
+        }
+        zvar = unwrap_ptr();
     }
 
     if (zval_is_array(zvar)) {
         Array tmp(zvar, Ctor::Indirect);
-        tmp.set(key, value);
+        if (EXPECTED(key.isString())) {
+            tmp.set(Z_STR_P(key.unwrap_ptr()), value);
+        } else {
+            tmp.set(key, value);
+        }
     } else if (zval_is_object(zvar)) {
         Object tmp(zvar);
         tmp.offsetSet(key, value);
@@ -438,8 +480,9 @@ void Variant::offsetSet(const Variant &key, const Variant &value) {
         String tmp(zvar, Ctor::Indirect);
         tmp.offsetSet(key.toInt(), value);
     } else {
-        throwError("Only array/object/string support the offsetSet() method, type `%s` given", typeStr());
+        throwError("Cannot use a scalar value as an array");
     }
+    throwErrorIfOccurred();
 }
 
 void Variant::offsetUnset(zend_long offset) {
@@ -1104,8 +1147,10 @@ Variant Variant::item(zend_long offset, bool update) {
         }
     } else {
         if (update) {
-            array_init(zvar);
-            retval = zend_hash_index_update(Z_ARRVAL_P(zvar), offset, undef());
+            if (!initializeArrayForWrite(*this)) {
+                return {};
+            }
+            return item(offset, true);
         } else {
             throwError(
                 "Only array/object/string support the item(" ZEND_LONG_FMT ") method, got `%s`", offset, typeStr());
@@ -1113,6 +1158,7 @@ Variant Variant::item(zend_long offset, bool update) {
         }
     }
 
+    throwErrorIfOccurred();
     return Variant{retval, zval_wrap(retval)};
 }
 
@@ -1169,19 +1215,17 @@ Variant Variant::item(const Variant &key, bool update) {
         }
     } else {
         if (update) {
-            array_init(zvar);
-            if (key.isNull()) {
-                retval = zend_hash_next_index_insert(Z_ARRVAL_P(zvar), undef());
-            } else {
-                auto skey = key.toString();
-                retval = zend_symtable_update(Z_ARRVAL_P(zvar), skey.str(), undef());
+            if (!initializeArrayForWrite(*this)) {
+                return {};
             }
+            return item(key, true);
         } else {
             throwError("Only array/object/string support the item() method, type `%s` given", typeStr());
             return Variant{undef()};
         }
     }
 
+    throwErrorIfOccurred();
     return Variant{retval, zval_wrap(retval)};
 }
 
@@ -1341,8 +1385,11 @@ Variant Variant::newItem() {
     zval rv;
     ZVAL_UNDEF(&rv);
 
-    if (zval_is_undef(zvar) || zval_is_null(zvar)) {
-        array_init(zvar);
+    if (Z_TYPE_P(zvar) <= IS_FALSE) {
+        if (!initializeArrayForWrite(*this)) {
+            return {};
+        }
+        zvar = unwrap_ptr();
     }
 
     if (zval_is_array(zvar)) {
@@ -1372,10 +1419,11 @@ Variant Variant::newItem() {
         throwError("[] operator not supported for strings");
         return Variant{};
     } else {
-        throwError("Only array/object support the newItem() method");
+        throwError("Cannot use a scalar value as an array");
         return Variant{};
     }
 
+    throwErrorIfOccurred();
     return Variant{retval, Ctor::Indirect};
 }
 
