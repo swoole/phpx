@@ -307,31 +307,36 @@ void Array::assignInteger(const String &key, Int value) {
     assignIntegerSlot(slot, value);
 }
 
-static bool arrayValueIsset(zval *value) {
-    if (value == nullptr) {
-        return false;
-    }
-    ZVAL_DEREF(value);
-    return Z_TYPE_P(value) != IS_NULL && Z_TYPE_P(value) != IS_UNDEF;
-}
-
 static bool captureArrayPresence(zval *value, Variant &result) {
     // Compute presence before overwriting result: releasing its old value may
     // reenter PHP and invalidate the source bucket. copyFrom() copies the
     // fetched value before releasing the destination's old value.
-    const bool present = arrayValueIsset(value);
-    zval missing;
-    ZVAL_NULL(&missing);
-    result = present ? value : &missing;
+    const bool present = zval_is_set(value);
+    if (EXPECTED(!result.isIndirect() && !result.isReference())) {
+        zval old;
+        ZVAL_COPY_VALUE(&old, result.ptr());
+        if (present) {
+            ZVAL_COPY(result.ptr(), unwrap_zval(value));
+        } else {
+            ZVAL_NULL(result.ptr());
+        }
+        zval_ptr_dtor(&old);
+        throwErrorIfOccurred();
+    } else {
+        zval missing;
+        ZVAL_NULL(&missing);
+        result = present ? value : &missing;
+    }
     return present;
 }
 
+// Keep the existing exported boolean entry points for already-built clients.
 bool Array::issetValue(Int key) const {
-    return arrayValueIsset(zend_hash_index_find(array(), static_cast<zend_ulong>(key)));
+    return zval_is_set(zend_hash_index_find(array(), static_cast<zend_ulong>(key)));
 }
 
 bool Array::issetValue(const String &key) const {
-    return arrayValueIsset(zend_symtable_find(array(), key.str()));
+    return zval_is_set(zend_symtable_find(array(), key.str()));
 }
 
 bool Array::issetValue(Int key, Variant &result) const {
@@ -340,6 +345,41 @@ bool Array::issetValue(Int key, Variant &result) const {
 
 bool Array::issetValue(const String &key, Variant &result) const {
     return captureArrayPresence(zend_symtable_find(array(), key.str()), result);
+}
+
+bool Array::issetStringKey(zend_string *key, Variant &result) const {
+    return captureArrayPresence(zend_hash_find(array(), key), result);
+}
+
+static Int integerOrDefault(zval *value, Int fallback) {
+    if (!zval_is_set(value)) {
+        return fallback;
+    }
+    ZVAL_DEREF(value);
+    if (EXPECTED(Z_TYPE_P(value) == IS_LONG)) {
+        return Z_LVAL_P(value);
+    }
+    Int result;
+    {
+        // Conversion can invoke PHP (notably an object's cast handler). Hold
+        // the source value even if that code unsets or replaces its array.
+        Variant snapshot(value);
+        result = snapshot.toInt();
+    }
+    throwErrorIfOccurred();
+    return result;
+}
+
+Int Array::getInteger(Int key, Int fallback) const {
+    return integerOrDefault(zend_hash_index_find(array(), static_cast<zend_ulong>(key)), fallback);
+}
+
+Int Array::getInteger(const String &key, Int fallback) const {
+    return integerOrDefault(zend_symtable_find(array(), key.str()), fallback);
+}
+
+Int Array::getIntegerStringKey(zend_string *key, Int fallback) const {
+    return integerOrDefault(zend_hash_find(array(), key), fallback);
 }
 
 void Array::setValue(const Variant &key, const Variant &v) {

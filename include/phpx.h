@@ -478,6 +478,13 @@ static inline bool zval_is_ref(const zval *v) {
     return Z_TYPE_P(v) == IS_REFERENCE;
 }
 
+// Array presence keeps false/zero/empty values and rejects null/undefined.
+static inline bool zval_is_set(const zval *value) {
+    if (value == nullptr) { return false; }
+    ZVAL_DEREF(value);
+    return Z_TYPE_P(value) > IS_NULL;
+}
+
 static inline bool zval_is_indirect(const zval *v) {
     return Z_TYPE_P(v) == IS_INDIRECT;
 }
@@ -2246,6 +2253,13 @@ class Array : public Variant {
         checkArray();
     }
     Array(const Variant &v) : Array(v.const_ptr()) {}
+    Array(Variant &&v)
+        : Variant(v.const_ptr(), Z_TYPE_P(v.ptr()) == IS_ARRAY ? Ctor::Move : Ctor::Copy) {
+        // Consume only an ordinary owned array. References and indirect views
+        // must still capture a dereferenced value for PHP by-value semantics.
+        if (Z_TYPE_P(v.ptr()) == IS_ARRAY) { ZVAL_UNDEF(v.ptr()); }
+        checkArray();
+    }
     Array(const ArrayList &list);
     Array(const StrKeyMap &list);
     Array(const StdStrKeyMap &list);
@@ -2360,6 +2374,15 @@ class Array : public Variant {
     bool issetValue(const String &key) const;
     bool issetValue(Int key, Variant &result) const;
     bool issetValue(const String &key, Variant &result) const;
+    // Exact string-key queries require the caller to rule out numeric keys.
+    bool issetStringKey(zend_string *key) const {
+        return zval_is_set(zend_hash_find(array(), key));
+    }
+    bool issetStringKey(zend_string *key, Variant &result) const;
+    // Equivalent to (int)($array[$key] ?? $fallback), with a native fallback.
+    Int getInteger(Int key, Int fallback) const;
+    Int getInteger(const String &key, Int fallback) const;
+    Int getIntegerStringKey(zend_string *key, Int fallback) const;
     template <typename T, enable_if_integral_non_bool<T> = 0>
     void appendValue(T value) {
         zval *target = unwrap_ptr();

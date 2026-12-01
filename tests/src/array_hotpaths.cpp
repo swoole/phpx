@@ -137,3 +137,104 @@ TEST(array_hotpaths, presence_keeps_snapshot_when_releasing_old_result_mutates_s
     EXPECT_EQ(captured.toStdString(), expected);
     EXPECT_EQ(values.count(), 0U);
 }
+
+TEST(array_hotpaths, presence_capture_keeps_destination_reference_views) {
+    Array source(ArrayList{7, String("nine"), nullptr});
+    Variant destination(0);
+    Reference reference = destination.toReference();
+    EXPECT_TRUE(source.issetValue(0L, reference));
+    EXPECT_TRUE(reference.isReference());
+    EXPECT_EQ(destination.toInt(), 7);
+    Array slots(ArrayList{0});
+    Variant view = slots.item(0L, true);
+    ASSERT_TRUE(view.isIndirect());
+    EXPECT_TRUE(source.issetValue(1L, view));
+    EXPECT_TRUE(view.isIndirect());
+    EXPECT_EQ(slots.get(0UL).toStdString(), "nine");
+    EXPECT_FALSE(source.issetValue(2L, view));
+    EXPECT_TRUE(slots.get(0UL).isNull());
+}
+
+TEST(array_hotpaths, integer_selection_uses_php_conversion_and_native_fallback) {
+    Array values(ArrayList{11, 11.75, String("13"), String("-2.5"), false, true,
+        Array(), Array(ArrayList{1}), nullptr, String(""), String("foo")});
+    const Int expected[] = {11, 11, 13, -2, 0, 1, 0, 1, 17, 0, 0};
+    for (Int i = 0; i < 11; ++i) {
+        EXPECT_EQ(values.getInteger(i, 17), expected[i]);
+    }
+    EXPECT_EQ(values.getInteger(-1L, 19), 19);
+    Variant source(23);
+    Reference reference = source.toReference();
+    values.set(String("source"), reference);
+    EXPECT_EQ(values.getInteger(String("source"), 7), 23);
+    reference = Variant(nullptr);
+    EXPECT_EQ(values.getInteger(String("source"), 7), 7);
+}
+
+TEST(array_hotpaths, exact_string_key_queries_preserve_binary_and_nonnumeric_keys) {
+    Array values;
+    values.assignInteger(2L, 29);
+    values.assignInteger(String("02"), 31);
+    String numeric("2"), leadingZero("02"), binary("a\0b", 3), missing("missing");
+    values.assignInteger(binary, 37);
+    EXPECT_EQ(values.getInteger(numeric, 7), 29);
+    EXPECT_EQ(values.getIntegerStringKey(leadingZero.str(), 7), 31);
+    EXPECT_EQ(values.getIntegerStringKey(binary.str(), 7), 37);
+    EXPECT_TRUE(values.issetStringKey(binary.str()));
+    EXPECT_FALSE(values.issetStringKey(missing.str()));
+    Variant result;
+    EXPECT_TRUE(values.issetStringKey(binary.str(), result));
+    EXPECT_EQ(result.toInt(), 37);
+    EXPECT_FALSE(values.issetStringKey(missing.str(), result));
+    EXPECT_TRUE(result.isNull());
+}
+
+TEST(array_hotpaths, array_argument_move_keeps_cow_without_extra_refcount) {
+    Array original(ArrayList{41, 43});
+    Variant argument(original);
+    auto *storage = Z_ARRVAL_P(argument.ptr());
+    const auto references = GC_REFCOUNT(storage);
+    Array converted(std::move(argument));
+    EXPECT_TRUE(argument.isUndef());
+    EXPECT_EQ(converted.array(), storage);
+    EXPECT_EQ(GC_REFCOUNT(storage), references);
+    converted.assignInteger(0L, 47);
+    EXPECT_EQ(original.get(0UL).toInt(), 41);
+    EXPECT_EQ(converted.get(0UL).toInt(), 47);
+}
+
+TEST(array_hotpaths, array_argument_conversion_dereferences_reference_and_indirect_inputs) {
+    Variant source(Array(ArrayList{53}));
+    Reference reference = source.toReference();
+    Variant argument(reference.const_ptr(), Ctor::CopyRef);
+    Array converted(std::move(argument));
+    EXPECT_TRUE(argument.isReference());
+    EXPECT_FALSE(converted.isReference());
+    converted.assignInteger(0L, 59);
+    EXPECT_EQ(Array(reference).get(0UL).toInt(), 53);
+    Array nested(ArrayList{Array(ArrayList{61})});
+    Variant view = nested.item(0L, true);
+    ASSERT_TRUE(view.isIndirect());
+    Array detached(std::move(view));
+    EXPECT_TRUE(view.isIndirect());
+    detached.assignInteger(0L, 67);
+    EXPECT_EQ(Array(nested.get(0UL)).get(0UL).toInt(), 61);
+}
+
+TEST(array_hotpaths, array_argument_conversion_preserves_null_and_failure_inputs) {
+    Variant empty(nullptr);
+    Array converted(std::move(empty));
+    EXPECT_TRUE(empty.isNull());
+    EXPECT_EQ(converted.count(), 0U);
+    Variant invalid("not an array");
+    bool thrown = false;
+    try {
+        Array rejected(std::move(invalid));
+    } catch (zend_object *) {
+        thrown = true;
+        auto error = catchException();
+        EXPECT_TRUE(error.instanceOf("Error"));
+    }
+    EXPECT_TRUE(thrown);
+    EXPECT_EQ(invalid.toStdString(), "not an array");
+}
