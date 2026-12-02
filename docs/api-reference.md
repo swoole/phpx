@@ -125,6 +125,8 @@ Array subset = values.slice(0, 2);
 `Array::emptyValue()` 返回共享的不可变空数组，不分配 HashTable；通过数组
 写入接口首次修改时会分离。`Array()` 仍创建可变表，直接操作 HashTable 的
 低层代码应使用它，或自行确保写入前已分离。
+`Array::withCapacityHint(n)` 仅预留容量，不创建元素；9 至 1,048,576
+范围内的提示使用较大的表头，数据区延迟到首次写入，其他提示返回共享空值。
 `Array::adoptArray(table)` 接管非 null 的 `zend_array*` 的一个自有引用，
 不增加引用计数；调用方不得再释放该引用，不能直接传入借用的指针。
 

@@ -2186,6 +2186,8 @@ class ArrayItem : public Variant {
 };
 
 class Array : public Variant {
+    static Array allocateWithCapacity(size_t capacity);
+
     struct EmptyValueTag {};
     struct OwnedArrayTag {};
 
@@ -2272,6 +2274,13 @@ class Array : public Variant {
     static Array emptyValue() noexcept { return Array(EmptyValueTag{}); }
     // Takes the caller's owned non-null table without incrementing its refcount.
     static Array adoptArray(zend_array *array) noexcept { return Array(OwnedArrayTag{}, array); }
+
+    // Capacity only: leave bucket storage lazy until the first write. Ignore
+    // tiny/oversized predictions so empty or unexpectedly short loops stay cheap.
+    static Array withCapacityHint(Int capacity) {
+        if (capacity <= HT_MIN_SIZE || capacity > (1L << 20)) { return emptyValue(); }
+        return allocateWithCapacity(static_cast<size_t>(capacity));
+    }
 
     Array() {
         initArray(&val);

@@ -671,4 +671,8 @@ Array toArray(const Variant &v) {
     }
     return Array(&result, Ctor::Move);
 }
+Array Array::allocateWithCapacity(size_t capacity) {
+    return Array(capacity);
+}
+
 }  // namespace php

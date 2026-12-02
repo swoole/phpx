@@ -59,3 +59,48 @@ TEST(array_factory, fill_references_retain_the_dereferenced_payload_once_per_ele
     EXPECT_EQ(zero.get(0).toInt(), 1);
     EXPECT_EQ(GC_REFCOUNT(string), refs);
 }
+
+TEST(array_factory, capacity_hint_is_lazy_bounded_and_does_not_add_elements) {
+    const Int sizes[] = {-1, 0, 8, (Int{1} << 20) + 1, ZEND_LONG_MAX};
+    for (Int size : sizes) {
+        auto array = Array::withCapacityHint(size);
+        EXPECT_EQ(array.array(), &zend_empty_array);
+    }
+    auto large = Array::withCapacityHint(1L << 20);
+    EXPECT_EQ(large.count(), 0u);
+    EXPECT_EQ(large.array()->nTableSize, 1u << 20);
+    EXPECT_TRUE(HT_FLAGS(large.array()) & HASH_FLAG_UNINITIALIZED);
+}
+
+TEST(array_factory, predicted_capacity_removes_packed_growth_and_preserves_cow) {
+    auto predicted = Array::withCapacityHint(1024);
+    auto ordinary = Array::emptyValue();
+    unsigned predicted_growth = 0, ordinary_growth = 0;
+    for (Int i = 0; i < 1024; ++i) {
+        auto predicted_size = predicted.array()->nTableSize;
+        auto ordinary_size = ordinary.array()->nTableSize;
+        predicted.appendValue(i);
+        ordinary.appendValue(i);
+        predicted_growth += predicted.array()->nTableSize != predicted_size;
+        ordinary_growth += ordinary.array()->nTableSize != ordinary_size;
+    }
+    EXPECT_EQ(predicted_growth, 0u);
+    EXPECT_EQ(ordinary_growth, 7u);
+    EXPECT_TRUE(predicted.equals(ordinary, true));
+    EXPECT_TRUE(HT_IS_PACKED(predicted.array()));
+    auto copy = predicted;
+    predicted.setValue(0, -1);
+    EXPECT_EQ(copy.get(0).toInt(), 0);
+    EXPECT_EQ(predicted.get(0).toInt(), -1);
+}
+
+TEST(array_factory, capacity_does_not_force_packed_keys_or_change_append_index) {
+    auto array = Array::withCapacityHint(32);
+    array.setValue("name", 7);
+    array.appendValue(9);
+    EXPECT_FALSE(HT_IS_PACKED(array.array()));
+    EXPECT_EQ(array.count(), 2u);
+    EXPECT_EQ(array.get("name").toInt(), 7);
+    EXPECT_EQ(array.get(0).toInt(), 9);
+    EXPECT_EQ(array.array()->nTableSize, 32u);
+}
