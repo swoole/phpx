@@ -393,22 +393,22 @@ Array array_fill(Int start_index, Int count, const Variant &value) {
     if (count < 0) {
         php::throwException(zend_ce_value_error,
                             "array_fill(): Argument #2 ($count) must be greater than or equal to 0");
-        return Array();
+        return Array::emptyValue();
     }
 
     if (count == 0) {
-        return Array();
+        return Array::emptyValue();
     }
 
     // Match Zend's allocation limits before narrowing the requested capacity
     // to uint32_t or evaluating start_index + i in the fill loop.
     if (UNEXPECTED(count > INT_MAX)) {
         php::throwException(zend_ce_value_error, "array_fill(): Argument #2 ($count) is too large");
-        return Array();
+        return Array::emptyValue();
     }
     if (UNEXPECTED(start_index > ZEND_LONG_MAX - count + 1)) {
         php::throwError("Cannot add element to the array as the next element is already occupied");
-        return Array();
+        return Array::emptyValue();
     }
 
     zend_array *dest = zend_new_array(static_cast<uint32_t>(count));
@@ -416,10 +416,17 @@ Array array_fill(Int start_index, Int count, const Variant &value) {
 
     if (start_index == 0) {
         zend_hash_real_init_packed(dest);
+        // Capture the dereferenced value once. Each packed element owns one
+        // reference, so retain them together instead of testing/updating it
+        // again for every element. No conversion or user code runs in this loop.
+        zval seed;
+        ZVAL_COPY_VALUE(&seed, value.unwrap_ptr());
+        if (Z_REFCOUNTED(seed)) {
+            GC_ADDREF_EX(Z_COUNTED(seed), static_cast<uint32_t>(count));
+        }
         ZEND_HASH_FILL_PACKED(dest) {
             for (Int i = 0; i < count; i++) {
-                ZVAL_COPY(&val_copy, value.unwrap_ptr());
-                ZEND_HASH_FILL_ADD(&val_copy);
+                ZEND_HASH_FILL_ADD(&seed);
             }
         }
         ZEND_HASH_FILL_END();
@@ -430,10 +437,7 @@ Array array_fill(Int start_index, Int count, const Variant &value) {
         }
     }
 
-    Array result;
-    zval_ptr_dtor(result.ptr());
-    ZVAL_ARR(result.ptr(), dest);
-    return result;
+    return Array::adoptArray(dest);
 }
 
 }  // namespace php::fn

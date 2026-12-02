@@ -122,6 +122,12 @@ Array subset = values.slice(0, 2);
 `setValue()` / `appendValue()` 实现普通 PHP 值写入并解除输入的间接借用。
 `set()` / `append()` 可以保留显式引用，主要用于需要 `=&` 语义的低层路径。
 
+`Array::emptyValue()` 返回共享的不可变空数组，不分配 HashTable；通过数组
+写入接口首次修改时会分离。`Array()` 仍创建可变表，直接操作 HashTable 的
+低层代码应使用它，或自行确保写入前已分离。
+`Array::adoptArray(table)` 接管非 null 的 `zend_array*` 的一个自有引用，
+不增加引用计数；调用方不得再释放该引用，不能直接传入借用的指针。
+
 遍历项包含 `key` 和 `value`：
 
 ```cpp

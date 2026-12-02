@@ -2186,6 +2186,12 @@ class ArrayItem : public Variant {
 };
 
 class Array : public Variant {
+    struct EmptyValueTag {};
+    struct OwnedArrayTag {};
+
+    explicit Array(EmptyValueTag) noexcept { ZVAL_EMPTY_ARRAY(&val); }
+    Array(OwnedArrayTag, zend_array *array) noexcept { ZVAL_ARR(&val, array); }
+
     static void initArray(zval *array, size_t size = 0) {
         if (size == 0) {
             array_init(array);
@@ -2262,6 +2268,11 @@ class Array : public Variant {
     }
 
   public:
+    // Immutable empty values separate on the first mutation, like Array::unset().
+    static Array emptyValue() noexcept { return Array(EmptyValueTag{}); }
+    // Takes the caller's owned non-null table without incrementing its refcount.
+    static Array adoptArray(zend_array *array) noexcept { return Array(OwnedArrayTag{}, array); }
+
     Array() {
         initArray(&val);
     }
