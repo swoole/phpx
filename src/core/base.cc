@@ -364,6 +364,7 @@ static void initializeBoxResource() noexcept {
 
 static void initializeProcessState() noexcept {
     const auto initialize = []() noexcept {
+        detail::freezeExtensionRegistries();
         initializeBoxResource();
         detail::initializeEmptyString();
         detail::initializeClosureCarrierHandlers();

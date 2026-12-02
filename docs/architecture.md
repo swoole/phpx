@@ -77,6 +77,29 @@ PHPX_EXTENSION() {
 - `onBeforeRequest`：RINIT；
 - `onAfterRequest`：RSHUTDOWN。
 
+依赖、INI 和函数表在 `onStart` 之前配置；类、接口、资源和常量只能在所属
+扩展的 `onStart` 中登记。`info()` 可在这两个启动阶段配置。模块号映射在
+调用 `onStart` 前发布，因此初始化回调可以重入模块信息查询。回调失败时，
+PHPX 撤销模块号映射、INI 和启动标记；已经交给 Zend 的类、函数等不作事务
+回滚，Zend 的模块启动失败路径负责终止加载。Zend bailout 仍遵循引擎的
+不可恢复失败路径，不能作为重试机制。
+
+首次 `php::request_init()` 冻结进程级扩展注册表，此后注册 API 拒绝写入。
+`PHPX_FUNCTION` / `PHPX_METHOD` 自动通过受检接口登记；自定义处理器应使用
+`registerFunctionHandler()` / `registerMethodHandler()` 并检查返回值。
+`function_map` / `method_map` 已收为库内部实现；直接访问表的代码需迁移到
+登记接口和 `findFunctionHandler()` / `findMethodHandler()` 查询接口，并重新
+编译扩展。旧的可变表符号不再导出，避免旧二进制绕过冻结约束。
+注册和 MINIT 必须遵循 Zend 的串行启动顺序；`MODULE_TEMPORARY` 被明确
+拒绝，冻结后通过 `dl()` 或宿主继续加载 PHPX 扩展不受支持。查询不插入
+缺失条目，也不持锁执行用户回调。
+
+PHPX 自有内部函数继续使用 `reserved[3]` 保存处理器指针：全局函数在
+MINIT 的 `onStart` 之前填充，方法在 `Class::activate()` 登记后填充。
+继承方法沿用声明类的缓存，覆盖方法使用自身的处理器。请求中缓存只读；
+缺失时仅查询受检注册表，不回写共享函数描述符。首次请求后也不能再激活
+新的 `Class`，避免晚登记修改持久元数据。
+
 MINIT 创建的扩展、类和函数信息属于持久状态。请求中解析的动态 PHP 类、
 函数、对象和 request cache 不得泄漏到下一个请求；TypePHP 运行时在请求
 关闭阶段主动清理其 request 级状态。

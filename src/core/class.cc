@@ -16,6 +16,7 @@
 
 #include "phpx.h"
 #include "phpx_ext.h"
+#include "runtime_init.h"
 
 BEGIN_EXTERN_C()
 #include "zend_inheritance.h"
@@ -93,12 +94,7 @@ bool Class::registerFunctions(const zend_function_entry *_functions) {
     zend_function_entry *ptr = functions;
     while (ptr->fname) {
         ptr->handler = _exec_method;
-        auto iter1 = method_map.find(class_name);
-        if (iter1 == method_map.end()) {
-            return false;
-        }
-        auto iter2 = iter1->second.find(ptr->fname);
-        if (iter2 == iter1->second.end()) {
+        if (!findMethodHandler(class_name.c_str(), ptr->fname)) {
             error(E_ERROR, "No function named %s", ptr->fname);
             return false;
         }
@@ -116,7 +112,7 @@ bool Class::alias(const char *alias_name) {
 }
 
 bool Class::activate() {
-    if (activated) {
+    if (activated || detail::extensionRegistriesFrozen()) {
         return false;
     }
     /**
@@ -129,6 +125,9 @@ bool Class::activate() {
         ce = zend_register_internal_class(&_ce);
     }
     if (ce == nullptr) {
+        return false;
+    }
+    if (functions && !detail::initializeClassHandlerCaches(ce)) {
         return false;
     }
     /**

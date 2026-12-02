@@ -30,8 +30,12 @@ namespace php {
 class Function;
 class Method;
 
-extern std::unordered_map<std::string, std::map<std::string, Method *>> method_map;
-extern std::unordered_map<std::string, Function *> function_map;
+// Registration is startup-only; lookups never insert. The backing registries
+// are private so callers cannot bypass the freeze at the first request.
+bool registerFunctionHandler(const char *name, Function *handler);
+bool registerMethodHandler(const char *class_name, const char *name, Method *handler);
+Function *findFunctionHandler(const char *name);
+Method *findMethodHandler(const char *class_name, const char *name);
 
 #define PHPX_FN(n) #n, n
 #define PHPX_ME(c, m) #m, c##_##m
@@ -52,7 +56,9 @@ class Function {
       public:                                                                                                          \
         Variant impl(Args &);                                                                                          \
         explicit phpx_function_##func(const char *name) : Function(name) {                                             \
-            function_map[name] = this;                                                                                 \
+            if (!registerFunctionHandler(name, this)) {                                                               \
+                zend_error(E_CORE_ERROR, "Cannot register PHPX function %s", name);                                  \
+            }                                                                                                         \
         }                                                                                                              \
         ~phpx_function_##func() {}                                                                                     \
     };                                                                                                                 \
@@ -78,7 +84,9 @@ class Method {
       public:                                                                                                          \
         Variant impl(Object &_this, Args &);                                                                           \
         phpx_method_##class_##_##method(const char *_class, const char *_name) : Method(_class, _name) {               \
-            method_map[_class][_name] = this;                                                                          \
+            if (!registerMethodHandler(_class, _name, this)) {                                                        \
+                zend_error(E_CORE_ERROR, "Cannot register PHPX method %s::%s", _class, _name);                        \
+            }                                                                                                         \
         }                                                                                                              \
         ~phpx_method_##class_##_##method() {}                                                                          \
     };                                                                                                                 \
@@ -227,7 +235,10 @@ class Extension {
 
     friend zend_result extension_startup(int type, int module_number);
     friend zend_result extension_shutdown(int type, int module_number);
-    bool started = false;
+    friend zend_result extension_before_request(int type, int module_number);
+    friend zend_result extension_after_request(int type, int module_number);
+    enum class Phase : uint8_t { Configured, Starting, Started, Stopping, Stopped };
+    Phase phase = Phase::Configured;
 
     int function_count = 0;
     int deps_count = 0;
@@ -237,7 +248,7 @@ class Extension {
     std::vector<IniEntry> ini_entries;
     std::vector<zend_module_dep> deps_;
 
-    void registerIniEntries(int module_number);
+    zend_result registerIniEntries(int module_number);
     void unregisterIniEntries(int module_number) const;
 
   public:
@@ -266,12 +277,14 @@ class Extension {
     bool registerResource(const char *name, resource_dtor dtor) const;
     template <typename T, enable_if_integral_non_bool<T> = 0>
     void registerConstant(const char *name, T v) const {
+        checkStartupStatus(AFTER_START, __func__);
         zend_register_long_constant(
             name, strlen(name), static_cast<Int>(v), CONST_CS | CONST_PERSISTENT, module.module_number);
     }
     void registerConstant(const char *name, bool v) const;
     template <typename T, enable_if_floating_point<T> = 0>
     void registerConstant(const char *name, T v) const {
+        checkStartupStatus(AFTER_START, __func__);
         zend_register_double_constant(
             name, strlen(name), static_cast<double>(v), CONST_CS | CONST_PERSISTENT, module.module_number);
     }
@@ -282,6 +295,7 @@ class Extension {
     void require(const char *name, const char *version = nullptr);
 
     void info(const std::vector<std::string> &header, const std::vector<std::vector<std::string>> &body) {
+        checkStartupStatus(phase == Phase::Configured ? BEFORE_START : AFTER_START, __func__);
         this->header = header;
         this->body = body;
     }

@@ -1,4 +1,5 @@
 #include "phpx_test.h"
+#include "extension_registry_fixture.h"
 #include "phpx_ext.h"
 #include "phpx_fake_scope_guard.h"
 #include "phpx_func.h"
@@ -137,7 +138,7 @@ static const zend_function_entry builder_interface_methods[] = {
 class GtestBuilderDescribeMethod final : public php::Method {
   public:
     GtestBuilderDescribeMethod() : Method("PhpxGtestBuiltBase", "describe") {
-        php::method_map["PhpxGtestBuiltBase"]["describe"] = this;
+        php::registerMethodHandler("PhpxGtestBuiltBase", "describe", this);
     }
 
     php::Variant impl(php::Object &object, php::Args &args) override {
@@ -296,6 +297,7 @@ static ZEND_FUNCTION(phpx_test_lexical_call_scope) {
 
 // clang-format off
 static const zend_function_entry ext_functions[] = {
+    ZEND_NAMED_FE(phpx_registry_handler, php::_exec_function, arginfo_mixed)
     ZEND_FE(main, arginfo_void) ZEND_FE(phpx_test_generator_sequence, arginfo_mixed)
 	ZEND_FE(phpx_test_generator_yield_from_array, arginfo_mixed)
 	ZEND_FE(phpx_test_generator_yield_from_generator, arginfo_mixed)
@@ -348,6 +350,9 @@ static void registerLifecycleConstantFixtures() {
 }
 
 static PHP_MINIT_FUNCTION(phpx_gtest_runtime) {
+    if (initializeExtensionRegistryFixture(type, module_number) == FAILURE) {
+        return FAILURE;
+    }
     registerLifecycleConstantFixtures();
     typephp_register_fiber_generator_class();
     static GtestBuilderDescribeMethod builder_describe_method;
@@ -470,7 +475,7 @@ static PHP_MSHUTDOWN_FUNCTION(phpx_gtest_runtime) {
     gtest_builder_base = nullptr;
     gtest_builder_child = nullptr;
     gtest_builder_direct_child = nullptr;
-    return SUCCESS;
+    return shutdownExtensionRegistryFixture(type, module_number);
 }
 
 static zend_module_entry phpx_gtest_module = {
