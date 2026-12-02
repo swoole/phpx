@@ -375,7 +375,7 @@ Variant Variant::offsetGet(const Variant &key) const {
         String tmp(zvar, Ctor::Indirect);
         return tmp.offsetGet(key.toInt());
     } else if (zval_is_array(zvar)) {
-        if (key.isFloat()) {
+        if (key.isBool() || key.isFloat()) {
             const auto offset = key.toInt();
             throwErrorIfOccurred();
             return offsetGet(offset);
@@ -420,6 +420,11 @@ bool Variant::offsetExists(const Variant &key) const {
         String tmp(zvar, Ctor::Indirect);
         return tmp.offset(key.toInt()) != -1;
     } else if (zval_is_array(zvar)) {
+        // Normalize bool keys only for native arrays; ArrayAccess receives
+        // the original key, including its boolean type.
+        if (key.isBool()) {
+            return offsetExists(key.toInt());
+        }
         if (EXPECTED(key.isString())) {
             return zend_symtable_exists(Z_ARRVAL_P(zvar), Z_STR_P(key.unwrap_ptr()));
         }
