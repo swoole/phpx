@@ -487,26 +487,6 @@ TEST(array, init) {
     ASSERT_EQ(a4.count(), 0);
 }
 
-TEST(array, search) {
-    Array arr = create_list();
-    Variant v1{"php"};
-    Variant v2{"python"};
-    Variant v3{"not-exists"};
-
-    ASSERT_EQ(arr.search(v1).toInt(), 0);
-    ASSERT_EQ(arr.search(v2).toInt(), 3);
-    ASSERT_TRUE(arr.search(v3).isFalse());
-
-    Array arr2 = create_map();
-    Variant v4{3};
-    ASSERT_STREQ(arr2.search(v4).toCString(), "php");
-
-    Array arr3;
-    Variant v5("hello");
-    arr3.set(1990, v5);
-    ASSERT_EQ(arr3.search(v5).toInt(), 1990);
-}
-
 TEST(array, update) {
     Array arr = create_map();
     arr["php"] = 999;
@@ -572,15 +552,6 @@ TEST(array, foreach_ref) {
 
     ASSERT_EQ(arr.get("php").toInt(), 9);
     ASSERT_EQ(arr.get("node.js").toInt(), 15);
-}
-
-TEST(array, contains) {
-    Array arr = create_list();
-    Variant v1{"php"};
-    ASSERT_TRUE(arr.contains(v1));
-
-    Variant v2{"null"};
-    ASSERT_FALSE(arr.contains(v2));
 }
 
 TEST(array, join) {

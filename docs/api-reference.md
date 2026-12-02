@@ -113,11 +113,15 @@ values.del("name");
 values.count();
 values.empty();
 values.isList();
-values.contains(2);
-values.search(2);
+php::fn::in_array(2, values);
+php::fn::array_search(2, values);
 values.sort();
 Array subset = values.slice(0, 2);
 ```
+
+按值搜索统一使用 `phpx_std.h` 中的 `php::fn::in_array()` 和
+`php::fn::array_search()`，参数顺序为待查值、数组、可选的严格比较标记。
+原 `Array::contains()` / `Array::search()` 已移除。
 
 `setValue()` / `appendValue()` 实现普通 PHP 值写入并解除输入的间接借用。
 `set()` / `append()` 可以保留显式引用，主要用于需要 `=&` 语义的低层路径。

@@ -2519,8 +2519,6 @@ class Array : public Variant {
     bool isList() const {
         return zend_array_is_list(array());
     }
-    Variant search(const Variant &_other_var, bool strict = false) const;
-    bool contains(const Variant &_other_var, bool strict = false) const;
     String join(const String &delim);
     void merge(const Array &source);
     /**

@@ -42,7 +42,7 @@ PHP 原生数组最终只存储 int 或 string 键。自定义 `ArrayAccess` 的
 | **null 写入** | **追加到下一整数索引** | **有意区别于 PHP 写入空字符串键** |
 | 空字符串 `""` | 空字符串键 | 一致 |
 
-resource／array／object 修复覆盖 `Array::get/set/del`、`Variant::offsetGet/offsetExists/offsetSet/offsetUnset`、`item/itemRef` 及使用这些入口的 exists/unset 操作链。Reference/Indirect 键同样生效，不新增模板重载或通用转换器。
+resource／array／object 修复覆盖 `Array::get/set/del`、`Variant::offsetGet/offsetExists/offsetSet/offsetUnset`、`item/itemRef` 及使用这些入口的 exists/unset 操作链。独立 Reference/Indirect 键同样生效，不新增模板重载或通用转换器。TypePHP 保证不产生嵌套包装；手工构造的 Indirect/Reference 嵌套属于未定义行为，不作为兼容或回归目标。
 
 `Variant::offsetExists()` 对原生数组检查键是否存在，即使值为 null 也为 true；`php::exists()` 接近 PHP 的 `isset()`，还要求值非 null。不能将这两个 API 当成相同的存在性判断。
 

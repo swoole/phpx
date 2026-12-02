@@ -119,33 +119,6 @@ TEST(array_extra, std_string_key_initializer_matches_zend_string_semantics) {
     ASSERT_EQ(result.get(padded).toInt(), 2);
 }
 
-// Test search with strict mode
-TEST(array_extra, search_strict) {
-    Array arr = create_map();
-    ASSERT_STREQ(arr.search(3).toCString(), "php");
-    ASSERT_STREQ(arr.search(3, true).toCString(), "php");
-
-    // Strict search - 3L doesn't match "3"
-    auto result = arr.search("3", true);
-    ASSERT_TRUE(result.isFalse());
-}
-
-// Test contains with strict mode
-TEST(array_extra, contains_strict) {
-    Array arr;
-    arr.append("1");
-    arr.append("2");
-    arr.append(3);
-
-    ASSERT_TRUE(arr.contains("1"));
-    ASSERT_TRUE(arr.contains("1", true));
-    ASSERT_TRUE(arr.contains(3));
-    ASSERT_TRUE(arr.contains(3, true));
-    ASSERT_FALSE(arr.contains("3", true));
-    ASSERT_FALSE(arr.contains(99));
-    ASSERT_FALSE(arr.contains(99, true));
-}
-
 TEST(array_extra, append_value_primitive_overloads_preserve_types_and_cow) {
     Array values;
     values.appendValue(42L);
@@ -475,14 +448,6 @@ TEST(array_extra, append_types) {
     ASSERT_STREQ(arr[2].toCString(), "string");
     ASSERT_TRUE(arr[3].toBool());
     ASSERT_FALSE(arr[4].toBool());
-}
-
-// Test contains with string key array
-TEST(array_extra, contains_with_key_array) {
-    Array arr = create_map();
-    ASSERT_TRUE(arr.contains(1));
-    ASSERT_TRUE(arr.contains(2));
-    ASSERT_FALSE(arr.contains(999));
 }
 
 // Test empty check on array with items

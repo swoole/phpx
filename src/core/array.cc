@@ -467,24 +467,6 @@ bool Array::del(const Variant &key) {
     }
 }
 
-Variant Array::search(const Variant &_other_var, bool strict) const {
-    for (auto i = begin(); i != end(); i++) {
-        if (i.value().equals(_other_var, strict)) {
-            return i.key();
-        }
-    }
-    return false;
-}
-
-bool Array::contains(const Variant &_other_var, bool strict) const {
-    for (auto i = begin(); i != end(); i++) {
-        if (i.value().equals(_other_var, strict)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 String Array::join(const String &delim) {
     zval retval;
     ZVAL_UNDEF(&retval);
