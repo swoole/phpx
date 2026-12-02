@@ -21,6 +21,15 @@ jobs:
             coverage: "OFF"
     steps:
       - uses: actions/checkout@v4
+      - name: Detect build concurrency
+        run: |
+          jobs="$(nproc)"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${jobs}" >> "${GITHUB_ENV}"
+          echo "PHP_COMPILER_JOBS=${jobs}" >> "${GITHUB_ENV}"
+          echo "CARGO_BUILD_JOBS=${jobs}" >> "${GITHUB_ENV}"
+          echo "CTEST_PARALLEL_LEVEL=${jobs}" >> "${GITHUB_ENV}"
+          echo "MAKEFLAGS=-j${jobs}" >> "${GITHUB_ENV}"
+          echo "MFLAGS=-j${jobs}" >> "${GITHUB_ENV}"
       - name: Checkout phpy
         uses: actions/checkout@v4
         with:
@@ -49,7 +58,7 @@ jobs:
         run: |
           phpize
           ./configure
-          make -j$(nproc)
+          make -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
       - name: Enable phpy for native bridge tests
         working-directory: third_party/phpy
         run: |
@@ -72,7 +81,7 @@ jobs:
       - name: Build
         run: |
           cmake . -D CODE_COVERAGE=${{ matrix.coverage }} || exit 1
-          make VERBOSE=1 -j$(nproc)
+          make VERBOSE=1 -j"${CMAKE_BUILD_PARALLEL_LEVEL}"
       - name: Run google tests
         run: |
           # sudo sh -c 'echo 0 > /proc/sys/kernel/randomize_va_space'
@@ -118,6 +127,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Detect build concurrency
+        run: |
+          jobs="$(sysctl -n hw.logicalcpu)"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=${jobs}" >> "${GITHUB_ENV}"
+          echo "PHP_COMPILER_JOBS=${jobs}" >> "${GITHUB_ENV}"
+          echo "CARGO_BUILD_JOBS=${jobs}" >> "${GITHUB_ENV}"
+          echo "CTEST_PARALLEL_LEVEL=${jobs}" >> "${GITHUB_ENV}"
+          echo "MAKEFLAGS=-j${jobs}" >> "${GITHUB_ENV}"
+          echo "MFLAGS=-j${jobs}" >> "${GITHUB_ENV}"
+
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
@@ -162,7 +181,7 @@ jobs:
             -D BUILD_TESTS=OFF \
             -D BUILD_EXT=OFF \
             -D php_dir="${PHP_HOME}"
-          cmake --build build-platform --target phpx --parallel 2
+          cmake --build build-platform --target phpx --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}"
 
       - name: Verify build output
         run: |
@@ -182,6 +201,16 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Detect build concurrency
+        shell: pwsh
+        run: |
+          $jobs = [Environment]::ProcessorCount
+          "CMAKE_BUILD_PARALLEL_LEVEL=$jobs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PHP_COMPILER_JOBS=$jobs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CARGO_BUILD_JOBS=$jobs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CTEST_PARALLEL_LEVEL=$jobs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "VCPKG_MAX_CONCURRENCY=$jobs" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
@@ -380,7 +409,7 @@ jobs:
               throw "PHPX configuration failed with exit code $LASTEXITCODE"
           }
 
-          cmake --build build-platform --target phpx --parallel 2
+          cmake --build build-platform --target phpx --parallel $env:CMAKE_BUILD_PARALLEL_LEVEL
           if ($LASTEXITCODE -ne 0) {
               throw "PHPX build failed with exit code $LASTEXITCODE"
           }

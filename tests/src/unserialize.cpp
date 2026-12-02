@@ -212,6 +212,57 @@ TEST(unserialize, nested_calls_restore_outer_class_policy_on_success_and_error) 
     }
 }
 
+TEST(unserialize, nested_result_slots_survive_until_outer_native_or_phpx_parse_finishes) {
+    for (bool native_outer : {false, true}) {
+        for (bool failed_inner : {false, true}) {
+            SCOPED_TRACE(native_outer ? "native outer parse" : "PHPX outer parse");
+            SCOPED_TRACE(failed_inner ? "failed inner parse" : "successful inner parse");
+            defineUnserializeFixtures();
+            bool called = false;
+            auto callback = newClosure([&](INTERNAL_FUNCTION_PARAMETERS, Object &, Args &) -> Variant {
+                called = true;
+                Variant input = failed_inner ? "a:2:{i:0;i:42;i:1;" : "a:1:{i:0;i:42;}";
+                auto nested = input.unserialize();
+                EXPECT_EQ(nested.isNull(), failed_inner);
+                // The outer payload will refer to this parse's root and its
+                // first value after this local result has been destroyed.
+                return {};
+            });
+            global("phpx_unserialize_callback") = callback;
+            Variant input = "a:3:{i:0;C:21:\"PhpxNestedUnserialize\":0:{}i:1;R:3;i:2;R:4;}";
+            auto result = native_outer ? call("unserialize", {input}) : input.unserialize();
+            global("phpx_unserialize_callback").unset();
+            ASSERT_TRUE(called);
+            if (failed_inner) {
+                // Zend invalidates references added by a failed nested parse.
+                ASSERT_TRUE(native_outer ? result.isFalse() : result.isNull());
+                continue;
+            }
+            ASSERT_TRUE(result.isArray());
+            ASSERT_EQ(result.offsetGet(1).offsetGet(0), 42);
+            ASSERT_EQ(result.offsetGet(2), 42);
+            result.item(2, true) = 99;
+            ASSERT_EQ(result.offsetGet(1).offsetGet(0), 99);
+        }
+    }
+}
+
+TEST(unserialize, result_references_and_cycles_survive_context_cleanup) {
+    Variant input = "a:2:{i:0;s:5:\"value\";i:1;R:2;}";
+    auto result = input.unserialize();
+    result.item(0, true) = "changed";
+    ASSERT_EQ(result.offsetGet(1), "changed");
+
+    Variant cyclic_input = "O:8:\"stdClass\":1:{s:4:\"self\";r:1;}";
+    auto cyclic = cyclic_input.unserialize();
+    ASSERT_TRUE(cyclic.isObject());
+    ASSERT_EQ(cyclic.attr("self").object(), cyclic.object());
+    auto weak = callStaticMethod("WeakReference", "create", {cyclic});
+    cyclic.unset();
+    call("gc_collect_cycles");
+    ASSERT_TRUE(weak.call("get").isNull());
+}
+
 TEST(unserialize, stringable_class_names_cannot_invalidate_source_or_options) {
     defineUnserializeFixtures();
     var input = newObject("PhpxUnserializeData").serialize();

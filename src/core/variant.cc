@@ -1197,17 +1197,13 @@ Variant unserializeValue(const Variant &value, const Array *options) {
     size_t length = input.length();
     const unsigned char *end = data + length;
     if (configured && !EG(exception)) {
-        // Nested calls share Zend's reference table. Keep their result zvals
-        // in that table's storage until the outermost parse has finished.
-        zval *target = BG(unserialize).level > 1 ? var_tmp_var(&context.data) : retval.ptr();
+        // var_tmp_var() is PHPAPI. Its Zend-owned storage keeps nested results
+        // alive in the reference table shared with native PHP callers, without
+        // accessing basic_globals_id, which Windows PHP does not export.
+        zval *target = var_tmp_var(&context.data);
         parsed = php_var_unserialize(target, &data, end, &context.data);
-        if (!parsed && target == retval.ptr()) {
-            zval_ptr_dtor(retval.ptr());
-            ZVAL_NULL(retval.ptr());
-        } else if (parsed && target != retval.ptr()) {
+        if (parsed) {
             ZVAL_COPY(retval.ptr(), target);
-        } else if (parsed && Z_REFCOUNTED_P(retval.ptr())) {
-            gc_check_possible_root(Z_COUNTED_P(retval.ptr()));
         }
     }
     // Deferred __wakeup()/__unserialize() callbacks run during destruction.
