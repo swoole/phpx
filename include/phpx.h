@@ -153,12 +153,17 @@ PHPX_API Variant constant(const String &cls, const String &name);
 PHPX_API Variant constant(zend_class_entry *ce, const String &name);
 PHPX_API Variant classConstant(const Variant &target, const Variant &name, zend_class_entry *scope = nullptr);
 PHPX_API Variant classConstant(zend_class_entry *ce, const Variant &name, zend_class_entry *scope = nullptr);
+// Privileged TypePHP placeholder initialization/cleanup, not PHP assignment:
+// type, visibility and final restrictions are not enforced; null may clear a
+// typed placeholder. Shared persistent descriptors cannot be updated directly.
 PHPX_API bool updateConstant(const String &cls, const String &name, const Variant &data);
 PHPX_API bool updateConstant(zend_class_entry *ce, const String &name, const Variant &data);
 PHPX_API void initGlobal(const String &name, Variant &var);
 PHPX_API void unsetGlobal(const String &name);
 #ifndef PHPX_NANO
 PHPX_API Variant include(Variant file, IncludeType type = INCLUDE);
+// Uses a private symbol table initialized from scope; explicit references in
+// scope still alias their original storage, as with a PHP array value copy.
 PHPX_API Variant include(Variant file, IncludeType type, const Array &scope);
 PHPX_API Variant eval(const String &script, const char *filename = nullptr);
 #endif

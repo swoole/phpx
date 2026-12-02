@@ -270,17 +270,56 @@ bool updateConstant(const String &cls, const String &name, const Variant &data) 
 }
 
 bool updateConstant(zend_class_entry *ce, const String &name, const Variant &data) {
-    auto constant_name = name.str();
-    auto c = (zend_class_constant *) zend_hash_find_ptr(CE_CONSTANTS_TABLE(ce), constant_name);
-    if (c != NULL) {
-        zval old = c->value;
-        ZVAL_COPY(&c->value, data.const_ptr());
-        zval_ptr_dtor(&old);
-        throwErrorIfOccurred();
-        return true;
-    } else {
+    if (UNEXPECTED(ce == nullptr)) {
         return false;
     }
+    // TypePHP fills request-time placeholders, including typed/final/private
+    // constants, and clears them to null at request shutdown. This is not a
+    // PHP assignment. Capture a value, never a borrowed slot or reference.
+    Variant replacement(data);
+    if (UNEXPECTED(replacement.isUndef() || replacement.type() == IS_CONSTANT_AST)) {
+        throwError("Class constant replacement must be a runtime value");
+        return false;
+    }
+
+    auto constant_name = name.str();
+    // Zend's public accessor creates request-local descriptors for persistent
+    // AST placeholders. Other entries in that table may still be shared.
+    auto *c = static_cast<zend_class_constant *>(zend_hash_find_ptr(CE_CONSTANTS_TABLE(ce), constant_name));
+    if (c == nullptr) {
+        return false;
+    }
+    const auto *declaring_class = c->ce;
+    const auto is_shared_prototype = [&](const zend_class_entry *origin) {
+        return origin != nullptr &&
+               (origin->type == ZEND_INTERNAL_CLASS ||
+                (origin->ce_flags & (ZEND_ACC_IMMUTABLE | ZEND_ACC_PRELOADED))) &&
+               c == zend_hash_find_ptr(&origin->constants_table, constant_name);
+    };
+    bool shared = is_shared_prototype(declaring_class);
+    // Internal inheritance can copy a persistent descriptor while keeping its
+    // original declaring class. A user class may then inherit that copy too.
+    for (auto *origin = ce; !shared && origin != nullptr; origin = origin->parent) {
+        shared = is_shared_prototype(origin);
+        for (uint32_t i = 0; !shared && i < origin->num_interfaces; ++i) {
+            shared = is_shared_prototype(origin->interfaces[i]);
+        }
+    }
+    if (UNEXPECTED(shared)) {
+        throwError("Cannot update shared class constant %s::%s without request-local storage",
+                   ZSTR_VAL(declaring_class->name), name.data());
+        return false;
+    }
+
+    // Superseded AST initializers need not be evaluated. Keep descriptor flags
+    // in value.u2, publish the new value before releasing the old one, and let
+    // Zend handle the old value's ownership (including immutable ASTs).
+    zval old = c->value;
+    ZVAL_COPY_VALUE(&c->value, replacement.ptr());
+    ZVAL_UNDEF(replacement.ptr());
+    zval_ptr_dtor(&old);
+    throwErrorIfOccurred();
+    return true;
 }
 
 void exit(const Variant &status) {
@@ -979,10 +1018,21 @@ Variant include(Variant file, IncludeType type) {
 }
 
 Variant include(Variant file, IncludeType type, const Array &scope) {
-    std::string path = file.toStdString();
-    file.unset();
-    PersistentZendString stable_file(path);
-    return include_impl(stable_file.get(), type, nullptr, Z_ARR_P(scope.const_ptr()));
+    // The const scope supplies initial variables. Zend writes CV bindings and
+    // included variables into this table, so it must own a private writable
+    // copy even if scope wraps a reference or an immutable empty array.
+    Variant result;
+    do {
+        Array symbols(scope);
+        SEPARATE_ARRAY(symbols.ptr());
+        std::string path = file.toStdString();
+        file.unset();
+        PersistentZendString stable_file(path);
+        result = include_impl(stable_file.get(), type, nullptr, symbols.array());
+    } while(0);
+    // Releasing variables created by the included file may run destructors.
+    throwErrorIfOccurred();
+    return result;
 }
 
 Variant eval(const String &script, const char *filename) {

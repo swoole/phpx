@@ -211,6 +211,17 @@ Variant evaluated = php::eval("return 42;");
 同时提供类常量、更新 TypePHP 常量、初始化/删除全局变量等重载。执行
 `include()` 和 `eval()` 时必须遵守当前 request 与异常边界。
 
+`include(file, type, scope)` 使用由 `scope` 初始化的独立符号表。包含文件
+中新建、覆盖或删除变量不会修改传入数组；数组中显式保存的引用仍然共享
+原存储，对象也保留 PHP 的共享对象语义。
+
+`updateConstant()` 是 TypePHP 的特权生命周期接口：初始化占位值，并在
+请求清理时允许写入 `null`，不执行 PHP 赋值的类型、可见性或 `final`
+限制。它保存解引用后的值，不保留调用方的引用或借用槽位，也不会求值
+即将被替换的 AST 初始化表达式。持久类必须已有 Zend 支持的请求本地
+常量描述符，例如 TypePHP 生成的 AST 占位；直接更新持久模板或 opcache
+共享描述符会抛出错误。目标常量不存在时返回 `false`。
+
 ## 错误和异常
 
 ```cpp

@@ -13,6 +13,10 @@
 #include <iostream>
 #include <type_traits>
 
+BEGIN_EXTERN_C()
+#include "zend_ast.h"
+END_EXTERN_C()
+
 using namespace std;
 
 static string root_path;
@@ -305,7 +309,46 @@ static const zend_function_entry ext_functions[] = {
 // clang-format on
 
 
+static zend_class_entry *gtest_lifecycle_constants_ce = nullptr;
+
+static void registerLifecycleConstantFixtures() {
+    zend_class_entry ce;
+    INIT_CLASS_ENTRY(ce, "PhpxGtestLifecycleConstants", nullptr);
+    gtest_lifecycle_constants_ce = zend_register_internal_class(&ce);
+
+    // Match the immutable AST placeholder emitted by TypePHP's gen_stub.php.
+    auto *ast_ref = static_cast<zend_ast_ref *>(pemalloc(sizeof(zend_ast_ref) + sizeof(zend_ast_zval), 1));
+    GC_SET_REFCOUNT(ast_ref, 1);
+    GC_TYPE_INFO(ast_ref) = GC_CONSTANT_AST | ((GC_PERSISTENT | GC_IMMUTABLE) << GC_FLAGS_SHIFT);
+    auto *ast = reinterpret_cast<zend_ast_zval *>(GC_AST(ast_ref));
+    ast->kind = ZEND_AST_ZVAL;
+    ast->attr = 0;
+    ZVAL_EMPTY_ARRAY(&ast->val);
+    Z_LINENO(ast->val) = 0;
+    zval value;
+    Z_TYPE_INFO(value) = IS_CONSTANT_AST;
+    Z_AST(value) = ast_ref;
+    zend_string *name = zend_string_init_interned(ZEND_STRL("ITEMS"), true);
+    zend_declare_typed_class_constant(gtest_lifecycle_constants_ce, name, &value,
+                                      ZEND_ACC_PUBLIC | ZEND_ACC_FINAL, nullptr,
+                                      ZEND_TYPE_INIT_CODE(IS_ARRAY, false, 0));
+    zend_declare_class_constant_long(gtest_lifecycle_constants_ce, ZEND_STRL("SHARED"), 7);
+
+    zend_class_entry child;
+    INIT_CLASS_ENTRY(child, "PhpxGtestLifecycleChild", nullptr);
+    auto *child_ce = zend_register_internal_class_ex(&child, gtest_lifecycle_constants_ce);
+    // TypePHP also reserves a map-pointer slot for inherited AST constants.
+    if ((child_ce->ce_flags & ZEND_ACC_HAS_AST_CONSTANTS) && !ZEND_MAP_PTR(child_ce->mutable_data)) {
+        ZEND_MAP_PTR_INIT(child_ce->mutable_data, static_cast<zend_class_mutable_data *>(zend_map_ptr_new()));
+    }
+
+    zend_class_entry unprepared;
+    INIT_CLASS_ENTRY(unprepared, "PhpxGtestUnpreparedConstantChild", nullptr);
+    zend_register_internal_class_ex(&unprepared, gtest_lifecycle_constants_ce);
+}
+
 static PHP_MINIT_FUNCTION(phpx_gtest_runtime) {
+    registerLifecycleConstantFixtures();
     typephp_register_fiber_generator_class();
     static GtestBuilderDescribeMethod builder_describe_method;
 
@@ -411,6 +454,13 @@ static PHP_MINIT_FUNCTION(phpx_gtest_runtime) {
 }
 
 static PHP_MSHUTDOWN_FUNCTION(phpx_gtest_runtime) {
+    // Zend's internal-class AST destructor expects enum initializers. TypePHP
+    // frees its own persistent placeholder block before class destruction.
+    auto *placeholder = static_cast<zend_class_constant *>(
+        zend_hash_str_find_ptr(&gtest_lifecycle_constants_ce->constants_table, ZEND_STRL("ITEMS")));
+    pefree(Z_AST(placeholder->value), 1);
+    ZVAL_NULL(&placeholder->value);
+    gtest_lifecycle_constants_ce = nullptr;
     typephp_unregister_fiber_generator_class();
     gtest_hooked_ce = nullptr;
     gtest_hooked_child_ce = nullptr;
