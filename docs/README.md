@@ -12,6 +12,7 @@ PHPX 是面向 PHP 8.4/8.5 的 C++17 Zend API 封装，当前聚焦两项能力�
 - [扩展与运行时架构](architecture.md)
 - [API 参考](api-reference.md)
 - [核心类型与所有权](core-classes.md)
+- [PHP 与 PHPX 的数组／对象键行为对比](key-semantics-comparison.md)
 - [示例项目](examples-guide.md)
 - [最佳实践](best-practices.md)
 

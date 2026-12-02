@@ -245,9 +245,12 @@ Array &Array::operator=(const IntKeyMap &list) {
 }
 
 void Array::set(const Variant &key, const Variant &v) {
+    if (UNEXPECTED(key.isArray() || key.isObject())) {
+        throwExceptionEx(zend_ce_type_error, 0, "Illegal offset type");
+    }
     if (key.isNull()) {
         append(v);
-    } else if (key.isBool() || key.isInt() || key.isFloat()) {
+    } else if (key.isInt() || UNEXPECTED(key.isBool() || key.isFloat() || key.isResource())) {
         set(key.toInt(), v);
     } else {
         auto skey = key.toString();
@@ -433,7 +436,10 @@ void Array::append(Variant &&v) {
 }
 
 Variant Array::get(const Variant &key) const {
-    if (key.isBool() || key.isInt() || key.isFloat()) {
+    if (UNEXPECTED(key.isArray() || key.isObject())) {
+        throwExceptionEx(zend_ce_type_error, 0, "Illegal offset type");
+    }
+    if (key.isInt() || UNEXPECTED(key.isBool() || key.isFloat() || key.isResource())) {
         return get(static_cast<zend_ulong>(key.toInt()));
     }
 
@@ -448,7 +454,10 @@ bool Array::del(zend_ulong index) {
 }
 
 bool Array::del(const Variant &key) {
-    if (key.isBool() || key.isInt() || key.isFloat()) {
+    if (UNEXPECTED(key.isArray() || key.isObject())) {
+        throwExceptionEx(zend_ce_type_error, 0, "Illegal offset type");
+    }
+    if (key.isInt() || UNEXPECTED(key.isBool() || key.isFloat() || key.isResource())) {
         return del(key.toInt());
     } else {
         auto zarr = unwrap_ptr();

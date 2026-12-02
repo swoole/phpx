@@ -354,8 +354,10 @@ php::array_push(ref, 10, 11);       // 添加元素
 
 原生数组的浮点型 key（例如 `Variant(1.9)`）会向零截断为整数键：`1.9` 转为 `1`，`-1.9` 转为 `-1`。
 PHPX 不提供这一转换的精度丢失诊断（PHP 的 `E_DEPRECATED`）。字符串键 `"1.9"` 仍保留为字符串。
-`Variant::offsetGet()` 读取 `ArrayAccess` 对象时传递原始键类型。
+原生数组的 resource 键使用资源句柄整数；array/object 键抛出 `TypeError`，不调用对象的 `__toString()`。
+`Object::offset*()` 直接传递原始键给 PHP，不做额外规范化。
 `offsetSet(null, value)` 始终表示追加；写入空字符串键请使用 `offsetSet("", value)`。
+详细差异见[键行为对比](docs/key-semantics-comparison.md)。
 
 ### 3. Object 类型使用
 

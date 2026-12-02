@@ -375,14 +375,13 @@ Variant Variant::offsetGet(const Variant &key) const {
         String tmp(zvar, Ctor::Indirect);
         return tmp.offsetGet(key.toInt());
     } else if (zval_is_array(zvar)) {
-        if (key.isBool() || key.isFloat()) {
+        if (UNEXPECTED(key.isBool() || key.isFloat() || key.isResource())) {
             const auto offset = key.toInt();
             throwErrorIfOccurred();
             return offsetGet(offset);
         }
-        auto skey = key.toString();
         Array tmp(zvar);
-        return tmp.get(skey);
+        return tmp.get(key);
     } else if (zval_is_object(zvar)) {
         Object tmp(zvar);
         return tmp.offsetGet(key);
@@ -408,21 +407,23 @@ bool Variant::offsetExists(zend_long offset) const {
 }
 
 bool Variant::offsetExists(const Variant &key) const {
-    if (key.isInt() || key.isFloat()) {
+    if (key.isInt()) {
         return offsetExists(key.toInt());
     }
 
     auto zvar = unwrap_ptr();
     if (zval_is_string(zvar)) {
-        if (!key.isBool() && !key.isNumeric()) {
+        if (!UNEXPECTED(key.isBool()) && !key.isNumeric()) {
             return false;
         }
         String tmp(zvar, Ctor::Indirect);
         return tmp.offset(key.toInt()) != -1;
     } else if (zval_is_array(zvar)) {
-        // Normalize bool keys only for native arrays; ArrayAccess receives
-        // the original key, including its boolean type.
-        if (key.isBool()) {
+        // Normalize bool/float/resource keys only for native arrays.
+        if (UNEXPECTED(key.isArray() || key.isObject())) {
+            throwExceptionEx(zend_ce_type_error, 0, "Illegal offset type");
+        }
+        if (UNEXPECTED(key.isBool() || key.isFloat() || key.isResource())) {
             return offsetExists(key.toInt());
         }
         if (EXPECTED(key.isString())) {
@@ -1369,11 +1370,17 @@ Variant Variant::item(const Variant &key, bool update) {
     zval rv;
     ZVAL_UNDEF(&rv);
 
-    if (key.isBool() || key.isInt() || key.isFloat() || zval_is_string(zvar)) {
+    if (key.isInt() || zval_is_string(zvar)) {
         return item(key.toInt(), update);
     }
 
     if (zval_is_array(zvar)) {
+        if (UNEXPECTED(key.isArray() || key.isObject())) {
+            throwExceptionEx(zend_ce_type_error, 0, "Illegal offset type");
+        }
+        if (UNEXPECTED(key.isBool() || key.isFloat() || key.isResource())) {
+            return item(key.toInt(), update);
+        }
         if (update) {
             SEPARATE_ARRAY(zvar);
         }
