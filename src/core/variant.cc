@@ -710,7 +710,55 @@ Variant Variant::serialize() {
     return Variant(smart_str_extract(&serialized_data), Ctor::Move);
 }
 
+static void incDecTypedReference(zval *source, bool increment) {
+    // Error handlers may detach the property or replace the caller's slot.
+    Variant owner(source, Ctor::CopyRef);
+    auto *reference = Z_REF_P(owner.ptr());
+    zval *value = Z_REFVAL_P(owner.ptr());
+    Variant previous(value);
+    const bool strict = !EG(current_execute_data) || ZEND_ARG_USES_STRICT_TYPES();
+
+    if (increment) {
+        increment_function(value);
+    } else {
+        decrement_function(value);
+    }
+
+    if (UNEXPECTED(Z_TYPE_P(value) == IS_DOUBLE) && previous.isInt()) {
+        // Integer overflow has its own rule: every property must accept a
+        // double directly, even when weak assignment could coerce to string.
+        zend_property_info *property;
+        ZEND_REF_FOREACH_TYPE_SOURCES(reference, property) {
+            if (!(ZEND_TYPE_FULL_MASK(property->type) & MAY_BE_DOUBLE)) {
+                ZVAL_LONG(value, Z_LVAL_P(previous.const_ptr()));
+                String type(zend_type_to_string(property->type), Ctor::Move);
+                zend_type_error(
+                    "Cannot %s a reference held by property %s::$%s of type %s past its %s value",
+                    increment ? "increment" : "decrement",
+                    ZSTR_VAL(property->ce->name),
+                    zend_get_unmangled_property_name(property->name),
+                    type.data(),
+                    increment ? "maximal" : "minimal");
+                break;
+            }
+        }
+        ZEND_REF_FOREACH_TYPE_SOURCES_END();
+    } else if (UNEXPECTED(!zend_verify_ref_assignable_zval(reference, value, strict))) {
+        zval rejected;
+        ZVAL_COPY_VALUE(&rejected, value);
+        ZVAL_COPY_VALUE(value, previous.ptr());
+        ZVAL_UNDEF(previous.ptr());
+        zval_ptr_dtor(&rejected);
+    }
+    throwErrorIfOccurred();
+}
+
 Variant &Variant::operator++() {
+    auto source = direct_ptr();
+    if (UNEXPECTED(Z_ISREF_P(source) && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(source)))) {
+        incDecTypedReference(source, true);
+        return *this;
+    }
     zval *p = unwrap_ptr();
     if (EXPECTED(Z_TYPE_P(p) == IS_LONG)) {
         const zend_long val = Z_LVAL_P(p);
@@ -732,6 +780,11 @@ Variant &Variant::operator++() {
 }
 
 Variant &Variant::operator--() {
+    auto source = direct_ptr();
+    if (UNEXPECTED(Z_ISREF_P(source) && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(source)))) {
+        incDecTypedReference(source, false);
+        return *this;
+    }
     zval *p = unwrap_ptr();
     if (EXPECTED(Z_TYPE_P(p) == IS_LONG)) {
         const zend_long val = Z_LVAL_P(p);
