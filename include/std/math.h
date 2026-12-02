@@ -16,6 +16,25 @@ extern "C" {
 
 namespace php::fn {
 
+namespace math_detail {
+
+// The shared rounding algorithm/validation stays out of line in math.cc.
+Float roundNative(Float value, Int precision, Int mode);
+
+inline Int intdivNative(Int dividend, Int divisor) {
+    if (UNEXPECTED(divisor == 0)) {
+        throwExceptionEx(zend_ce_division_by_zero_error, 0, "Division by zero");
+        return 0;
+    }
+    if (UNEXPECTED(divisor == -1 && dividend == ZEND_LONG_MIN)) {
+        throwExceptionEx(zend_ce_arithmetic_error, 0, "Division of PHP_INT_MIN by -1 is not an integer");
+        return 0;
+    }
+    return dividend / divisor;
+}
+
+}  // namespace math_detail
+
 // Scalar overloads (dispatch before the Variant overload)
 inline Int abs(Int v) {
     return std::abs(v);
@@ -27,6 +46,14 @@ inline Float abs(Float v) {
 
 // round(mixed $num, int $precision = 0, int $mode = PHP_ROUND_HALF_UP): float
 Float round(const Variant &value, Int precision = 0, Int mode = PHP_ROUND_HALF_UP);
+
+// Match the actual native ABI only. In particular bool, unsigned integers and
+// PHP references must not enter this overload through implicit promotion.
+template <typename T,
+          std::enable_if_t<std::is_same_v<std::decay_t<T>, Int> || std::is_same_v<std::decay_t<T>, Float>, int> = 0>
+inline Float round(T value, Int precision = 0, Int mode = PHP_ROUND_HALF_UP) {
+    return math_detail::roundNative(static_cast<Float>(value), precision, mode);
+}
 
 // abs(mixed $value): int|float
 inline Variant abs(const Variant &value) {
@@ -208,15 +235,17 @@ inline Float fpow(const Variant &base, const Variant &exponent) {
 inline Int intdiv(const Variant &dividend, const Variant &divisor) {
     zend_long d1 = dividend.toInt();
     zend_long d2 = divisor.toInt();
-    if (d2 == 0) {
-        throwExceptionEx(zend_ce_division_by_zero_error, 0, "Division by zero");
-        return 0;
-    }
-    if (d2 == -1 && d1 == ZEND_LONG_MIN) {
-        throwExceptionEx(zend_ce_arithmetic_error, 0, "Division of PHP_INT_MIN by -1 is not an integer");
-        return 0;
-    }
-    return static_cast<Int>(d1 / d2);
+    return math_detail::intdivNative(d1, d2);
+}
+
+// Both operands must already have PHP's native signed integer ABI. Leave
+// mixed, float, bool and reference inputs on their original conversion path.
+template <typename Left, typename Right,
+          std::enable_if_t<std::is_same_v<std::decay_t<Left>, Int> &&
+                               std::is_same_v<std::decay_t<Right>, Int>,
+                           int> = 0>
+inline Int intdiv(Left dividend, Right divisor) {
+    return math_detail::intdivNative(dividend, divisor);
 }
 
 // ========================

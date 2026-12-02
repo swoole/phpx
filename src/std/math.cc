@@ -19,6 +19,10 @@ Float round(const Variant &value, Int precision, Int mode) {
         php::throwException(zend_ce_type_error, "round(): Argument #1 ($num) must be of type int|float");
         return 0.0;
     }
+    return math_detail::roundNative(val, precision, mode);
+}
+
+Float math_detail::roundNative(Float value, Int precision, Int mode) {
     switch (mode) {
     case PHP_ROUND_HALF_UP:
     case PHP_ROUND_HALF_DOWN:
@@ -36,7 +40,7 @@ Float round(const Variant &value, Int precision, Int mode) {
     }
 
     const int places = precision > INT_MAX ? INT_MAX : (precision < INT_MIN ? INT_MIN : static_cast<int>(precision));
-    return static_cast<Float>(_php_math_round(val, places, static_cast<int>(mode)));
+    return static_cast<Float>(_php_math_round(value, places, static_cast<int>(mode)));
 }
 
 }  // namespace php::fn

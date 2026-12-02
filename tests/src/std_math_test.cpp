@@ -3,6 +3,64 @@
 
 using namespace php;
 
+
+namespace {
+template <typename T, typename = void> struct HasNativeRound : std::false_type {};
+template <typename T>
+struct HasNativeRound<T, std::void_t<decltype(fn::round<T>(std::declval<T>()))>> : std::true_type {};
+template <typename Left, typename Right, typename = void> struct HasNativeIntdiv : std::false_type {};
+template <typename Left, typename Right>
+struct HasNativeIntdiv<Left, Right, std::void_t<decltype(fn::intdiv<Left, Right>(std::declval<Left>(), std::declval<Right>()))>> : std::true_type {};
+static_assert(HasNativeRound<Int>::value && HasNativeRound<Float>::value);
+static_assert(!HasNativeRound<bool>::value && !HasNativeRound<Variant>::value);
+static_assert(!HasNativeRound<unsigned long long>::value && !HasNativeRound<Reference>::value);
+static_assert(HasNativeIntdiv<Int, Int>::value);
+static_assert(!HasNativeIntdiv<Int, bool>::value && !HasNativeIntdiv<bool, Int>::value);
+static_assert(!HasNativeIntdiv<Float, Int>::value && !HasNativeIntdiv<Variant, Int>::value);
+static_assert(!HasNativeIntdiv<unsigned long long, Int>::value && !HasNativeIntdiv<Reference, Int>::value);
+}  // namespace
+
+TEST(std_math, native_intdiv_matches_signed_and_boxed_inputs) {
+    const Int cases[][2] = {
+        {7, 2}, {-7, 2}, {7, -2}, {-7, -2}, {0, 3},
+        {ZEND_LONG_MIN, 1}, {ZEND_LONG_MAX, -1}, {ZEND_LONG_MIN, 32},
+    };
+    for (const auto &test : cases) {
+        EXPECT_EQ(fn::intdiv(test[0], test[1]), fn::intdiv(Variant(test[0]), Variant(test[1])));
+        EXPECT_EQ(fn::intdiv(test[0], test[1]), test[0] / test[1]);
+    }
+    try_call([]() { fn::intdiv(Int{1}, Int{0}); }, "Division by zero");
+    try_call([]() { fn::intdiv(Int{ZEND_LONG_MIN}, Int{-1}); }, "Division of PHP_INT_MIN by -1 is not an integer");
+    // Existing dynamic conversions remain available, without selecting a
+    // native overload based on a C++ promotion from bool or double.
+    EXPECT_EQ(fn::intdiv(true, Int{2}), 0);
+    EXPECT_EQ(fn::intdiv(7.9, Int{2}), 3);
+    EXPECT_EQ(fn::intdiv(Variant("7"), Variant("2")), 3);
+}
+
+TEST(std_math, native_round_matches_boxed_boundaries_and_modes) {
+    const Float values[] = {-2.675, -0.0, 0.125, 1.005, 2.675, 123.456, INFINITY, -INFINITY, NAN};
+    const Int precisions[] = {-3, 0, 2, std::numeric_limits<Int>::min(), std::numeric_limits<Int>::max()};
+    for (Float value : values) {
+        for (Int precision : precisions) {
+            for (Int mode = PHP_ROUND_HALF_UP; mode <= PHP_ROUND_FLOOR; ++mode) {
+                Float native = fn::round(value, precision, mode);
+                Float boxed = fn::round(Variant(value), precision, mode);
+                if (std::isnan(boxed)) { EXPECT_TRUE(std::isnan(native)); }
+                else { EXPECT_EQ(native, boxed); EXPECT_EQ(std::signbit(native), std::signbit(boxed)); }
+            }
+        }
+    }
+    EXPECT_EQ(fn::round(Int{123}, -1), 120.0);
+    EXPECT_EQ(fn::round(Int{ZEND_LONG_MAX}), fn::round(Variant(Int{ZEND_LONG_MAX})));
+    EXPECT_EQ(fn::round(Int{ZEND_LONG_MIN}), fn::round(Variant(Int{ZEND_LONG_MIN})));
+    // A public Float overload would incorrectly accept bool by promotion.
+    // The constrained template must preserve the generic API's TypeError.
+    try_call([]() { fn::round(true); }, "must be of type int|float");
+    try_call([]() { fn::round(false); }, "must be of type int|float");
+    try_call([]() { fn::round(Variant("not numeric")); }, "must be of type int|float");
+}
+
 TEST(std_math, round_integer_modes) {
     struct RoundCase {
         Int mode;
