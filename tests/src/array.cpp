@@ -34,6 +34,132 @@ TEST(array, subscript_assignment_preserves_copy_on_write) {
     ASSERT_STREQ(copy.get(0).toCString(), "changed");
 }
 
+TEST(array, subscript_empty_string_is_distinct_from_integer_zero) {
+    auto *storage = zend_string_alloc(0, false);
+    ZSTR_VAL(storage)[0] = '\0';
+    String allocated_empty(storage, Ctor::Move);
+
+    for (const String &key : {String{}, String(""), String(std::string{}), allocated_empty}) {
+        Array array;
+        array.set(0, "zero");
+        array.set("", "empty");
+
+        ASSERT_EQ(array[key], "empty");
+        array[key] = "changed-empty";
+        ASSERT_EQ(array.get(""), "changed-empty");
+        ASSERT_EQ(array.get(0), "zero");
+
+        array[0] = "changed-zero";
+        ASSERT_EQ(array.get(0), "changed-zero");
+        ASSERT_EQ(array.get(""), "changed-empty");
+        ASSERT_EQ(array.count(), 2);
+    }
+}
+
+TEST(array, subscript_creates_empty_string_key_without_advancing_append_index) {
+    Array array;
+    array[""] = "empty";
+
+    ASSERT_EQ(array.count(), 1);
+    ASSERT_TRUE(array.exists(""));
+    ASSERT_FALSE(array.exists(0));
+    ASSERT_EQ(array[""], "empty");
+    ASSERT_EQ(php::call("json_encode", {array}), "{\"\":\"empty\"}");
+
+    array.offsetSet(Variant(), "appended");
+    ASSERT_EQ(array.get(""), "empty");
+    ASSERT_EQ(array.get(0), "appended");
+    ASSERT_EQ(array.count(), 2);
+}
+
+TEST(array, subscript_empty_string_preserves_copy_on_write) {
+    Array original;
+    original.set(0, "zero");
+    original.set("", "empty");
+    Array copy = original;
+
+    auto slot = copy[""];
+    slot = "changed";
+
+    ASSERT_EQ(original.get(""), "empty");
+    ASSERT_EQ(original.get(0), "zero");
+    ASSERT_EQ(copy.get(""), "changed");
+    ASSERT_EQ(copy.get(0), "zero");
+}
+
+TEST(array, subscript_empty_string_updates_its_existing_reference) {
+    Variant zero = "zero";
+    Variant empty = "empty";
+    auto zero_ref = zero.toReference();
+    auto empty_ref = empty.toReference();
+    Array array;
+    array.set(0, Variant(zero_ref.const_ptr(), Ctor::CopyRef));
+    array.set("", Variant(empty_ref.const_ptr(), Ctor::CopyRef));
+
+    array[""] = "changed";
+
+    ASSERT_EQ(empty_ref, "changed");
+    ASSERT_EQ(zero_ref, "zero");
+    ASSERT_TRUE(array.get("").isReference());
+}
+
+TEST(array, subscript_string_keys_keep_numeric_and_binary_key_rules) {
+    Array array;
+    String binary_key("a\0b", 3);
+    array["0"] = "integer";
+    array["00"] = "string";
+    array[""] = "empty";
+    array[binary_key] = "binary";
+
+    ASSERT_EQ(array.get(0), "integer");
+    ASSERT_EQ(array.get("00"), "string");
+    ASSERT_EQ(array.get(""), "empty");
+    ASSERT_EQ(array[binary_key], "binary");
+    ASSERT_EQ(array.count(), 4);
+}
+
+TEST(array, subscript_empty_string_snapshots_rhs_before_packed_storage_changes) {
+    Array array{"payload"};
+
+    array[""] = array.item(0, false);
+
+    ASSERT_EQ(array.get(""), "payload");
+    ASSERT_EQ(array.get(0), "payload");
+    ASSERT_EQ(array.count(), 2);
+}
+
+TEST(array, subscript_owns_string_key_across_copy_move_and_temporaries) {
+    Array array;
+    String key(zend_string_init("owned-key", 9, false), Ctor::Move);
+    auto *storage = key.str();
+    ASSERT_FALSE(ZSTR_IS_INTERNED(storage));
+    ASSERT_EQ(GC_REFCOUNT(storage), 1u);
+    {
+        auto slot = array[key];
+        ASSERT_EQ(GC_REFCOUNT(storage), 2u);
+        {
+            auto copy = slot;
+            ASSERT_EQ(GC_REFCOUNT(storage), 3u);
+            auto moved = std::move(copy);
+            ASSERT_EQ(GC_REFCOUNT(storage), 3u);
+        }
+        ASSERT_EQ(GC_REFCOUNT(storage), 2u);
+    }
+    ASSERT_EQ(GC_REFCOUNT(storage), 1u);
+
+    auto slot = array[String(std::string("temporary-key"))];
+    auto copy = slot;
+    auto moved = std::move(copy);
+    moved = "value";
+    ASSERT_EQ(array.get("temporary-key"), "value");
+
+    auto integer_slot = array[0];
+    auto integer_copy = integer_slot;
+    auto integer_moved = std::move(integer_copy);
+    integer_moved = "integer";
+    ASSERT_EQ(array.get(0), "integer");
+}
+
 TEST(array, get_returns_owned_values_and_preserves_php_keys) {
     Array array;
     array.set(static_cast<zend_ulong>(0), "first");

@@ -2168,10 +2168,15 @@ class ArrayItem : public Variant {
   private:
     Array &array_;
     zend_ulong index_;
-    String key_;
+    // nullptr selects index_; otherwise this owns a string key, including "".
+    zend_string *key_;
 
   public:
-    ArrayItem(Array &_array, zend_ulong _index, const String &_key);
+    ArrayItem(Array &_array, zend_ulong _index);
+    ArrayItem(Array &_array, const String &_key);
+    ArrayItem(const ArrayItem &other);
+    ArrayItem(ArrayItem &&other) noexcept;
+    ~ArrayItem();
     ArrayItem &operator=(const Variant &v);
 };
 
@@ -2444,10 +2449,10 @@ class Array : public Variant {
         return get(static_cast<zend_ulong>(i));
     }
     ArrayItem operator[](zend_ulong i) {
-        return {*this, i, String{}};
+        return {*this, i};
     }
     ArrayItem operator[](const String &key) {
-        return {*this, 0, key};
+        return {*this, key};
     }
     bool del(zend_ulong index);
     bool del(const Variant &key);

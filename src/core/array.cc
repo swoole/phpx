@@ -569,20 +569,34 @@ void ArrayIterator::skipUndefBucketBackwards() {
     }
 }
 
-ArrayItem::ArrayItem(Array &_array, zend_ulong _index, const String &_key)
-    : array_(_array), index_(_index), key_(_key) {
-    zval *zv;
-    zend_array *ht = array_.array();
-
-    if (key_.str() != zend_empty_string) {
-        zv = zend_symtable_find(ht, key_.str());
-    } else {
-        zv = zend_hash_index_find(ht, index_);
-    }
+ArrayItem::ArrayItem(Array &_array, zend_ulong _index)
+    : array_(_array), index_(_index), key_(nullptr) {
+    auto zv = zend_hash_index_find(array_.array(), index_);
     if (zv) {
         ZVAL_INDIRECT(&val, zv);
-    } else {
-        ZVAL_NULL(&val);
+    }
+}
+
+ArrayItem::ArrayItem(Array &_array, const String &_key)
+    : array_(_array), index_(0), key_(zend_string_copy(_key.str())) {
+    auto zv = zend_symtable_find(array_.array(), key_);
+    if (zv) {
+        ZVAL_INDIRECT(&val, zv);
+    }
+}
+
+ArrayItem::ArrayItem(const ArrayItem &other)
+    : Variant(other), array_(other.array_), index_(other.index_),
+      key_(other.key_ ? zend_string_copy(other.key_) : nullptr) {}
+
+ArrayItem::ArrayItem(ArrayItem &&other) noexcept
+    : Variant(std::move(other)), array_(other.array_), index_(other.index_), key_(other.key_) {
+    other.key_ = nullptr;
+}
+
+ArrayItem::~ArrayItem() {
+    if (key_) {
+        zend_string_release(key_);
     }
 }
 
@@ -594,8 +608,8 @@ ArrayItem &ArrayItem::operator=(const Variant &v) {
     SEPARATE_ARRAY(zarr);
     zend_array *ht = Z_ARR_P(zarr);
     zval *new_zv;
-    if (key_.str() != zend_empty_string) {
-        new_zv = zend_symtable_find(ht, key_.str());
+    if (key_) {
+        new_zv = zend_symtable_find(ht, key_);
     } else {
         new_zv = zend_hash_index_find(ht, index_);
     }
@@ -603,8 +617,8 @@ ArrayItem &ArrayItem::operator=(const Variant &v) {
         Variant target(new_zv, Z_ISREF_P(new_zv) ? Ctor::CopyRef : Ctor::Indirect);
         target.copyFrom(&copied);
         zval_ptr_dtor(&copied);
-    } else if (key_.str() != zend_empty_string) {
-        new_zv = zend_symtable_update(ht, key_.str(), &copied);
+    } else if (key_) {
+        new_zv = zend_symtable_update(ht, key_, &copied);
     } else {
         new_zv = zend_hash_index_update(ht, index_, &copied);
     }
