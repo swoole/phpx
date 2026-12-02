@@ -15,8 +15,79 @@
 */
 
 #include "phpx.h"
+#include "phpx_value_assignment.h"
 
 namespace php {
+
+namespace {
+
+static zend_always_inline bool advanceArraySnapshot(zend_array *array,
+                                                   zend_ulong &position,
+                                                   zend_ulong &current_position,
+                                                   zval *&current_value) {
+    if (HT_IS_PACKED(array)) {
+        while (position < array->nNumUsed) {
+            zend_ulong index = position++;
+            zval *value = array->arPacked + index;
+            if (UNEXPECTED(Z_TYPE_P(value) == IS_UNDEF)) {
+                continue;
+            }
+            current_position = index;
+            current_value = value;
+            return true;
+        }
+        current_value = nullptr;
+        return false;
+    }
+
+    while (position < array->nNumUsed) {
+        zend_ulong index = position++;
+        Bucket *bucket = array->arData + index;
+        if (UNEXPECTED(Z_TYPE(bucket->val) == IS_UNDEF)) {
+            continue;
+        }
+        current_position = index;
+        current_value = &bucket->val;
+        return true;
+    }
+
+    current_value = nullptr;
+    return false;
+}
+
+static zend_always_inline void assignForeachValue(Variant &target, const zval *source) {
+    ZVAL_DEREF(source);
+    if (!detail::tryAssignPlainValue(target.ptr(), source)) {
+        target.copyFrom(source);
+    }
+}
+
+static zend_always_inline void assignHashKey(Variant &target,
+                                            HashTable *table,
+                                            zend_ulong position,
+                                            bool plain_object) {
+    if (HT_IS_PACKED(table)) {
+        target = static_cast<zend_long>(position);
+        return;
+    }
+    const Bucket *bucket = table->arData + position;
+    if (!bucket->key) {
+        target = static_cast<zend_long>(bucket->h);
+        return;
+    }
+    if (!plain_object || ZSTR_VAL(bucket->key)[0] != '\0') {
+        target = bucket->key;
+        return;
+    }
+    const char *class_name;
+    const char *property_name;
+    size_t property_name_length;
+    zend_unmangle_property_name_ex(bucket->key, &class_name, &property_name, &property_name_length);
+    Variant property_name_value(property_name, property_name_length);
+    target = std::move(property_name_value);
+}
+
+}  // namespace
 
 ForeachIterator::ForeachIterator(const Variant &iterable, bool by_ref, zend_class_entry *scope)
     : scope_(scope), by_ref_(by_ref) {
@@ -118,35 +189,7 @@ ForeachIterator::~ForeachIterator() {
 }
 
 bool ForeachIterator::nextArraySnapshot() {
-    zend_array *array = Z_ARRVAL_P(array_.unwrap_ptr());
-    if (HT_IS_PACKED(array)) {
-        while (position_ < array->nNumUsed) {
-            zend_ulong index = position_++;
-            zval *value = array->arPacked + index;
-            if (UNEXPECTED(Z_TYPE_P(value) == IS_UNDEF)) {
-                continue;
-            }
-            current_position_ = index;
-            value_ = value;
-            return true;
-        }
-        value_ = nullptr;
-        return false;
-    }
-
-    while (position_ < array->nNumUsed) {
-        zend_ulong index = position_++;
-        Bucket *bucket = array->arData + index;
-        if (UNEXPECTED(Z_TYPE(bucket->val) == IS_UNDEF)) {
-            continue;
-        }
-        current_position_ = index;
-        value_ = &bucket->val;
-        return true;
-    }
-
-    value_ = nullptr;
-    return false;
+    return advanceArraySnapshot(Z_ARRVAL_P(array_.direct_ptr()), position_, current_position_, value_);
 }
 
 bool ForeachIterator::isPropertyVisible(const Bucket *bucket, const zval *value) const {
@@ -251,7 +294,7 @@ bool ForeachIterator::next() {
     key_ready_ = false;
     switch (mode_) {
     case Mode::ArraySnapshot:
-        return nextArraySnapshot();
+        return advanceArraySnapshot(Z_ARRVAL_P(array_.direct_ptr()), position_, current_position_, value_);
     case Mode::HashTable:
         return nextHashTable();
     case Mode::ObjectIterator:
@@ -263,28 +306,8 @@ bool ForeachIterator::next() {
 
 void ForeachIterator::assignCurrentKey(Variant &target) const {
     if (mode_ == Mode::ArraySnapshot || mode_ == Mode::HashTable) {
-        HashTable *table = hash_table_ ? hash_table_ : Z_ARRVAL_P(array_.unwrap_ptr());
-        if (HT_IS_PACKED(table)) {
-            target = static_cast<zend_long>(current_position_);
-            return;
-        }
-
-        const Bucket *bucket = table->arData + current_position_;
-        if (!bucket->key) {
-            target = static_cast<zend_long>(bucket->h);
-            return;
-        }
-        if (!plain_object_ || ZSTR_VAL(bucket->key)[0] != '\0') {
-            target = bucket->key;
-            return;
-        }
-
-        const char *class_name;
-        const char *property_name;
-        size_t property_name_length;
-        zend_unmangle_property_name_ex(bucket->key, &class_name, &property_name, &property_name_length);
-        Variant property_name_value(property_name, property_name_length);
-        target = std::move(property_name_value);
+        HashTable *table = hash_table_ ? hash_table_ : Z_ARRVAL_P(array_.direct_ptr());
+        assignHashKey(target, table, current_position_, plain_object_);
         return;
     }
 
@@ -314,25 +337,38 @@ void ForeachIterator::assignCurrentKey(Variant &target) const {
 }
 
 void ForeachIterator::assignCurrentValue(Variant &target) const {
-    const zval *value = value_;
-    ZVAL_DEREF(value);
-    target.copyFrom(value);
+    assignForeachValue(target, value_);
 }
 
 bool ForeachIterator::nextValue(Variant &value) {
-    if (!next()) {
+    if (mode_ == Mode::ArraySnapshot) {
+        key_ready_ = false;
+        if (!advanceArraySnapshot(Z_ARRVAL_P(array_.direct_ptr()), position_, current_position_, value_)) {
+            return false;
+        }
+    } else if (!next()) {
         return false;
     }
-    assignCurrentValue(value);
+    assignForeachValue(value, value_);
     return true;
 }
 
 bool ForeachIterator::nextKeyValue(Variant &key, Variant &value) {
-    if (!next()) {
-        return false;
+    if (mode_ == Mode::ArraySnapshot) {
+        key_ready_ = false;
+        if (!advanceArraySnapshot(Z_ARRVAL_P(array_.direct_ptr()), position_, current_position_, value_)) {
+            return false;
+        }
+        assignHashKey(key, Z_ARRVAL_P(array_.direct_ptr()), current_position_, false);
+    } else {
+        if (!next()) {
+            return false;
+        }
+        assignCurrentKey(key);
     }
-    assignCurrentKey(key);
-    assignCurrentValue(value);
+    // Key assignment can invoke a destructor and reenter the iterator. Read
+    // the current value afterwards, as the general iteration path does.
+    assignForeachValue(value, value_);
     return true;
 }
 

@@ -16,6 +16,7 @@
 
 #include "phpx.h"
 #include "phpx_fake_scope_guard.h"
+#include "phpx_value_assignment.h"
 
 BEGIN_EXTERN_C()
 #include "zend_execute.h"
@@ -78,6 +79,9 @@ static bool initializeArrayForWrite(Variant &value, bool direct_assignment = fal
 }
 
 void Variant::copyFrom(const zval *src) {
+    if (detail::tryAssignPlainValue(ptr(), src)) {
+        return;
+    }
     if (UNEXPECTED(isByteOfStr())) {
         if (!zval_is_string(src) || Z_STRLEN_P(src) != 1) {
             throwError("Can only be assigned a single-byte string to a string offset");

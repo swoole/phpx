@@ -364,7 +364,10 @@ static void initializeBoxResource() noexcept {
 
 static void initializeProcessState() noexcept {
     const auto initialize = []() noexcept {
+#ifndef PHPX_NANO
+        // Nano links its generated registry instead of Extension's module API.
         detail::freezeExtensionRegistries();
+#endif
         initializeBoxResource();
         detail::initializeEmptyString();
         detail::initializeClosureCarrierHandlers();
