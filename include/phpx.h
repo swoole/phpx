@@ -1094,6 +1094,21 @@ static inline bool intMulOverflow(zend_long a, zend_long b, zend_long *result) {
 #endif
 }
 
+// The caller owns value until insertion succeeds, and must release or destroy
+// that ownership afterwards. Scalar and Variant append share COW/error rules.
+static zend_always_inline void appendArrayValue(zval *array, zval *value) {
+    SEPARATE_ARRAY(array);
+    if (UNEXPECTED(add_next_index_zval(array, value) == FAILURE)) {
+#ifdef PHPX_NANO
+        // Direct AOT calls have no Zend frame; zend_throw_error treats that as
+        // a startup fatal error instead of producing a catchable Error.
+        throwExceptionEx(zend_ce_error, 0, "Cannot add element to the array as the next element is already occupied");
+#else
+        throwError("Cannot add element to the array as the next element is already occupied");
+#endif
+    }
+}
+
 }  // namespace detail
 
 class Variant {
@@ -2429,25 +2444,25 @@ class Array : public Variant {
     Int getIntegerStringKey(zend_string *key, Int fallback) const;
     template <typename T, enable_if_integral_non_bool<T> = 0>
     void appendValue(T value) {
-        zval *target = unwrap_ptr();
-        SEPARATE_ARRAY(target);
-        add_next_index_long(target, static_cast<zend_long>(value));
+        zval item;
+        ZVAL_LONG(&item, static_cast<zend_long>(value));
+        detail::appendArrayValue(unwrap_ptr(), &item);
     }
     template <typename T, enable_if_floating_point<T> = 0>
     void appendValue(T value) {
-        zval *target = unwrap_ptr();
-        SEPARATE_ARRAY(target);
-        add_next_index_double(target, static_cast<double>(value));
+        zval item;
+        ZVAL_DOUBLE(&item, static_cast<double>(value));
+        detail::appendArrayValue(unwrap_ptr(), &item);
     }
     void appendValue(bool value) {
-        zval *target = unwrap_ptr();
-        SEPARATE_ARRAY(target);
-        add_next_index_bool(target, value);
+        zval item;
+        ZVAL_BOOL(&item, value);
+        detail::appendArrayValue(unwrap_ptr(), &item);
     }
     void appendValue(std::nullptr_t) {
-        zval *target = unwrap_ptr();
-        SEPARATE_ARRAY(target);
-        add_next_index_null(target);
+        zval item;
+        ZVAL_NULL(&item);
+        detail::appendArrayValue(unwrap_ptr(), &item);
     }
     void appendValue(const Variant &v);
     void appendValue(Variant &&v);

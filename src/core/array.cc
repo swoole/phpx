@@ -390,49 +390,74 @@ void Array::setValue(const Variant &key, const Variant &v) {
     set(key, value);
 }
 
+namespace {
+
+struct PendingAppendValue {
+    zval value;
+
+    ~PendingAppendValue() {
+        if (Z_REFCOUNTED(value)) {
+            zval_ptr_dtor(&value);
+        }
+    }
+
+    void release() noexcept {
+        ZVAL_UNDEF(&value);
+    }
+};
+
+template <bool Dereference>
+static zend_always_inline void appendCopiedValue(Array &target, const Variant &source) {
+    const zval *input = source.direct_ptr();
+    ZVAL_DEINDIRECT(input);
+    if constexpr (Dereference) {
+        ZVAL_DEREF(input);
+    }
+    PendingAppendValue pending;
+    // Capture before separation or growth: input may be borrowed from target.
+    ZVAL_COPY(&pending.value, input);
+    detail::appendArrayValue(target.unwrap_ptr(), &pending.value);
+    pending.release();
+}
+
+static zend_always_inline void appendMovedValue(Array &target, Variant &source) {
+    // Compare storage slots, including an indirect receiver of source itself.
+    // Keep self-append as a copy so moving cannot erase the receiver's array.
+    if (UNEXPECTED(target.direct_ptr() == source.ptr())) {
+        appendCopiedValue<false>(target, source);
+        return;
+    }
+    PendingAppendValue pending;
+    if (UNEXPECTED(source.isIndirect())) {
+        ZVAL_COPY(&pending.value, source.direct_ptr());
+    } else {
+        ZVAL_COPY_VALUE(&pending.value, source.ptr());
+    }
+    *source.ptr() = {};
+    detail::appendArrayValue(target.unwrap_ptr(), &pending.value);
+    pending.release();
+}
+
+}  // namespace
+
 void Array::appendValue(const Variant &v) {
-    Variant value(v.direct_ptr());
-    append(std::move(value));
+    appendCopiedValue<true>(*this, v);
 }
 
 void Array::appendValue(Variant &&v) {
     if (UNEXPECTED(v.isReference()) || UNEXPECTED(v.isIndirect())) {
-        appendValue(static_cast<const Variant &>(v));
+        appendCopiedValue<true>(*this, v);
     } else {
-        append(std::move(v));
+        appendMovedValue(*this, v);
     }
 }
 
 void Array::append(const Variant &v) {
-    Variant copied(v.direct_ptr(), Ctor::CopyRef);
-
-    auto zarr = unwrap_ptr();
-    SEPARATE_ARRAY(zarr);
-    if (UNEXPECTED(add_next_index_zval(zarr, copied.ptr()) == FAILURE)) {
-        throwError("Cannot add element to the array as the next element is already occupied");
-        return;
-    }
-    ZVAL_UNDEF(copied.ptr());
+    appendCopiedValue<false>(*this, v);
 }
 
 void Array::append(Variant &&v) {
-    if (static_cast<Variant *>(this) == &v) {
-        append(static_cast<const Variant &>(v));
-        return;
-    }
-
-    // Moving an indirect wrapper verbatim would store a pointer to an array
-    // bucket or object property. The move constructor materializes such values
-    // before structural array mutation can invalidate the borrowed address.
-    Variant owned(std::move(v));
-
-    auto zarr = unwrap_ptr();
-    SEPARATE_ARRAY(zarr);
-    if (UNEXPECTED(add_next_index_zval(zarr, owned.ptr()) == FAILURE)) {
-        throwError("Cannot add element to the array as the next element is already occupied");
-        return;
-    }
-    ZVAL_UNDEF(owned.ptr());
+    appendMovedValue(*this, v);
 }
 
 Variant Array::get(const Variant &key) const {
