@@ -2279,11 +2279,6 @@ class Array : public Variant {
         }
     }
 
-    void rebuild(size_t size = 0) {
-        destroy();
-        initArray(unwrap_ptr(), size);
-    }
-
   public:
     // Immutable empty values separate on the first mutation, like Array::unset().
     static Array emptyValue() noexcept { return Array(EmptyValueTag{}); }
@@ -2368,43 +2363,43 @@ class Array : public Variant {
 
     template <typename T, std::size_t N>
     Array &operator=(const StdArray<T, N> &arr) {
-        rebuild(N);
-        copyFrom(arr);
+        Array replacement(arr);
+        Variant::operator=(std::move(replacement));
         return *this;
     }
 
     template <typename T>
     Array &operator=(const StdVector<T> &arr) {
-        rebuild(arr.size());
-        copyFrom(arr);
+        Array replacement(arr);
+        Variant::operator=(std::move(replacement));
         return *this;
     }
 
     template <typename K, typename T>
     Array &operator=(const StdOrderedMap<K, T> &map) {
-        rebuild(map.size());
-        copyFrom(map);
+        Array replacement(map);
+        Variant::operator=(std::move(replacement));
         return *this;
     }
 
     template <typename K, typename T>
     Array &operator=(const StdMap<K, T> &map) {
-        rebuild(map.size());
-        copyFrom(map);
+        Array replacement(map);
+        Variant::operator=(std::move(replacement));
         return *this;
     }
 
     template <typename... Ts>
     Array &operator=(const std::tuple<Ts...> &values) {
-        rebuild();
-        copyFromTuple(values);
+        Array replacement(values);
+        Variant::operator=(std::move(replacement));
         return *this;
     }
 
     template <typename... Ts>
     Array &operator=(std::tuple<Ts...> &&values) {
-        rebuild();
-        copyFromTuple(std::move(values));
+        Array replacement(std::move(values));
+        Variant::operator=(std::move(replacement));
         return *this;
     }
 

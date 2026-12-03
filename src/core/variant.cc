@@ -43,9 +43,9 @@ static void assignTypedReference(zend_reference *reference, const zval *source) 
     const bool strict = !EG(current_execute_data) || ZEND_ARG_USES_STRICT_TYPES();
     zval value;
     zval_copy(&value, source);
-    if (UNEXPECTED(zend_try_assign_typed_ref_ex(reference, &value, strict) == FAILURE)) {
-        throwErrorIfOccurred();
-    }
+    zend_try_assign_typed_ref_ex(reference, &value, strict);
+    // A successful replacement can still leave a throwing old destructor.
+    throwErrorIfOccurred();
 }
 
 static bool initializeArrayForWrite(Variant &value, bool direct_assignment = false) {

@@ -159,9 +159,8 @@ static void updateFreshIntKey(zend_array *ht, zend_ulong index, const Variant &v
 }
 
 
-// The copyFrom() helpers below are only reached from constructors and
-// operator=(), which call initArray()/rebuild() first: the destination is always
-// a freshly allocated array, so the fresh (separation-free) writers are safe.
+// The copyFrom() helpers below only fill fresh constructor storage. Assignment
+// builds a replacement first, so the separation-free writers are safe.
 void Array::copyFrom(const StdStrKeyMap &list) {
     auto ht = Z_ARRVAL_P(unwrap_ptr());
     for (const auto &kv : list) {
@@ -227,20 +226,23 @@ Array &Array::operator=(const ArrayList &list) {
 }
 
 Array &Array::operator=(const StrKeyMap &list) {
-    rebuild();
-    copyFrom(list);
+    // Map values can borrow buckets from *this: build first, then replace.
+    Array replacement(list);
+    Variant::operator=(std::move(replacement));
     return *this;
 }
 
 Array &Array::operator=(const StdStrKeyMap &list) {
-    rebuild();
-    copyFrom(list);
+    // Map values can borrow buckets from *this: build first, then replace.
+    Array replacement(list);
+    Variant::operator=(std::move(replacement));
     return *this;
 }
 
 Array &Array::operator=(const IntKeyMap &list) {
-    rebuild();
-    copyFrom(list);
+    // Map values can borrow buckets from *this: build first, then replace.
+    Array replacement(list);
+    Variant::operator=(std::move(replacement));
     return *this;
 }
 
