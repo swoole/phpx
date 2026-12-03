@@ -634,6 +634,65 @@ static inline Variant calc_op(const binary_op_type op, const zval *op1, const zv
     return result;
 }
 
+namespace {
+
+template <uint8_t Opcode>
+static zend_always_inline Variant floatingIntegerResult(double left, Int right) {
+    if constexpr (Opcode == ZEND_ADD) {
+        return Variant(left + static_cast<double>(right));
+    } else if constexpr (Opcode == ZEND_SUB) {
+        return Variant(left - static_cast<double>(right));
+    } else {
+        return Variant(left * static_cast<double>(right));
+    }
+}
+
+template <uint8_t Opcode>
+static zend_always_inline Variant integerIntegerResult(zend_long left, Int right) {
+    zend_long result;
+    bool overflow;
+    if constexpr (Opcode == ZEND_ADD) {
+        overflow = detail::intAddOverflow(left, right, &result);
+    } else if constexpr (Opcode == ZEND_SUB) {
+        overflow = detail::intSubOverflow(left, right, &result);
+    } else {
+        overflow = detail::intMulOverflow(left, right, &result);
+    }
+    if (UNEXPECTED(overflow)) {
+        return floatingIntegerResult<Opcode>(static_cast<double>(left), right);
+    }
+    return Variant(result);
+}
+
+template <uint8_t Opcode>
+static Variant numericStringArithmetic(const Variant &left, const Variant &right) {
+    static_assert(Opcode == ZEND_ADD || Opcode == ZEND_SUB || Opcode == ZEND_MUL);
+    const zval *input = left.unwrap_ptr();
+    const zval *operand = right.unwrap_ptr();
+    if (Z_TYPE_P(input) == IS_STRING && Z_TYPE_P(operand) == IS_LONG) {
+        zend_long integer;
+        double floating;
+        // Strict parsing is side-effect free. Leading-numeric strings must
+        // use Zend's warning/coercion path, including throwing error handlers.
+        const uint8_t type = is_numeric_string(Z_STRVAL_P(input), Z_STRLEN_P(input), &integer, &floating, false);
+        if (type == IS_LONG) {
+            return integerIntegerResult<Opcode>(integer, Z_LVAL_P(operand));
+        }
+        if (type == IS_DOUBLE) {
+            return floatingIntegerResult<Opcode>(floating, Z_LVAL_P(operand));
+        }
+    }
+    if constexpr (Opcode == ZEND_ADD) {
+        return calc_op(add_function, left.const_ptr(), right.const_ptr());
+    } else if constexpr (Opcode == ZEND_SUB) {
+        return calc_op(sub_function, left.const_ptr(), right.const_ptr());
+    } else {
+        return calc_op(mul_function, left.const_ptr(), right.const_ptr());
+    }
+}
+
+}  // namespace
+
 template <detail::CompareRelation Relation>
 static bool compare_fast_impl(const Variant &a, const Variant &b) {
     const zval *left = a.unwrap_ptr();
@@ -949,7 +1008,7 @@ Variant Variant::operator+(const Variant &v) const {
         }
         return Variant(result);
     }
-    return calc_op(add_function, const_ptr(), v.const_ptr());
+    return numericStringArithmetic<ZEND_ADD>(*this, v);
 }
 
 Variant Variant::operator-(const Variant &v) const {
@@ -962,7 +1021,7 @@ Variant Variant::operator-(const Variant &v) const {
         }
         return Variant(result);
     }
-    return calc_op(sub_function, const_ptr(), v.const_ptr());
+    return numericStringArithmetic<ZEND_SUB>(*this, v);
 }
 
 Variant Variant::operator*(const Variant &v) const {
@@ -975,7 +1034,7 @@ Variant Variant::operator*(const Variant &v) const {
         }
         return Variant(result);
     }
-    return calc_op(mul_function, const_ptr(), v.const_ptr());
+    return numericStringArithmetic<ZEND_MUL>(*this, v);
 }
 
 Variant Variant::operator/(const Variant &v) const {
