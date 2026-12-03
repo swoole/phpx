@@ -4,6 +4,7 @@
 #include <phpx_helper.h>
 #include <typephp_resolved_call.h>
 #include <typephp_value_capture.h>
+#include <typephp_array_literal.h>
 
 #include <zend_attributes.h>
 #include <cstddef>

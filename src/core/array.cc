@@ -15,6 +15,7 @@
 */
 
 #include "phpx.h"
+#include "typephp_array_literal.h"
 
 BEGIN_EXTERN_C()
 #include "zend_execute.h"
@@ -206,6 +207,21 @@ Array::Array(const ArrayList &list) {
 Array::Array(const StrKeyMap &list) {
     initArray(&val, list.size());
     copyFrom(list);
+}
+
+Array detail::arrayFromStringEntries(detail::StringKeyValueCapture *entries, size_t count) {
+    Array result(count);
+    zend_array *table = result.array();
+    for (size_t i = 0; i < count; ++i) {
+        auto &entry = entries[i];
+        // Captures own their values. Transfer that ownership to the new table
+        // without incrementing and then decrementing each payload refcount.
+        zval *value = entry.value.value.ptr();
+        zend_symtable_update(table, entry.key, value);
+        ZVAL_NULL(value);
+        throwErrorIfOccurred();
+    }
+    return result;
 }
 
 Array::Array(const StdStrKeyMap &list) {
