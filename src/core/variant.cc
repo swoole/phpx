@@ -512,6 +512,7 @@ void Variant::offsetUnset(zend_long offset) {
     } else {
         throwError("Cannot unset offsets");
     }
+    throwErrorIfOccurred();
 }
 
 void Variant::offsetUnset(const Variant &key) {
@@ -526,6 +527,7 @@ void Variant::offsetUnset(const Variant &key) {
     } else {
         throwError("Cannot unset offsets");
     }
+    throwErrorIfOccurred();
 }
 
 Variant Variant::getProperty(zend_string *prop_name) const {

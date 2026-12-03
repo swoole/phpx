@@ -82,6 +82,7 @@ void Array::sort(bool renumber) {
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
     zend_hash_sort(Z_ARRVAL_P(zarr), arrayDataCompare, renumber);
+    throwErrorIfOccurred();
 }
 
 Array Array::slice(Int offset, Int length, bool preserve_keys) {
@@ -268,12 +269,14 @@ void Array::set(zend_string *str_key, const Variant &v) {
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
     updateFreshStringKey(Z_ARRVAL_P(zarr), str_key, v);
+    throwErrorIfOccurred();
 }
 
 void Array::set(zend_ulong i, const Variant &v) {
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
     updateFreshIntKey(Z_ARRVAL_P(zarr), i, v);
+    throwErrorIfOccurred();
 }
 
 // Use Zend's assignment primitive so references into typed properties retain
@@ -477,7 +480,9 @@ Variant Array::get(const Variant &key) const {
 bool Array::del(zend_ulong index) {
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
-    return zend_hash_index_del(Z_ARRVAL_P(zarr), index) == SUCCESS;
+    const bool deleted = zend_hash_index_del(Z_ARRVAL_P(zarr), index) == SUCCESS;
+    throwErrorIfOccurred();
+    return deleted;
 }
 
 bool Array::del(const Variant &key) {
@@ -490,7 +495,9 @@ bool Array::del(const Variant &key) {
         auto zarr = unwrap_ptr();
         SEPARATE_ARRAY(zarr);
         auto skey = key.toString();
-        return zend_symtable_del(Z_ARRVAL_P(zarr), skey.str()) == SUCCESS;
+        const bool deleted = zend_symtable_del(Z_ARRVAL_P(zarr), skey.str()) == SUCCESS;
+        throwErrorIfOccurred();
+        return deleted;
     }
 }
 
@@ -512,6 +519,7 @@ void Array::merge(const Array &source) {
     auto zarr = unwrap_ptr();
     SEPARATE_ARRAY(zarr);
     php_array_merge(Z_ARRVAL_P(zarr), source.array());
+    throwErrorIfOccurred();
 }
 
 void Array::mergeReferences(Array &source) {
