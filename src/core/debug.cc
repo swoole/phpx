@@ -8,6 +8,7 @@
 
 #include "phpx.h"
 #include "phpx_fake_scope_guard.h"
+#include "exception_state.h"
 
 namespace php {
 
@@ -55,7 +56,11 @@ void augmentException() {
         return;
     }
 
-    zend_class_entry *exception_base = zend_get_exception_base(EG(exception));
+    // Checked array writes must not see the exception being augmented, or
+    // they would recursively augment it. Restore the caller's state on exit.
+    auto *exception = EG(exception);
+    detail::ExceptionStateGuard exception_state;
+    zend_class_entry *exception_base = zend_get_exception_base(exception);
     FakeScopeGuard fake_scope_guard{exception_base};
 
     // Set file/line from the innermost frame
@@ -66,11 +71,11 @@ void augmentException() {
     } else {
         ZVAL_COPY(&tmp, empty_string.const_ptr());
     }
-    zend_update_property_ex(exception_base, EG(exception), ZSTR_KNOWN(ZEND_STR_FILE), &tmp);
+    zend_update_property_ex(exception_base, exception, ZSTR_KNOWN(ZEND_STR_FILE), &tmp);
     zval_ptr_dtor(&tmp);
 
     ZVAL_LONG(&tmp, top.line);
-    zend_update_property_ex(exception_base, EG(exception), ZSTR_KNOWN(ZEND_STR_LINE), &tmp);
+    zend_update_property_ex(exception_base, exception, ZSTR_KNOWN(ZEND_STR_LINE), &tmp);
 
     // Build backtrace array in zend_fetch_debug_backtrace format
     // Each frame: {file, line, function, class?, type?, args}
@@ -98,7 +103,7 @@ void augmentException() {
         trace.append(entry);
     }
 
-    zend_update_property_ex(exception_base, EG(exception), ZSTR_KNOWN(ZEND_STR_TRACE), trace.ptr());
+    zend_update_property_ex(exception_base, exception, ZSTR_KNOWN(ZEND_STR_TRACE), trace.ptr());
 }
 
 }  // namespace php

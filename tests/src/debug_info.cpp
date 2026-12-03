@@ -1,7 +1,49 @@
 #include "phpx_test.h"
 #include "phpx_func.h"
+#include "phpx_scope_guard.h"
 
 using namespace php;
+
+TEST(debug_info, augmentation_preserves_pending_exception_and_previous_chain) {
+    const auto saved_debug_info = debug_info;
+    ON_SCOPE_EXIT(debug_info = saved_debug_info);
+    enableDebugInfo(true);
+    debug_info.depth = 0;
+    pushDebugFrame("outer.php", 10, "outer");
+    pushDebugFrame("inner.php", 20, "Worker::run");
+
+    Object previous = newObject("RuntimeException", {"previous"});
+    Object expected = newObject("RuntimeException", {"current", 0, previous});
+    try {
+        throwException(expected);
+    } catch (zend_object *exception) {
+        EXPECT_EQ(exception, expected.object());
+    }
+    ASSERT_EQ(EG(exception), expected.object());
+
+    Object actual;
+    try {
+        throwErrorIfOccurred();
+    } catch (zend_object *) {
+        actual = catchException();
+    }
+    ASSERT_TRUE(actual.isObject());
+    EXPECT_EQ(actual.object(), expected.object());
+    EXPECT_EQ(EG(exception), nullptr);
+    EXPECT_EQ(actual.call("getPrevious").object(), previous.object());
+    EXPECT_EQ(actual.call("getMessage").toStdString(), "current");
+    EXPECT_EQ(actual.call("getFile").toStdString(), "inner.php");
+    EXPECT_EQ(actual.call("getLine").toInt(), 20);
+
+    Array trace(actual.call("getTrace"));
+    ASSERT_EQ(trace.count(), 2U);
+    auto inner = trace.get(0);
+    EXPECT_EQ(inner.offsetGet("class").toStdString(), "Worker");
+    EXPECT_EQ(inner.offsetGet("function").toStdString(), "run");
+    EXPECT_EQ(inner.offsetGet("type").toStdString(), "::");
+    EXPECT_TRUE(Array(inner.offsetGet("args")).empty());
+    EXPECT_EQ(trace.get(1).offsetGet("function").toStdString(), "outer");
+}
 
 // Test enable/disable toggle
 TEST(debug_info, enable) {

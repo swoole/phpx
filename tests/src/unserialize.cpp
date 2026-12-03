@@ -204,7 +204,7 @@ TEST(unserialize, nested_calls_restore_outer_class_policy_on_success_and_error) 
         )PHP");
         auto result =
             input.unserialize(makeOptions({{"allowed_classes", Array{"PhpxNestedUnserialize"}}, {"max_depth", 2}}));
-        global("phpx_unserialize_callback").unset();
+        eval("unset($GLOBALS['phpx_unserialize_callback']);");
         ASSERT_TRUE(called);
         ASSERT_TRUE(isInstanceOf(result.offsetGet(0), "PhpxNestedUnserialize"));
         ASSERT_TRUE(isInstanceOf(result.offsetGet(1), "__PHP_Incomplete_Class"));
@@ -231,7 +231,7 @@ TEST(unserialize, nested_result_slots_survive_until_outer_native_or_phpx_parse_f
             global("phpx_unserialize_callback") = callback;
             Variant input = "a:3:{i:0;C:21:\"PhpxNestedUnserialize\":0:{}i:1;R:3;i:2;R:4;}";
             auto result = native_outer ? call("unserialize", {input}) : input.unserialize();
-            global("phpx_unserialize_callback").unset();
+            eval("unset($GLOBALS['phpx_unserialize_callback']);");
             ASSERT_TRUE(called);
             if (failed_inner) {
                 // Zend invalidates references added by a failed nested parse.
@@ -277,7 +277,7 @@ TEST(unserialize, stringable_class_names_cannot_invalidate_source_or_options) {
     });
     global("phpx_unserialize_callback") = callback;
     auto result = input.unserialize(options);
-    global("phpx_unserialize_callback").unset();
+    eval("unset($GLOBALS['phpx_unserialize_callback']);");
     ASSERT_TRUE(isInstanceOf(result, "PhpxUnserializeData"));
     ASSERT_EQ(result.attr("value"), 42);
     ASSERT_EQ(input, "replaced");
@@ -299,6 +299,6 @@ TEST(unserialize, nested_unlimited_depth_does_not_remove_outer_limit) {
     )PHP");
     auto result = input.unserialize(makeOptions({{"max_depth", 2}}));
     eval("restore_error_handler();");
-    global("phpx_unserialize_callback").unset();
+    eval("unset($GLOBALS['phpx_unserialize_callback']);");
     ASSERT_TRUE(result.isNull());
 }

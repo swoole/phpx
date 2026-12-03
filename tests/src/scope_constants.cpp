@@ -92,8 +92,8 @@ TEST(include_scope, exceptions_and_local_destructors_release_private_variables) 
     global("phpx_scope_destructor_throws") = true;
     try_call([&]() { mutateScope(scope); }, "scope destructor failed");
     ASSERT_EQ(global("phpx_scope_destructors"), 3);
-    global("phpx_scope_destructor_throws").unset();
-    global("phpx_scope_destructors").unset();
+    eval("unset($GLOBALS['phpx_scope_destructor_throws']);");
+    eval("unset($GLOBALS['phpx_scope_destructors']);");
 }
 
 TEST(class_constant_update, captures_values_instead_of_indirect_slots_or_references) {
@@ -247,5 +247,5 @@ TEST(class_constant_update, publishes_replacements_before_running_old_value_dest
     try_call([&]() { updateConstant("PhpxConstantDestructor", "VALUE", 42); }, "constant destructor failed");
     ASSERT_EQ(global("phpx_constant_seen"), 42);
     ASSERT_EQ(constant("PhpxConstantDestructor", "VALUE"), 42);
-    global("phpx_constant_seen").unset();
+    eval("unset($GLOBALS['phpx_constant_seen']);");
 }
