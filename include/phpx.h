@@ -442,10 +442,10 @@ extern DebugInfo debug_info;
 
 static inline const zval *unwrap_zval(const zval *val) {
     switch (Z_TYPE_P(val)) {
-    case IS_REFERENCE:
-        return Z_REFVAL_P(val);
     case IS_INDIRECT:
         return Z_INDIRECT_P(val);
+    case IS_REFERENCE:
+        return Z_REFVAL_P(val);
     default:
         return val;
     }
@@ -2495,6 +2495,7 @@ class Array : public Variant {
         auto zarr = unwrap_ptr();
         SEPARATE_ARRAY(zarr);
         zend_hash_clean(Z_ARRVAL_P(zarr));
+        throwErrorIfOccurred();
     }
     bool exists(zend_ulong index) const {
         return zend_hash_index_exists(array(), index);
