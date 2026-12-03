@@ -148,7 +148,9 @@ static inline Int toInt(const Variant &v) {
 }
 
 static inline Int toInt(zval *zv) {
-    return zval_get_long(zv);
+    const Int result = zval_get_long(zv);
+    throwErrorIfOccurred();
+    return result;
 }
 
 static inline Float toFloat(Int v) {
@@ -176,7 +178,9 @@ static inline Float toFloat(const Variant &v) {
 }
 
 static inline Float toFloat(zval *zv) {
-    return zval_get_double(zv);
+    const Float result = zval_get_double(zv);
+    throwErrorIfOccurred();
+    return result;
 }
 
 static inline bool toBool(bool v) {

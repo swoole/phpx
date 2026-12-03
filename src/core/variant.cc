@@ -829,12 +829,38 @@ Variant Variant::operator--(int) {
     return original;
 }
 
+Variant &Variant::compoundAssign(binary_op_type op, const zval *right) {
+    if (EXPECTED(!hasTypedReference())) {
+        zval *target = unwrap_ptr();
+        op(target, target, const_cast<zval *>(right));
+        throwErrorIfOccurred();
+        return *this;
+    }
+    // Compute into a temporary so the typed reference validates and coerces
+    // the result, as Zend does for compound assignment on typed properties.
+    zval result;
+    ZVAL_UNDEF(&result);
+    op(&result, unwrap_ptr(), const_cast<zval *>(right));
+    if (UNEXPECTED(EG(exception))) {
+        zval_ptr_dtor(&result);
+        throwErrorIfOccurred();
+    }
+    try {
+        assignTypedReference(Z_REF_P(direct_ptr()), &result);
+    } catch (...) {
+        zval_ptr_dtor(&result);
+        throw;
+    }
+    zval_ptr_dtor(&result);
+    return *this;
+}
+
 Variant &Variant::operator+=(const Variant &v) {
     return addAssign(v);
 }
 
 Variant &Variant::operator-=(const Variant &v) {
-    if (isInt() && v.isInt()) {
+    if (isInt() && v.isInt() && !hasTypedReference()) {
         zend_long a = Z_LVAL_P(unwrap_ptr());
         zend_long b = Z_LVAL_P(v.unwrap_ptr());
         zend_long result;
@@ -845,36 +871,29 @@ Variant &Variant::operator-=(const Variant &v) {
         }
         return *this;
     }
-    sub_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(sub_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator/=(const Variant &v) {
-    if (isInt() && v.isInt()) {
+    if (isInt() && v.isInt() && !hasTypedReference()) {
         zend_long a = Z_LVAL_P(unwrap_ptr());
         zend_long b = Z_LVAL_P(v.unwrap_ptr());
-        if (UNEXPECTED(b == 0)) {
-            div_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-            throwErrorIfOccurred();
+        if (EXPECTED(b != 0)) {
+            if (UNEXPECTED(a == ZEND_LONG_MIN && b == -1)) {
+                ZVAL_DOUBLE(unwrap_ptr(), (double) a / (double) b);
+            } else if (a % b == 0) {
+                ZVAL_LONG(unwrap_ptr(), a / b);
+            } else {
+                ZVAL_DOUBLE(unwrap_ptr(), (double) a / (double) b);
+            }
             return *this;
         }
-        if (UNEXPECTED(a == ZEND_LONG_MIN && b == -1)) {
-            ZVAL_DOUBLE(unwrap_ptr(), (double) a / (double) b);
-        } else if (a % b == 0) {
-            ZVAL_LONG(unwrap_ptr(), a / b);
-        } else {
-            ZVAL_DOUBLE(unwrap_ptr(), (double) a / (double) b);
-        }
-        return *this;
     }
-    div_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(div_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator*=(const Variant &v) {
-    if (isInt() && v.isInt()) {
+    if (isInt() && v.isInt() && !hasTypedReference()) {
         zend_long a = Z_LVAL_P(unwrap_ptr());
         zend_long b = Z_LVAL_P(v.unwrap_ptr());
         zend_long result;
@@ -885,60 +904,39 @@ Variant &Variant::operator*=(const Variant &v) {
         }
         return *this;
     }
-    mul_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(mul_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator%=(const Variant &v) {
-    if (isInt() && v.isInt()) {
+    if (isInt() && v.isInt() && !hasTypedReference()) {
         zend_long a = Z_LVAL_P(unwrap_ptr());
         zend_long b = Z_LVAL_P(v.unwrap_ptr());
-        if (UNEXPECTED(b == 0)) {
-            mod_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-            throwErrorIfOccurred();
+        if (EXPECTED(b != 0)) {
+            ZVAL_LONG(unwrap_ptr(), UNEXPECTED(b == -1) ? 0 : a % b);
             return *this;
         }
-        if (UNEXPECTED(a == ZEND_LONG_MIN && b == -1)) {
-            ZVAL_LONG(unwrap_ptr(), 0);
-            return *this;
-        }
-        ZVAL_LONG(unwrap_ptr(), a % b);
-        return *this;
     }
-    mod_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(mod_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator<<=(const Variant &v) {
-    shift_left_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(shift_left_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator>>=(const Variant &v) {
-    shift_right_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(shift_right_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator&=(const Variant &v) {
-    bitwise_and_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(bitwise_and_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator|=(const Variant &v) {
-    bitwise_or_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(bitwise_or_function, v.unwrap_ptr());
 }
 
 Variant &Variant::operator^=(const Variant &v) {
-    bitwise_xor_function(unwrap_ptr(), unwrap_ptr(), NO_CONST_V(v));
-    throwErrorIfOccurred();
-    return *this;
+    return compoundAssign(bitwise_xor_function, v.unwrap_ptr());
 }
 
 Variant Variant::operator+(const Variant &v) const {

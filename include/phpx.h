@@ -1463,10 +1463,22 @@ class Variant {
         return Z_STRVAL_P(unwrap_ptr());
     }
     Int toInt() const {
-        return zval_get_long(const_cast<zval *>(unwrap_ptr()));
+        const zval *value = unwrap_ptr();
+        if (EXPECTED(Z_TYPE_P(value) == IS_LONG)) {
+            return Z_LVAL_P(value);
+        }
+        const Int result = zval_get_long(const_cast<zval *>(value));
+        throwErrorIfOccurred();
+        return result;
     }
     double toFloat() const {
-        return zval_get_double(const_cast<zval *>(unwrap_ptr()));
+        const zval *value = unwrap_ptr();
+        if (EXPECTED(Z_TYPE_P(value) == IS_DOUBLE)) {
+            return Z_DVAL_P(value);
+        }
+        const double result = zval_get_double(const_cast<zval *>(value));
+        throwErrorIfOccurred();
+        return result;
     }
     bool toBool() const {
         return zend_is_true(unwrap_ptr());
@@ -1713,7 +1725,7 @@ class Variant {
     Variant &operator+=(T raw) {
         const Int v = static_cast<Int>(raw);
         zval *target = unwrap_ptr();
-        if (EXPECTED(Z_TYPE_P(target) == IS_LONG)) {
+        if (EXPECTED(Z_TYPE_P(target) == IS_LONG) && EXPECTED(!hasTypedReference())) {
             const zend_long a = Z_LVAL_P(target);
             zend_long result;
             if (UNEXPECTED(detail::intAddOverflow(a, v, &result))) {
@@ -1729,7 +1741,7 @@ class Variant {
     Variant &operator-=(T raw) {
         const Int v = static_cast<Int>(raw);
         zval *target = unwrap_ptr();
-        if (EXPECTED(Z_TYPE_P(target) == IS_LONG)) {
+        if (EXPECTED(Z_TYPE_P(target) == IS_LONG) && EXPECTED(!hasTypedReference())) {
             const zend_long a = Z_LVAL_P(target);
             zend_long result;
             if (UNEXPECTED(detail::intSubOverflow(a, v, &result))) {
@@ -1745,7 +1757,7 @@ class Variant {
     Variant &operator*=(T raw) {
         const Int v = static_cast<Int>(raw);
         zval *target = unwrap_ptr();
-        if (EXPECTED(Z_TYPE_P(target) == IS_LONG)) {
+        if (EXPECTED(Z_TYPE_P(target) == IS_LONG) && EXPECTED(!hasTypedReference())) {
             const zend_long a = Z_LVAL_P(target);
             zend_long result;
             if (UNEXPECTED(detail::intMulOverflow(a, v, &result))) {
@@ -1761,7 +1773,7 @@ class Variant {
     Variant &operator/=(T raw) {
         const Int v = static_cast<Int>(raw);
         zval *target = unwrap_ptr();
-        if (EXPECTED(Z_TYPE_P(target) == IS_LONG) && EXPECTED(v != 0)) {
+        if (EXPECTED(Z_TYPE_P(target) == IS_LONG) && EXPECTED(v != 0) && EXPECTED(!hasTypedReference())) {
             const zend_long a = Z_LVAL_P(target);
             if (UNEXPECTED(a == ZEND_LONG_MIN && v == -1)) {
                 ZVAL_DOUBLE(target, (double) a / (double) v);
@@ -1776,10 +1788,17 @@ class Variant {
         // the uncommon non-integer/zero-divisor path.
         return *this /= Variant(v);
     }
+    // True when this is a reference bound to typed properties, whose writes
+    // must go through Zend's type check.
+    bool hasTypedReference() const noexcept {
+        const zval *source = direct_ptr();
+        return UNEXPECTED(Z_ISREF_P(source) && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(source)));
+    }
+    Variant &compoundAssign(binary_op_type op, const zval *right);
     Variant &addAssign(const Variant &v) {
         zval *target = unwrap_ptr();
         const zval *right = v.unwrap_ptr();
-        if (EXPECTED(Z_TYPE_P(target) == IS_LONG && Z_TYPE_P(right) == IS_LONG)) {
+        if (EXPECTED(Z_TYPE_P(target) == IS_LONG && Z_TYPE_P(right) == IS_LONG) && EXPECTED(!hasTypedReference())) {
             const zend_long a = Z_LVAL_P(target);
             const zend_long b = Z_LVAL_P(right);
             zend_long result;
@@ -1790,9 +1809,7 @@ class Variant {
             }
             return *this;
         }
-        add_function(target, target, const_cast<zval *>(right));
-        throwErrorIfOccurred();
-        return *this;
+        return compoundAssign(add_function, right);
     }
     Variant &operator+=(const Variant &);
     Variant &operator-=(const Variant &);

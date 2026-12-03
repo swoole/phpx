@@ -119,15 +119,24 @@ String String::offsetGet(Int _offset) const {
 }
 
 void String::offsetSet(Int _offset, const Variant &value) {
-    _offset = offset(_offset);
-    if (_offset != -1) {
-        auto wr_str = value.toString();
-        if (wr_str.length() > 0) {
-            auto zv = unwrap_ptr();
-            SEPARATE_STRING(zv);
-            Z_STRVAL_P(zv)[_offset] = wr_str.str()->val[0];
-            zend_string_forget_hash_val(Z_STR_P(zv));
+    // __toString() can re-enter and replace the receiver. Like Zend, discard
+    // the write if the string changed, and validate the offset only against
+    // the string actually being written.
+    zval *zv = unwrap_ptr();
+    String wr_str;
+    {
+        String original(zend_string_copy(Z_STR_P(zv)), Ctor::Move);
+        wr_str = value.toString();
+        zv = unwrap_ptr();
+        if (UNEXPECTED(!zval_is_string(zv) || Z_STR_P(zv) != original.str())) {
+            return;
         }
+    }
+    _offset = offset(_offset);
+    if (_offset != -1 && wr_str.length() > 0) {
+        SEPARATE_STRING(zv);
+        Z_STRVAL_P(zv)[_offset] = wr_str.str()->val[0];
+        zend_string_forget_hash_val(Z_STR_P(zv));
     }
 }
 
