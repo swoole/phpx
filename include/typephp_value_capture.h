@@ -8,10 +8,9 @@ namespace php::detail {
 // a prvalue keeps C++17 copy elision, while an lvalue keeps its value snapshot.
 // Union storage lets scalar/non-owning values end their lifetime without the
 // out-of-line Variant destructor. Refcounted owners retain that destructor.
-struct ValueCapture {
-    union {
-        Variant value;
-    };
+// Naming the union itself makes its explicit destructor available to Clang.
+union ValueCapture {
+    Variant value;
 
     const Variant &get() const noexcept { return value; }
 

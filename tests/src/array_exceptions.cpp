@@ -1,4 +1,7 @@
 #include "phpx_test.h"
+#include "typephp_helper.h"
+
+#include <stdexcept>
 
 using namespace php;
 
@@ -148,4 +151,71 @@ TEST(array_exceptions, offset_unset_rethrows_after_releasing_detached_array_acce
         EXPECT_TRUE(global("phpx_unset_detached_key") == (string_key ? Variant("old") : Variant(0)));
         eval("unset($GLOBALS['phpx_unset_detached'], $GLOBALS['phpx_unset_detached_key']);");
     }
+}
+
+TEST(array_exceptions, cleanup_guard_preserves_php_exception_during_unwind) {
+    Array values{1, 2};
+    bool caught = false;
+    try {
+        ArrayCleanupGuard guard(values);
+        throwException("TypeError", "original argument error");
+    } catch (zend_object *original) {
+        caught = true;
+        EXPECT_EQ(EG(exception), original);
+        auto exception = catchException();
+        EXPECT_TRUE(exception.instanceOf("TypeError"));
+        EXPECT_EQ(exception.call("getMessage").toStdString(), "original argument error");
+    }
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(values.empty());
+}
+
+TEST(array_exceptions, cleanup_guard_preserves_cpp_exception_during_unwind) {
+    Array values{1, 2};
+    try {
+        ArrayCleanupGuard guard(values);
+        throw std::runtime_error("original C++ error");
+    } catch (const std::runtime_error &error) {
+        EXPECT_STREQ(error.what(), "original C++ error");
+    }
+    EXPECT_EQ(EG(exception), nullptr);
+    EXPECT_TRUE(values.empty());
+}
+
+TEST(array_exceptions, cleanup_guard_implicit_cleanup_propagates_new_php_exception) {
+    auto values = throwingArray();
+    expectPhpException([&]() { ArrayCleanupGuard guard(values); });
+    EXPECT_TRUE(values.empty());
+}
+
+TEST(array_exceptions, cleanup_guard_disarms_before_explicit_cleanup_throws) {
+    auto values = throwingArray();
+    {
+        ArrayCleanupGuard guard(values);
+        expectPhpException([&]() { guard.cleanup(); });
+        values.append(42);
+    }
+    EXPECT_EQ(values.count(), 1U);
+    EXPECT_EQ(values.get(0).toInt(), 42);
+}
+
+TEST(array_exceptions, cleanup_guard_retains_destructor_exception_chaining) {
+    auto values = throwingArray();
+    bool caught = false;
+    try {
+        ArrayCleanupGuard guard(values);
+        throwException("TypeError", "original argument error");
+    } catch (zend_object *) {
+        caught = true;
+        auto exception = catchException();
+        EXPECT_TRUE(exception.instanceOf("RuntimeException"));
+        EXPECT_EQ(exception.call("getMessage").toStdString(), "array destructor");
+        auto previous = exception.call("getPrevious");
+        ASSERT_TRUE(previous.isObject());
+        Object previous_exception(previous);
+        EXPECT_TRUE(previous_exception.instanceOf("TypeError"));
+        EXPECT_EQ(previous_exception.call("getMessage").toStdString(), "original argument error");
+    }
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(values.empty());
 }

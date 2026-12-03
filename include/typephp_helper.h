@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <type_traits>
 #include <string_view>
 #ifdef ZTS
@@ -613,15 +614,28 @@ class ArrayCleanupGuard {
     ArrayCleanupGuard(const ArrayCleanupGuard &) = delete;
     ArrayCleanupGuard &operator=(const ArrayCleanupGuard &) = delete;
 
-    ~ArrayCleanupGuard() {
-        if (array_ != nullptr) {
-            array_->clean();
+    ~ArrayCleanupGuard() noexcept(false) {
+        if (array_ == nullptr) {
+            return;
+        }
+        if (std::uncaught_exceptions() == 0) {
+            cleanup();
+        } else {
+            try {
+                cleanup();
+            } catch (zend_object *) {
+                // Zend retains the pending exception (including destructor
+                // chaining). Let the original C++ unwind reach the PHP catch.
+            }
         }
     }
 
     void cleanup() {
-        array_->clean();
-        array_ = nullptr;
+        if (array_ != nullptr) {
+            Array *array = array_;
+            array_ = nullptr;
+            array->clean();
+        }
     }
 };
 
