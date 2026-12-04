@@ -283,18 +283,21 @@ inline String dechex(Int arg) {
 inline Variant bindec(const String &s) {
     zval ret;
     _php_math_basetozval(Z_STR_P(NO_CONST_V(s)), 2, &ret);
+    throwErrorIfOccurred();
     return Variant(&ret, Ctor::Move);
 }
 
 inline Variant hexdec(const String &s) {
     zval ret;
     _php_math_basetozval(Z_STR_P(NO_CONST_V(s)), 16, &ret);
+    throwErrorIfOccurred();
     return Variant(&ret, Ctor::Move);
 }
 
 inline Variant octdec(const String &s) {
     zval ret;
     _php_math_basetozval(Z_STR_P(NO_CONST_V(s)), 8, &ret);
+    throwErrorIfOccurred();
     return Variant(&ret, Ctor::Move);
 }
 
@@ -311,8 +314,10 @@ inline String base_convert(const String &number, Int frombase, Int tobase) {
     }
     zval temp;
     _php_math_basetozval(Z_STR_P(NO_CONST_V(number)), (int) frombase, &temp);
+    throwErrorIfOccurred();
     zend_string *result = _php_math_zvaltobase(&temp, (int) tobase);
     if (!result) {
+        throwErrorIfOccurred();
         return String();
     }
     return String(result, Ctor::Move);
