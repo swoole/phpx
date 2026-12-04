@@ -29,6 +29,11 @@ extern "C" {
 
 namespace php::fn {
 
+// Only consumes a suffix ending at the original string's NUL terminator.
+PHPX_API Variant unserialize_substr(const String &source, Int offset,
+                                   const Array &options = Array::emptyValue());
+
+
 // ========================
 // crc32 (inline, simple call to php_crc32_bulk_update)
 // ========================
