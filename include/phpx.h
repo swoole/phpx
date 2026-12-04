@@ -2008,6 +2008,8 @@ class String : public Variant {
         return Z_STRVAL_P(unwrap_ptr());
     }
     String offsetGet(Int _offset) const;
+    // Integer byte read, including PHP offset diagnostics on the cold path.
+    PHPX_API Int byteAt(Int _offset) const;
     String offsetGet(const Variant &_offset) const {
         return offsetGet(_offset.toInt());
     }

@@ -170,7 +170,15 @@ inline String ucfirst(const String &s) {
 // ========================
 // ord(string $s): int
 // ========================
+#if PHP_VERSION_ID >= 80500
+PHPX_API Int ordNonByte(const String &s);
+#endif
 inline Int ord(const String &s) {
+#if PHP_VERSION_ID >= 80500
+    if (UNEXPECTED(s.length() != 1)) {
+        return ordNonByte(s);
+    }
+#endif
     if (s.length() == 0) {
         return 0;
     }
@@ -180,8 +188,20 @@ inline Int ord(const String &s) {
 // ========================
 // chr(int $codepoint): string
 // ========================
+#if PHP_VERSION_ID >= 80500
+PHPX_API String chrOutOfRange(Int c);
+#endif
 inline String chr(Int c) {
+#if PHP_VERSION_ID >= 80500
+    if (UNEXPECTED(static_cast<zend_ulong>(c) > 255)) {
+        return chrOutOfRange(c);
+    }
+#endif
     return String(zend_one_char_string[static_cast<unsigned char>(c)], Ctor::Copy);
 }
+
+// Strict integer validation for mixed TypePHP arguments. Both validation
+// and chr's byte conversion stay native; no runtime function dispatch.
+PHPX_API String chrChecked(const Variant &value);
 
 }  // namespace php::fn

@@ -16,6 +16,40 @@ PHPAPI void php_explode_negative_limit(const zend_string *delim, zend_string *st
 
 namespace php::fn {
 
+#if PHP_VERSION_ID >= 80500
+Int ordNonByte(const String &s) {
+    // An error handler may replace the caller's String. Capture the result
+    // before invoking it, exactly as a by-value PHP argument would.
+    const bool empty = s.empty();
+    const Int result = empty ? 0 : static_cast<Int>(static_cast<unsigned char>(s.data()[0]));
+    zend_error(E_DEPRECATED,
+               empty ? "ord(): Providing an empty string is deprecated"
+                     : "ord(): Providing a string that is not one byte long is deprecated. Use ord($str[0]) instead");
+    throwErrorIfOccurred();
+    return result;
+}
+
+String chrOutOfRange(Int c) {
+    zend_error(E_DEPRECATED,
+               "chr(): Providing a value not in-between 0 and 255 is deprecated, this is because a byte value must be in "
+               "the [0, 255] interval. The value used will be constrained using %% 256");
+    throwErrorIfOccurred();
+    return String(zend_one_char_string[static_cast<unsigned char>(c)], Ctor::Copy);
+}
+#endif
+
+String chrChecked(const Variant &value) {
+    auto *raw = value.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(raw) != IS_LONG)) {
+        throwExceptionEx(zend_ce_type_error,
+                         0,
+                         "chr(): Argument #1 ($codepoint) must be of type int, %s given",
+                         zend_zval_value_name(raw));
+        return {};
+    }
+    return php::fn::chr(Z_LVAL_P(raw));
+}
+
 // ========================
 // explode
 // ========================

@@ -118,6 +118,16 @@ String String::offsetGet(Int _offset) const {
     }
 }
 
+Int String::byteAt(Int _offset) const {
+    const auto position = offset(_offset);
+    if (UNEXPECTED(position == -1)) {
+        zend_error(E_WARNING, "Uninitialized string offset " ZEND_LONG_FMT, _offset);
+        throwErrorIfOccurred();
+        return fn::ord(empty_string);
+    }
+    return static_cast<Int>(static_cast<unsigned char>(data()[position]));
+}
+
 void String::offsetSet(Int _offset, const Variant &value) {
     // __toString() can re-enter and replace the receiver. Like Zend, discard
     // the write if the string changed, and validate the offset only against
