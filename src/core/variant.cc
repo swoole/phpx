@@ -682,6 +682,16 @@ static Variant numericStringArithmetic(const Variant &left, const Variant &right
             return floatingIntegerResult<Opcode>(floating, Z_LVAL_P(operand));
         }
     }
+    // Both operands are already native numbers: no coercion, warning or
+    // callback is possible, and their PHP result is necessarily a double.
+    if ((Z_TYPE_P(input) == IS_DOUBLE && (Z_TYPE_P(operand) == IS_DOUBLE || Z_TYPE_P(operand) == IS_LONG))
+        || (Z_TYPE_P(input) == IS_LONG && Z_TYPE_P(operand) == IS_DOUBLE)) {
+        const double a = Z_TYPE_P(input) == IS_DOUBLE ? Z_DVAL_P(input) : static_cast<double>(Z_LVAL_P(input));
+        const double b = Z_TYPE_P(operand) == IS_DOUBLE ? Z_DVAL_P(operand) : static_cast<double>(Z_LVAL_P(operand));
+        if constexpr (Opcode == ZEND_ADD) { return Variant(a + b); }
+        if constexpr (Opcode == ZEND_SUB) { return Variant(a - b); }
+        return Variant(a * b);
+    }
     if constexpr (Opcode == ZEND_ADD) {
         return calc_op(add_function, left.const_ptr(), right.const_ptr());
     } else if constexpr (Opcode == ZEND_SUB) {

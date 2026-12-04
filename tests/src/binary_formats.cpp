@@ -101,3 +101,53 @@ TEST(binary_formats, diagnostics_cross_the_native_boundary_immediately) {
     call("restore_error_handler", VarList{});
     EXPECT_EQ(EG(exception), nullptr);
 }
+
+TEST(binary_formats, typed_snapshots_own_borrowed_input_without_scalar_conversion) {
+    Variant source("ABCD");
+    String borrowed(source.ptr(), Ctor::Indirect);
+    auto owned = binary::snapshot(borrowed);
+    source = Variant("Q");
+    EXPECT_TRUE(owned.equals("ABCD"));
+    binary::Reader reader(owned, 1);
+    EXPECT_EQ(reader.remaining(), 3U);
+    EXPECT_EQ(reader.current()[0], 'B');
+    reader.advance(2);
+    EXPECT_EQ(reader.current()[0], 'D');
+    reader.back(9);
+    EXPECT_EQ(reader.current()[0], 'B');
+    reader.seek(2);
+    EXPECT_EQ(reader.current()[0], 'D');
+    EXPECT_TRUE(reader.skip(1));
+    EXPECT_EQ(reader.remaining(), 0U);
+    EXPECT_TRUE(reader.need(0, 'a'));
+    auto variantSnapshot = binary::snapshot(Variant("XYZ"));
+    EXPECT_TRUE(variantSnapshot.equals("XYZ"));
+}
+
+TEST(binary_formats, reader_cold_checks_preserve_cursor_and_diagnostic_order) {
+    eval(R"PHP(
+        $GLOBALS['binary_reader_errors'] = [];
+        set_error_handler(static function ($severity, $message, $file, $line) {
+            $GLOBALS['binary_reader_errors'][] = $message;
+            return true;
+        });
+    )PHP");
+    String bytes("!ABCD");
+    binary::Reader reader(bytes, 1);
+    reader.advance(2);
+    EXPECT_FALSE(reader.need(INT_MAX, 'a'));
+    reader.seek(99);
+    EXPECT_EQ(reader.remaining(), 2U);
+    EXPECT_EQ(reader.current()[0], 'C');
+    EXPECT_FALSE(reader.skip(9));
+    EXPECT_EQ(reader.remaining(), 0U);
+    call("restore_error_handler", VarList{});
+    Array errors(global("binary_reader_errors"));
+    ASSERT_EQ(errors.count(), 3U);
+    EXPECT_TRUE(errors.get(0).toString().equals("unpack(): Type a: integer overflow"));
+    EXPECT_TRUE(errors.get(1).toString().equals("unpack(): Type @: outside of string"));
+    EXPECT_TRUE(errors.get(2).toString().equals(
+        "unpack(): Type x: not enough input values, need 1 values but only 0 were provided"));
+    eval("unset($GLOBALS['binary_reader_errors']);");
+    EXPECT_EQ(EG(exception), nullptr);
+}

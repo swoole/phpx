@@ -71,31 +71,31 @@ static size_t writeHex(char *output, size_t count, const String &input) {
 size_t writeHexHigh(char *output, size_t count, const String &input) { return writeHex<true>(output, count, input); }
 size_t writeHexLow(char *output, size_t count, const String &input) { return writeHex<false>(output, count, input); }
 
-String numberedKey(const String &prefix, size_t index) {
+zend_string *numberedKey(zend_string *prefix, size_t index) {
     char digits[MAX_LENGTH_OF_LONG + 1];
     char *end = digits + sizeof(digits) - 1;
     char *start = zend_print_ulong_to_buf(end, index);
-    return String(zend_string_concat2(prefix.data(), prefix.length(), start, end - start), Ctor::Move);
+    return zend_string_concat2(ZSTR_VAL(prefix), ZSTR_LEN(prefix), start, end - start);
 }
 
-Reader::Reader(const String &input, Int offset) : input_(input), base_(static_cast<size_t>(offset)) {
-    if (UNEXPECTED(offset < 0 || base_ > input.length())) {
-        throwException(zend_ce_value_error, "unpack(): Argument #3 ($offset) must be contained in argument #2 ($data)");
-    }
+String numberedKey(const String &prefix, size_t index) {
+    return String(numberedKey(prefix.str(), index), Ctor::Move);
 }
 
-bool Reader::rangeError(char code) const {
+void Reader::invalidOffset() {
+    throwException(zend_ce_value_error, "unpack(): Argument #3 ($offset) must be contained in argument #2 ($data)");
+}
+
+bool Reader::rangeError(char code) {
     zend_error(E_WARNING, "unpack(): Type %c: integer overflow", code);
     throwErrorIfOccurred();
     return false;
 }
 
-bool Reader::need(size_t width, char code, bool bounded) const {
-    if (bounded && !range(width, code)) { return false; }
-    if (EXPECTED(width <= remaining())) { return true; }
+bool Reader::shortInput(size_t width, size_t available, char code) {
     zend_error(E_WARNING,
                "unpack(): Type %c: not enough input values, need %zu values but only " ZEND_LONG_FMT " %s provided",
-               code, width, static_cast<Int>(remaining()), remaining() == 1 ? "was" : "were");
+               code, width, static_cast<Int>(available), available == 1 ? "was" : "were");
     throwErrorIfOccurred();
     return false;
 }
@@ -109,7 +109,7 @@ bool Reader::skip(size_t count, bool star) {
 }
 
 void Reader::seek(size_t offset) {
-    if (offset <= input_.length() - base_) { position_ = offset; return; }
+    if (offset <= length_) { position_ = offset; return; }
     zend_error(E_WARNING, "unpack(): Type @: outside of string");
     throwErrorIfOccurred();
 }
