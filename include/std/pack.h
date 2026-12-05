@@ -168,7 +168,40 @@ inline zval *uniqueSlot(zend_array *table, zend_string *key) {
     ++table->nNumOfElements;
     return &bucket->val;
 }
+// The compiler proves unique consecutive integer keys starting at one and
+// reserves the extra slot for PHP unpack's missing key zero. Initialize only
+// after the first successful read, so short inputs keep the old allocation path.
+template <uint32_t Index>
+inline zval *packedSlot(zend_array *table) {
+    static_assert(Index > 0);
+    if constexpr (Index == 1) {
+        ZEND_ASSERT(HT_FLAGS(table) & HASH_FLAG_UNINITIALIZED);
+        zend_hash_real_init_packed(table);
+        ZVAL_UNDEF(&table->arPacked[0]);
+    } else {
+        ZEND_ASSERT(HT_IS_PACKED(table) && table->nNumUsed == Index);
+    }
+    ZEND_ASSERT(Index < table->nTableSize && table->nNumOfElements == Index - 1);
+    table->nNumUsed = Index + 1;
+    table->nNumOfElements = Index;
+    table->nNextFreeElement = Index + 1;
+    return &table->arPacked[Index];
+}
 }  // namespace detail
+
+template <uint32_t Index>
+inline void putPacked(zend_array *table, Int value) {
+    ZVAL_LONG(detail::packedSlot<Index>(table), value);
+}
+template <uint32_t Index>
+inline void putPacked(zend_array *table, Float value) {
+    ZVAL_DOUBLE(detail::packedSlot<Index>(table), value);
+}
+template <uint32_t Index>
+inline void putPacked(zend_array *table, String value) {
+    ZVAL_STR(detail::packedSlot<Index>(table), value.str());
+    ZVAL_EMPTY_STRING(value.ptr());
+}
 
 inline void putUnique(zend_array *table, zend_string *key, Int value) {
     ZVAL_LONG(detail::uniqueSlot(table, key), value);

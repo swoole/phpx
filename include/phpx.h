@@ -1277,7 +1277,15 @@ class Variant {
     Variant(zend_resource *res) {
         ZVAL_RES(ptr(), res);
     }
-    ~Variant();
+    // Keep an exported out-of-line copy for clients built with older headers.
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((used))
+#endif
+    PHPX_API ~Variant() {
+        if (!isIndirect() && Z_REFCOUNTED(val)) {
+            zval_ptr_dtor(&val);
+        }
+    }
     template <typename T, enable_if_integral_non_bool<T> = 0>
     Variant &operator=(T v) {
         destroy();
