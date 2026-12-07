@@ -164,3 +164,51 @@ TEST(array_filter_values, cursor_append_index_capacity_and_iterators_block_stora
         zend_hash_iterator_del(iterator);
     }
 }
+
+TEST(array_filter_values, static_type_predicates_match_php_with_refs_false_zero_and_nan) {
+    const std::vector<std::string> cases{"[]",
+                                         "[0,1,2]",
+                                         "[false,true,false]",
+                                         "[0.0,NAN,INF,-0.0]",
+                                         "[0,1,false,true,0.0,NAN,INF,'1',null,[],(object)[]]",
+                                         "[-7=>0,PHP_INT_MIN=>1,'x'=>false,'y'=>true,'z'=>1.0]",
+                                         "(function(){ $a=0;$b=false;$c=1.5;return ['a'=>&$a,'b'=>&$b,'c'=>&$c];})()",
+                                         "(function(){ $x=2;return [&$x,&$x,0,false];})()",
+                                         "(function(){ $a=[1,2,3];unset($a[1]);next($a);return $a;})()"};
+    struct Predicate {
+        const char *name;
+        uint32_t mask;
+    };
+    for (const auto &expression : cases) {
+        for (auto predicate : {Predicate{"is_int", 1U << IS_LONG},
+                               Predicate{"is_float", 1U << IS_DOUBLE},
+                               Predicate{"is_bool", (1U << IS_FALSE) | (1U << IS_TRUE)}}) {
+            Array source(eval("return " + expression + ";"));
+            String callback(predicate.name);
+            Array expected(call("array_values", {call("array_filter", {source, callback})}));
+            compareValues(fn::filterTypeValues(source, predicate.mask, callback), expected);
+            Array owned(eval("return " + expression + ";"));
+            compareValues(fn::filterTypeValues(std::move(owned), predicate.mask, callback), expected);
+        }
+    }
+}
+TEST(array_filter_values, static_predicates_do_not_invoke_boolean_casts_or_nan_diagnostics) {
+    auto handlers = std_object_handlers;
+    handlers.cast_object = filterBooleanCast;
+    auto object = eval("return (object)['name'=>'custom'];");
+    auto *instance = Z_OBJ_P(object.ptr());
+    auto *original = instance->handlers;
+    instance->handlers = &handlers;
+    eval("$GLOBALS['filter_type_warnings']=0; set_error_handler(static "
+         "function(){++$GLOBALS['filter_type_warnings'];return true;});");
+    Array source{object, Variant(std::numeric_limits<double>::quiet_NaN()), Variant(Int{0})};
+    filter_boolean_casts = 0;
+    auto ints = fn::filterTypeValues(source, 1U << IS_LONG, String("is_int"));
+    auto floats = fn::filterTypeValues(source, 1U << IS_DOUBLE, String("is_float"));
+    EXPECT_EQ(ints.count(), size_t{1});
+    EXPECT_EQ(floats.count(), size_t{1});
+    EXPECT_EQ(filter_boolean_casts, 0);
+    EXPECT_EQ(eval("return $GLOBALS['filter_type_warnings'];").toInt(), 0);
+    eval("restore_error_handler();unset($GLOBALS['filter_type_warnings']);");
+    instance->handlers = original;
+}

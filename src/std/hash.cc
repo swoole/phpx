@@ -45,8 +45,7 @@ Variant sha1(const String &value, bool raw_output) {
 Variant hash(const String &algo, const String &data, bool raw_output) {
     const php_hash_ops *ops = php_hash_fetch_ops(algo.str());
     if (ops == nullptr) {
-        php_error_docref(nullptr, E_WARNING, "Unknown hashing algorithm: %s", algo.data());
-        return Variant(false);
+        return call("hash", {algo, data, Variant(raw_output)});
     }
 
     void *context = php_hash_alloc_context(ops);
