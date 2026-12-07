@@ -304,6 +304,13 @@ PHPX_API Variant call(zend_function *func, Args &_args, zend_array *named_args =
 PHPX_API Variant call(zend_function *func, FixedArgs args, zend_array *named_args = nullptr);
 PHPX_API Variant call(zend_function *func, Array &args, zend_array *named_args = nullptr);
 PHPX_API Variant call(zend_function *func, const ArgList &args, zend_array *named_args = nullptr);
+// Known array-returning calls write directly into owned Array storage.
+PHPX_API Array callArray(zend_function *func, zend_array *named_args = nullptr);
+PHPX_API Array callArray(zend_function *func, Args &args, zend_array *named_args = nullptr);
+PHPX_API Array callArray(zend_function *func, FixedArgs args, zend_array *named_args = nullptr);
+PHPX_API Array callArray(zend_function *func, Array &args, zend_array *named_args = nullptr);
+PHPX_API Array callArray(zend_function *func, const ArgList &args, zend_array *named_args = nullptr);
+
 PHPX_API Variant call(zend_class_entry *ce, zend_function *func, zend_array *named_args = nullptr);
 PHPX_API Variant call(zend_class_entry *ce, zend_function *func, Args &args, zend_array *named_args = nullptr);
 PHPX_API Variant call(zend_class_entry *ce,

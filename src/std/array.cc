@@ -232,7 +232,7 @@ Array array_values(const Array &array) {
     zend_long arrlen = static_cast<zend_long>(zend_hash_num_elements(arrval));
 
     if (!arrlen) {
-        return Array();
+        return Array::emptyValue();
     }
 
     // Return vector-like packed arrays as-is (already indexed 0..n-1)
@@ -242,11 +242,7 @@ Array array_values(const Array &array) {
     }
 
     // Convert to list (re-indexed) via zend internal API
-    zend_array *new_ht = zend_array_to_list(arrval);
-    Array result;
-    zval_ptr_dtor(result.ptr());
-    ZVAL_ARR(result.ptr(), new_ht);  // take ownership of new_ht
-    return result;
+    return Array::adoptArray(zend_array_to_list(arrval));
 }
 
 // ========================
