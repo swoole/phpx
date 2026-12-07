@@ -111,3 +111,56 @@ TEST(array_filter_values, custom_object_boolean_cast_is_not_speculated_or_duplic
     EXPECT_EQ(actual.count(), size_t{2});
     instance->handlers = original;
 }
+
+TEST(array_filter_values, fully_retained_dense_arrays_share_cow_storage_without_cross_writes) {
+    Array source{Variant(Int{1}), Variant("kept"), Variant(Array{Variant(Int{2})})};
+    auto expected = referenceValues(source);
+    auto actual = fn::filterValues(source);
+    EXPECT_EQ(actual.array(), source.array());
+    compareValues(actual, expected);
+    actual.set(Int{0}, Variant(Int{9}));
+    EXPECT_EQ(source.get(Int{0}).toInt(), Int{1});
+    EXPECT_EQ(actual.get(Int{0}).toInt(), Int{9});
+    source.set(Int{0}, Variant(Int{7}));
+    EXPECT_EQ(actual.get(Int{0}).toInt(), Int{9});
+}
+
+TEST(array_filter_values, cursor_append_index_capacity_and_iterators_block_storage_reuse) {
+    {
+        Array source{Variant(Int{1}), Variant(Int{2}), Variant(Int{3})};
+        zend_hash_internal_pointer_end(source.array());
+        auto expected = referenceValues(source);
+        auto actual = fn::filterValues(source);
+        EXPECT_NE(actual.array(), source.array());
+        EXPECT_EQ(source.array()->nInternalPointer, uint32_t{2});
+        EXPECT_EQ(actual.array()->nInternalPointer, uint32_t{0});
+        compareValues(actual, expected);
+    }
+    {
+        Array source{Variant(Int{1}), Variant(Int{2}), Variant(Int{3})};
+        zend_hash_index_del(source.array(), 2);
+        auto expected = referenceValues(source);
+        auto actual = fn::filterValues(source);
+        EXPECT_NE(actual.array(), source.array());
+        compareValues(actual, expected);
+    }
+    {
+        Array source(size_t{1024});
+        source.set(Int{0}, Variant(Int{1}));
+        source.set(Int{1}, Variant(Int{2}));
+        auto expected = referenceValues(source);
+        auto actual = fn::filterValues(source);
+        EXPECT_NE(actual.array(), source.array());
+        EXPECT_EQ(actual.array()->nTableSize, expected.array()->nTableSize);
+        compareValues(actual, expected);
+    }
+    {
+        Array source{Variant(Int{1}), Variant(Int{2})};
+        const auto iterator = zend_hash_iterator_add(source.array(), 0);
+        auto expected = referenceValues(source);
+        auto actual = fn::filterValues(source);
+        EXPECT_NE(actual.array(), source.array());
+        compareValues(actual, expected);
+        zend_hash_iterator_del(iterator);
+    }
+}

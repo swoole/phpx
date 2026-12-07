@@ -19,18 +19,27 @@ Array filterValues(Array source) {
         while (Z_ISREF_P(plain)) {
             plain = Z_REFVAL_P(plain);
         }
-        if (UNEXPECTED(
-                (Z_TYPE_P(plain) == IS_OBJECT && Z_OBJ_HT_P(plain)->cast_object != zend_std_cast_object_tostring) ||
-                Z_TYPE_P(plain) == IS_INDIRECT || (Z_TYPE_P(plain) == IS_DOUBLE && zend_isnan(Z_DVAL_P(plain))))) {
-            Array filtered(call("array_filter", {source}));
-            source.unset();
-            return array_values(filtered);
+        // Integers cannot invoke a cast or warning handler. Avoid the generic
+        // type/diagnostic checks for this common element representation.
+        if (Z_TYPE_P(plain) == IS_LONG) {
+            if (Z_LVAL_P(plain) == 0) {
+                continue;
+            }
+        } else {
+            if (UNEXPECTED(
+                    (Z_TYPE_P(plain) == IS_OBJECT && Z_OBJ_HT_P(plain)->cast_object != zend_std_cast_object_tostring) ||
+                    Z_TYPE_P(plain) == IS_INDIRECT || (Z_TYPE_P(plain) == IS_DOUBLE && zend_isnan(Z_DVAL_P(plain))))) {
+                Array filtered(call("array_filter", {source}));
+                source.unset();
+                return array_values(filtered);
+            }
+            if (!i_zend_is_true(plain)) {
+                continue;
+            }
         }
-        if (i_zend_is_true(plain)) {
-            was_list = was_list && key == nullptr && index == accepted;
-            has_references = has_references || Z_ISREF_P(value);
-            ++accepted;
-        }
+        was_list = was_list && key == nullptr && index == accepted;
+        has_references = has_references || Z_ISREF_P(value);
+        ++accepted;
     }
     ZEND_HASH_FOREACH_END();
 
@@ -38,11 +47,19 @@ Array filterValues(Array source) {
         source.unset();
         return Array::emptyValue();
     }
+    const bool all = accepted == zend_hash_num_elements(table);
+    // A full dense result without reference cells is a COW value copy. Reuse
+    // only when the input already has the output's cursor and append index.
+    // Do not retain excess reserved capacity or an active iterator's storage.
+    if (all && !has_references && HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table) &&
+        table->nNextFreeElement == accepted && table->nInternalPointer == 0 && !HT_HAS_ITERATORS(table) &&
+        (table->nTableSize == HT_MIN_SIZE || accepted > table->nTableSize / 2)) {
+        return source;
+    }
     // Reserve the measured result length, never the potentially much larger
     // source length. No resize and no intermediate sparse/keyed table.
     auto *output = zend_new_array(accepted);
     zend_hash_real_init_packed(output);
-    const bool all = accepted == zend_hash_num_elements(table);
     ZEND_HASH_FILL_PACKED(output) {
         ZEND_HASH_FOREACH_VAL(table, value) {
             if (all || i_zend_is_true(value)) {
