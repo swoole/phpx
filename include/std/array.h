@@ -77,6 +77,8 @@ Variant array_search(const Variant &needle, const Array &haystack, bool strict =
 Array array_keys(const Array &array);
 Array array_keys_filter(const Array &array, const Variant &filter_value, bool strict = false);
 Array array_values(const Array &array);
+// Consumes an owned input, preserving filter/values reference-release boundaries.
+PHPX_API Array filterValues(Array source);
 
 // ========================
 // Array first/last key
