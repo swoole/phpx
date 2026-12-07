@@ -107,6 +107,10 @@ inline String rtrim(const String &s, const char *what = nullptr, size_t what_len
     return String(php_trim(s.str(), what, what_len, 2), Ctor::Move);
 }
 
+// Default-whitespace trim consumers; no temporary trimmed string.
+PHPX_API Int trimLength(const String &source, int mode);
+PHPX_API String trimCase(const String &source, int mode, bool upper);
+
 // ========================
 // strtolower / strtoupper
 // ========================
