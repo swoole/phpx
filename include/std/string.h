@@ -61,6 +61,10 @@ inline String lcfirst(const String &s) {
 // ========================
 Array explode(const String &delimiter, const String &string, Int limit = ZEND_LONG_MAX);
 
+// Whole-expression consumers that avoid the intermediate token array.
+PHPX_API Int explodeCount(const String &separator, const String &source, Int limit = ZEND_LONG_MAX);
+PHPX_API String explodeJoin(const String &glue, const String &separator, const String &source);
+
 // ========================
 // implode(string $glue, array $pieces): string
 // join(...) — alias
