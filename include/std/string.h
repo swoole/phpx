@@ -111,6 +111,20 @@ inline String rtrim(const String &s, const char *what = nullptr, size_t what_len
 PHPX_API Int trimLength(const String &source, int mode);
 PHPX_API String trimCase(const String &source, int mode, bool upper);
 
+// A compile-time character list, expanded once into a direct byte lookup table.
+struct TrimMask {
+    unsigned char bytes[256];
+    constexpr TrimMask(uint64_t a, uint64_t b, uint64_t c, uint64_t d) : bytes{} {
+        const uint64_t words[] = {a, b, c, d};
+        for (size_t byte = 0; byte < 256; ++byte) {
+            bytes[byte] = (words[byte >> 6] >> (byte & 63)) & 1;
+        }
+    }
+};
+PHPX_API Int trimLength(const String &source, int mode, const TrimMask &mask);
+PHPX_API String trimCase(const String &source, int mode, bool upper, const TrimMask &mask);
+
+
 // ========================
 // strtolower / strtoupper
 // ========================

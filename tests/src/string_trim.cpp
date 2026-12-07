@@ -61,3 +61,46 @@ TEST(string_trim, identity_and_trimmed_outputs_own_their_storage_and_preserve_co
         EXPECT_EQ(alias.toStdString(), text);
     }
 }
+
+TEST(string_trim, compiled_masks_match_native_php_in_all_three_modes) {
+    constexpr fn::TrimMask extremes(UINT64_C(1), 0, 0, UINT64_C(1) << 63);
+    static_assert(extremes.bytes[0] == 1 && extremes.bytes[255] == 1 && extremes.bytes[1] == 0);
+    const std::vector<std::string> masks{
+        "", "[]", "#", "0..9", "a..zA..Z", "...z", std::string("\0..\xff", 4), std::string("\0\xff", 2), "\x80..\xff"};
+    for (const auto &characters : masks) {
+        String mask_string(characters);
+        uint64_t words[4] = {};
+        for (unsigned int byte = 0; byte < 256; ++byte) {
+            String one(std::string(1, static_cast<char>(byte)));
+            if (String(call("trim", {one, mask_string})).empty()) {
+                words[byte >> 6] |= UINT64_C(1) << (byte & 63);
+            }
+        }
+        const fn::TrimMask mask(words[0], words[1], words[2], words[3]);
+        for (const auto &text : trimInputs()) {
+            String source(text);
+            auto *storage = source.str();
+            const auto refs = GC_REFCOUNT(storage);
+            for (int mode : {1, 2, 3}) {
+                const char *name = mode == 1 ? "ltrim" : (mode == 2 ? "rtrim" : "trim");
+                String trimmed(call(name, {source, mask_string}));
+                EXPECT_EQ(fn::trimLength(source, mode, mask), static_cast<Int>(trimmed.length()));
+                for (bool upper : {false, true}) {
+                    String expected(call(upper ? "strtoupper" : "strtolower", {trimmed}));
+                    auto actual = fn::trimCase(source, mode, upper, mask);
+                    EXPECT_EQ(actual.toStdString(), expected.toStdString());
+                }
+            }
+            EXPECT_EQ(source.str(), storage);
+            EXPECT_EQ(GC_REFCOUNT(storage), refs);
+            EXPECT_EQ(source.toStdString(), text);
+        }
+    }
+    constexpr fn::TrimMask brackets(0, (UINT64_C(1) << 27) | (UINT64_C(1) << 29), 0, 0);
+    String source("[AbC]"), alias(source);
+    auto result = fn::trimCase(source, 3, false, brackets);
+    result.offsetSet(0, Variant("Z"));
+    EXPECT_TRUE(result.equals("Zbc"));
+    EXPECT_TRUE(source.equals("[AbC]"));
+    EXPECT_TRUE(alias.equals("[AbC]"));
+}
