@@ -9,6 +9,7 @@
 #pragma once
 
 #include "phpx.h"
+#include <optional>
 
 namespace php::fn {
 
@@ -124,6 +125,13 @@ struct TrimMask {
 PHPX_API Int trimLength(const String &source, int mode, const TrimMask &mask);
 PHPX_API String trimCase(const String &source, int mode, bool upper, const TrimMask &mask);
 
+// Typed consumers of a normalized substr range; no substring allocation.
+PHPX_API String substrTrim(const String &source, Int offset, std::optional<Int> length, int mode,
+                          const TrimMask *mask = nullptr);
+PHPX_API String substrCase(const String &source, Int offset, std::optional<Int> length, bool upper);
+PHPX_API String substrReplace(const String &search, const String &replacement, const String &source,
+                             Int offset, std::optional<Int> length);
+PHPX_API String implodeKeys(const String &glue, Array source);
 
 // ========================
 // strtolower / strtoupper

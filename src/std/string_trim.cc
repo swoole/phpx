@@ -1,13 +1,11 @@
 #include "std/string.h"
+#include "string_span.h"
 #include <algorithm>
 #include <iterator>
 
 namespace php::fn {
 namespace {
-struct TrimSpan {
-    const char *data;
-    size_t length;
-};
+using TrimSpan = detail::StringSpan;
 
 bool defaultTrimByte(unsigned char byte) {
     // PHP's default trim set excludes form feed and all non-ASCII bytes.
@@ -15,9 +13,9 @@ bool defaultTrimByte(unsigned char byte) {
 }
 
 template <typename Contains>
-TrimSpan trimSpan(const String &source, int mode, Contains contains) {
-    const char *start = source.data();
-    const char *end = start + source.length();
+TrimSpan trimSpan(TrimSpan input, int mode, Contains contains) {
+    const char *start = input.data;
+    const char *end = start + input.length;
     // Keep the consuming edge contiguous with the loop back edge.
     if (mode & 1) {
         while (start != end && EXPECTED(contains(static_cast<unsigned char>(*start)))) {
@@ -31,9 +29,9 @@ TrimSpan trimSpan(const String &source, int mode, Contains contains) {
     }
     return {start, static_cast<size_t>(end - start)};
 }
-TrimSpan maskedTrimSpan(const String &source, int mode, const TrimMask &mask) {
-    const char *start = source.data();
-    const char *end = start + source.length();
+TrimSpan maskedTrimSpan(TrimSpan input, int mode, const TrimMask &mask) {
+    const char *start = input.data;
+    const char *end = start + input.length;
     const auto contains = [&](char byte) { return mask.bytes[static_cast<unsigned char>(byte)] != 0; };
     // Standard bounded find unrolls the table scan without speculative overreads.
     if (mode & 1) {
@@ -65,18 +63,30 @@ zend_always_inline String caseFromSpan(const String &source, TrimSpan span, bool
 }  // namespace
 
 Int trimLength(const String &source, int mode) {
-    return static_cast<Int>(trimSpan(source, mode, defaultTrimByte).length);
+    return static_cast<Int>(trimSpan({source.data(), source.length()}, mode, defaultTrimByte).length);
 }
 
 String trimCase(const String &source, int mode, bool upper) {
-    return caseFromSpan(source, trimSpan(source, mode, defaultTrimByte), upper);
+    return caseFromSpan(source, trimSpan({source.data(), source.length()}, mode, defaultTrimByte), upper);
 }
 
 Int trimLength(const String &source, int mode, const TrimMask &mask) {
-    return static_cast<Int>(maskedTrimSpan(source, mode, mask).length);
+    return static_cast<Int>(maskedTrimSpan({source.data(), source.length()}, mode, mask).length);
 }
 
 String trimCase(const String &source, int mode, bool upper, const TrimMask &mask) {
-    return caseFromSpan(source, maskedTrimSpan(source, mode, mask), upper);
+    return caseFromSpan(source, maskedTrimSpan({source.data(), source.length()}, mode, mask), upper);
+}
+String substrTrim(const String &source, Int offset, std::optional<Int> length, int mode, const TrimMask *mask) {
+    auto span = detail::substringSpan(source, offset, length);
+    span = mask ? maskedTrimSpan(span, mode, *mask) : trimSpan(span, mode, defaultTrimByte);
+    if (span.length == source.length()) {
+        return source;
+    }
+    return String(zend_string_init(span.data, span.length, false), Ctor::Move);
+}
+
+String substrCase(const String &source, Int offset, std::optional<Int> length, bool upper) {
+    return caseFromSpan(source, detail::substringSpan(source, offset, length), upper);
 }
 }  // namespace php::fn
