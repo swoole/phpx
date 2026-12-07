@@ -46,11 +46,19 @@ TEST(std_misc, hash) {
     auto r3 = fn::hash("md5", "hello", true);
     ASSERT_EQ(r3.toString().length(), 16);
 
-    auto error_reporting = EG(error_reporting);
-    EG(error_reporting) = 0;
-    auto invalid = fn::hash("not-a-hash", "hello");
-    EG(error_reporting) = error_reporting;
-    ASSERT_TRUE(invalid.isFalse());
+    bool caught = false;
+    try {
+        (void) fn::hash("not-a-hash", "hello");
+    } catch (zend_object *) {
+        auto exception = catchException();
+        EXPECT_TRUE(exception.instanceOf("ValueError"));
+        EXPECT_STREQ(exception.call("getMessage").toString().toCString(),
+                     "hash(): Argument #1 ($algo) must be a valid hashing algorithm");
+        caught = true;
+    }
+    ASSERT_TRUE(caught);
+    EXPECT_EQ(EG(exception), nullptr);
+    EXPECT_STREQ(fn::hash("md5", "hello").toString().toCString(), "5d41402abc4b2a76b9719d911017c592");
 }
 
 // ========================
