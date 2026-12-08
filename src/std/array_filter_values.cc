@@ -126,4 +126,83 @@ Array filterValues(Array source) {
 Array filterTypeValues(Array source, uint32_t types, const String &callback) {
     return filterValuesImpl<true>(std::move(source), types, &callback);
 }
+
+namespace {
+void discardFilterCountRetains(Array &retained) {
+    zval *value;
+    ZEND_HASH_FOREACH_VAL(retained.array(), value) {
+        // The untouched source still owns every cell or reference payload. Undo only the extra
+        // reference acquired below, without registering speculative GC roots.
+        if (Z_REFCOUNTED_P(value)) {
+            ZEND_ASSERT(Z_REFCOUNT_P(value) > 1);
+            Z_DELREF_P(value);
+        }
+        ZVAL_NULL(value);
+    }
+    ZEND_HASH_FOREACH_END();
+    retained.unset();
+}
+}  // namespace
+
+Int countFilteredValues(zend_function *filter, Array source, bool explicit_null) {
+    auto *table = source.array();
+    Array retained = Array::emptyValue();
+    bool has_retained = false;
+    const auto native = [&]() -> Int {
+        if (has_retained) {
+            discardFilterCountRetains(retained);
+        }
+        Array filtered =
+            explicit_null ? callArray(filter, VarList{source, nullptr}) : callArray(filter, VarList{source});
+        source.unset();
+        const Int count = static_cast<Int>(filtered.count());
+        filtered.unset();
+        return count;
+    };
+    const auto retain = [&](zval *value) {
+        if (!has_retained) {
+            retained = Array(static_cast<size_t>(zend_hash_num_elements(table)));
+            zend_hash_real_init_packed(retained.array());
+            has_retained = true;
+        }
+        // Match array_filter's lone-reference normalization and acquire once.
+        auto *held = zend_hash_next_index_insert_new(retained.array(), value);
+        zval_add_ref(held);
+    };
+    Int count = 0;
+    zval *value;
+    ZEND_HASH_FOREACH_VAL(table, value) {
+        zval *plain = value;
+        ZVAL_DEREF(plain);
+        const auto type = Z_TYPE_P(plain);
+        if (EXPECTED(type < IS_ARRAY)) {
+            if (UNEXPECTED(type == IS_DOUBLE && zend_isnan(Z_DVAL_P(plain)))) {
+                return native();
+            }
+            if (i_zend_is_true(plain)) {
+                ++count;
+                // A retained reference may be changed by a later destructor.
+                if (Z_ISREF_P(value)) {
+                    retain(value);
+                }
+            }
+        } else if (type == IS_ARRAY || type == IS_RESOURCE ||
+                   (type == IS_OBJECT && Z_OBJ_HT_P(plain)->cast_object == zend_std_cast_object_tostring)) {
+            if (i_zend_is_true(plain)) {
+                retain(value);
+                ++count;
+            }
+        } else {
+            // Indirect cells and custom bool casts retain their native
+            // behavior. No user code has executed in this scan.
+            return native();
+        }
+    }
+    ZEND_HASH_FOREACH_END();
+    source.unset();
+    if (has_retained) {
+        retained.unset();
+    }
+    return count;
+}
 }  // namespace php::fn
