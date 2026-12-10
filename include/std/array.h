@@ -80,6 +80,7 @@ Array array_values(const Array &array);
 // Consumes an owned input, preserving filter/values reference-release boundaries.
 PHPX_API Array filterValues(Array source);
 PHPX_API Int countFilteredValues(zend_function *filter, Array source, bool explicit_null = false);
+PHPX_API Int countTypeFilteredValues(zend_function *filter, Array source, uint32_t types, const String &callback);
 PHPX_API Array filterTypeValues(Array source, uint32_t types, const String &callback);
 
 // ========================

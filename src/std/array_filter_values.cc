@@ -142,9 +142,9 @@ void discardFilterCountRetains(Array &retained) {
     ZEND_HASH_FOREACH_END();
     retained.unset();
 }
-}  // namespace
-
-Int countFilteredValues(zend_function *filter, Array source, bool explicit_null) {
+template <bool TypePredicate>
+Int countFilteredValuesImpl(zend_function *filter, Array source, uint32_t types, bool explicit_null,
+                            const String *callback = nullptr) {
     auto *table = source.array();
     Array retained = Array::emptyValue();
     bool has_retained = false;
@@ -152,8 +152,9 @@ Int countFilteredValues(zend_function *filter, Array source, bool explicit_null)
         if (has_retained) {
             discardFilterCountRetains(retained);
         }
-        Array filtered =
-            explicit_null ? callArray(filter, VarList{source, nullptr}) : callArray(filter, VarList{source});
+        Array filtered = TypePredicate ? callArray(filter, VarList{source, *callback})
+                                       : explicit_null ? callArray(filter, VarList{source, nullptr})
+                                                       : callArray(filter, VarList{source});
         source.unset();
         const Int count = static_cast<Int>(filtered.count());
         filtered.unset();
@@ -175,7 +176,19 @@ Int countFilteredValues(zend_function *filter, Array source, bool explicit_null)
         zval *plain = value;
         ZVAL_DEREF(plain);
         const auto type = Z_TYPE_P(plain);
-        if (EXPECTED(type < IS_ARRAY)) {
+        if constexpr (TypePredicate) {
+            if (UNEXPECTED(type == IS_INDIRECT)) {
+                return native();
+            }
+            if ((types & (1U << type)) != 0) {
+                ++count;
+                // Keep accepted references: rejected values may mutate them
+                // during source cleanup, before the filtered result is freed.
+                if (Z_ISREF_P(value) || type == IS_ARRAY || type == IS_OBJECT || type == IS_RESOURCE) {
+                    retain(value);
+                }
+            }
+        } else if (EXPECTED(type < IS_ARRAY)) {
             if (UNEXPECTED(type == IS_DOUBLE && zend_isnan(Z_DVAL_P(plain)))) {
                 return native();
             }
@@ -204,5 +217,13 @@ Int countFilteredValues(zend_function *filter, Array source, bool explicit_null)
         retained.unset();
     }
     return count;
+}
+}  // namespace
+
+Int countFilteredValues(zend_function *filter, Array source, bool explicit_null) {
+    return countFilteredValuesImpl<false>(filter, std::move(source), 0, explicit_null);
+}
+Int countTypeFilteredValues(zend_function *filter, Array source, uint32_t types, const String &callback) {
+    return countFilteredValuesImpl<true>(filter, std::move(source), types, false, &callback);
 }
 }  // namespace php::fn
