@@ -84,6 +84,11 @@ String concat(const ArgList &args) {
         return item.toString();
     }
 
+    if (count == 2) {
+        const auto *first = args.begin();
+        return first->concat(*(first + 1));
+    }
+
     std::vector<zend_string *> items(count);
     size_t total_len = 0;
     size_t index = 0;

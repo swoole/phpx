@@ -205,6 +205,17 @@ static inline bool toBool(zval *zv) {
     return zend_is_true(zv);
 }
 
+// Keep float and bool on their existing conversions; native integers can
+// use Zend's formatter without constructing a temporary Variant.
+template <typename T, enable_if_integral_non_bool<T> = 0>
+static inline String toString(T value) {
+    String result(value);
+    if (UNEXPECTED(EG(exception) != nullptr)) {
+        throwErrorIfOccurred();
+    }
+    return result;
+}
+
 static inline String toString(const Variant &v) {
     return v.toString();
 }
