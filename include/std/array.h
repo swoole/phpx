@@ -79,6 +79,7 @@ Array array_keys_filter(const Array &array, const Variant &filter_value, bool st
 Array array_values(const Array &array);
 // Consumes an owned input, preserving filter/values reference-release boundaries.
 PHPX_API Array filterValues(Array source);
+PHPX_API Int countKeyTypes(Array source, uint32_t types);
 PHPX_API Int countFilteredValues(zend_function *filter, Array source, bool explicit_null = false);
 PHPX_API Int countTypeFilteredValues(zend_function *filter, Array source, uint32_t types, const String &callback);
 PHPX_API Array filterTypeValues(Array source, uint32_t types, const String &callback);
@@ -94,6 +95,7 @@ Variant array_key_last(const Array &array);
 // Array merge operations
 // ========================
 
+PHPX_API Array arrayMergeAssign(Array &target, const Array &source);
 Array array_merge();
 Array array_merge(const Array &array);
 Array array_merge(const Array &array, const Array &other);
