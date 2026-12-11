@@ -2592,6 +2592,24 @@ class Array : public Variant {
     Array slice(Int offset, Int length = -1, bool preserve_keys = false);
 };
 
+namespace detail {
+template <typename T>
+static inline T captureValue(const zval *value) {
+    ZVAL_DEREF(value);
+    if constexpr (std::is_same_v<T, Int>) {
+        return Z_TYPE_P(value) == IS_LONG ? Z_LVAL_P(value) : Variant(value).toInt();
+    } else if constexpr (std::is_same_v<T, Float>) {
+        return Z_TYPE_P(value) == IS_DOUBLE ? Z_DVAL_P(value) : Variant(value).toFloat();
+    } else if constexpr (std::is_same_v<T, bool>) {
+        if (Z_TYPE_P(value) == IS_TRUE) { return true; }
+        if (Z_TYPE_P(value) == IS_FALSE) { return false; }
+        return Variant(value).toBool();
+    } else {
+        return T(value, Ctor::Copy);
+    }
+}
+} // namespace detail
+
 class Args {
     // Zend consumes arguments as a real contiguous zval array. Storing
     // Variant wrappers and reinterpret_casting their addresses to zval* relies
@@ -2690,19 +2708,7 @@ class Args {
             throwError("Invalid closure capture index");
             return {};
         }
-        const zval *value = &params[i];
-        ZVAL_DEREF(value);
-        if constexpr (std::is_same_v<T, Int>) {
-            return Z_TYPE_P(value) == IS_LONG ? Z_LVAL_P(value) : Variant(value).toInt();
-        } else if constexpr (std::is_same_v<T, Float>) {
-            return Z_TYPE_P(value) == IS_DOUBLE ? Z_DVAL_P(value) : Variant(value).toFloat();
-        } else if constexpr (std::is_same_v<T, bool>) {
-            if (Z_TYPE_P(value) == IS_TRUE) { return true; }
-            if (Z_TYPE_P(value) == IS_FALSE) { return false; }
-            return Variant(value).toBool();
-        } else {
-            return T(value, Ctor::Copy);
-        }
+        return detail::captureValue<T>(&params[i]);
     }
     void set(size_t i, const Variant &value) {
         if (i < params.size()) {
@@ -3249,20 +3255,52 @@ class CompiledClosureSignature {
     CompiledClosureSignature &operator=(const CompiledClosureSignature &) = delete;
 };
 
+// Capture values owned by the carrier, in its trailing contiguous storage.
+// Accessors return owning snapshots; this buffer never outlives the carrier.
+class CompiledClosureCaptures {
+    zval *values_ = nullptr;
+    size_t count_ = 0;
+
+    friend struct CompiledClosureContext;
+    PHPX_API CompiledClosureCaptures(const ArgList &uses, zval *storage);
+
+  public:
+    PHPX_API ~CompiledClosureCaptures() noexcept;
+    CompiledClosureCaptures(const CompiledClosureCaptures &) = delete;
+    CompiledClosureCaptures &operator=(const CompiledClosureCaptures &) = delete;
+    uint32_t count() const noexcept { return static_cast<uint32_t>(count_); }
+    zval *ptr() noexcept { return values_; }
+    PHPX_API Variant get(size_t index) const;
+    template <typename T>
+    T getValue(size_t index) const {
+        if (UNEXPECTED(index >= count_)) {
+            throwError("Invalid closure capture index");
+            return {};
+        }
+        return detail::captureValue<T>(&values_[index]);
+    }
+};
+
 struct CompiledClosureContext {
     Object this_;
-    Args vars_;
+    CompiledClosureCaptures vars_;
 
-    CompiledClosureContext(const Object &object, const ArgList &uses) : this_(object), vars_(uses) {}
+  protected:
+    CompiledClosureContext(const Object &object, const ArgList &uses, zval *storage)
+        : this_(object), vars_(uses, storage) {}
 };
 
 extern PHPX_API Object newCompiledClosure(const CompiledClosureSignature &signature,
                                          const ArgList &uses = {},
                                          const Object &object = {},
                                          zend_class_entry *scope = nullptr);
+// Include the capture layout in the symbol ABI. Older binaries used Args
+// here and must not resolve this entry with a different capture representation.
+struct CompiledClosureCaptureLayout {};
 // Reject rebound carriers and a carrier from a different compiled entry.
 extern PHPX_API CompiledClosureContext &getCompiledClosureContext(zend_execute_data *execute_data,
-                                                                const CompiledClosureSignature &signature);
+                                                                const CompiledClosureSignature &signature,
+                                                                CompiledClosureCaptureLayout = {});
 
 // A global closure with no captures or bound object needs no carrier at all.
 // Its handler still rejects a foreign bound object or changed lexical scope.

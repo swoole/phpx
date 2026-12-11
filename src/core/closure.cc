@@ -39,72 +39,106 @@ static void freeClosureFunction(zend_function *function) {
     efree(function);
 }
 
-struct ClosureState : CompiledClosureContext {
+struct ClosureState {
+    Object this_;
+    Args vars_;
     ClosureFn fn_;
-    const CompiledClosureSignature *signature_ = nullptr;
     zend_function *zf_;
 
     ClosureState(const ClosureFn &fn, const Object &_this, const ArgList &uses, zend_function *zf)
-        : CompiledClosureContext(_this, uses), fn_(fn), zf_(zf) {}
-
-    ClosureState(const CompiledClosureSignature &signature, const Object &object, const ArgList &uses)
-        : CompiledClosureContext(object, uses), signature_(&signature), zf_(nullptr) {}
+        : this_(_this), vars_(uses), fn_(fn), zf_(zf) {}
 
     ~ClosureState() {
         freeClosureFunction(zf_);
     }
 };
 
-struct ClosureCarrier {
-    alignas(ClosureState) unsigned char state_storage[sizeof(ClosureState)];
+CompiledClosureCaptures::CompiledClosureCaptures(const ArgList &uses, zval *storage) : values_(storage) {
+    for (const auto &use : uses) {
+        const zval *value = use.const_ptr();
+        ZVAL_DEINDIRECT(value);
+        auto *capture = new (values_ + count_) zval;
+        ZVAL_COPY(capture, value);
+        ++count_;
+    }
+}
+
+CompiledClosureCaptures::~CompiledClosureCaptures() noexcept {
+    for (size_t index = 0; index < count_; ++index) {
+        zval_ptr_dtor(values_ + index);
+    }
+}
+
+Variant CompiledClosureCaptures::get(size_t index) const {
+    if (index >= count_) {
+        return null;
+    }
+    return {values_ + index, Ctor::CopyRef};
+}
+
+struct CompiledClosureState : CompiledClosureContext {
+    const CompiledClosureSignature *signature_;
+
+    CompiledClosureState(const CompiledClosureSignature &signature, const Object &object, const ArgList &uses, zval *storage)
+        : CompiledClosureContext(object, uses, storage), signature_(&signature) {}
+};
+
+template <typename State>
+struct ClosureCarrierStorage {
+    alignas(State) unsigned char state_storage[sizeof(State)];
     zend_object std;
 
-    ClosureState *state() {
-        return std::launder(reinterpret_cast<ClosureState *>(state_storage));
+    State *state() {
+        return std::launder(reinterpret_cast<State *>(state_storage));
     }
 };
 
+using ClosureCarrier = ClosureCarrierStorage<ClosureState>;
+using CompiledClosureCarrier = ClosureCarrierStorage<CompiledClosureState>;
 static_assert(std::is_standard_layout_v<ClosureCarrier>);
-
-static HashTable *closure_carrier_get_gc(zend_object *object, zval **table, int *n);
-static void closure_carrier_free(zend_object *object);
+static_assert(std::is_standard_layout_v<CompiledClosureCarrier>);
+static_assert(sizeof(CompiledClosureCarrier) % alignof(zval) == 0);
 
 static zend_object_handlers closure_carrier_handlers;
+static zend_object_handlers compiled_closure_carrier_handlers;
 
-void detail::initializeClosureCarrierHandlers() noexcept {
-    memcpy(&closure_carrier_handlers, &std_object_handlers, sizeof(zend_object_handlers));
-    closure_carrier_handlers.offset = offsetof(ClosureCarrier, std);
-    closure_carrier_handlers.free_obj = closure_carrier_free;
-    closure_carrier_handlers.get_gc = closure_carrier_get_gc;
-    closure_carrier_handlers.clone_obj = nullptr;
+template <typename Carrier>
+static Carrier *closure_carrier_from_obj(zend_object *object) {
+    return reinterpret_cast<Carrier *>(reinterpret_cast<char *>(object) - offsetof(Carrier, std));
 }
 
-static inline ClosureCarrier *closure_carrier_from_obj(zend_object *object) {
-    return reinterpret_cast<ClosureCarrier *>(reinterpret_cast<char *>(object) - offsetof(ClosureCarrier, std));
-}
-
+template <typename Carrier>
 static HashTable *closure_carrier_get_gc(zend_object *object, zval **table, int *n) {
-    auto *state = closure_carrier_from_obj(object)->state();
+    auto *state = closure_carrier_from_obj<Carrier>(object)->state();
     auto *gc_buffer = zend_get_gc_buffer_create();
-
-    // ClosureState lives outside Zend's property table. Expose the bound
-    // object and captured variables so cyclic closures remain collectable.
     zend_get_gc_buffer_add_zval(gc_buffer, state->this_.ptr());
     zval *capture = state->vars_.ptr();
     for (uint32_t i = 0; i < state->vars_.count(); i++) {
         zend_get_gc_buffer_add_zval(gc_buffer, capture + i);
     }
     zend_get_gc_buffer_use(gc_buffer, table, n);
-
-    // ClosureCarrier is private implementation storage and never has PHP
-    // properties. All of its GC-visible edges are returned through table.
     return nullptr;
 }
 
+template <typename Carrier>
 static void closure_carrier_free(zend_object *object) {
-    auto *carrier = closure_carrier_from_obj(object);
+    auto *carrier = closure_carrier_from_obj<Carrier>(object);
     zend_object_std_dtor(&carrier->std);
-    carrier->state()->~ClosureState();
+    std::destroy_at(carrier->state());
+}
+
+template <typename Carrier>
+static void initialize_carrier_handlers(zend_object_handlers &handlers) {
+    memcpy(&handlers, &std_object_handlers, sizeof(zend_object_handlers));
+    handlers.offset = offsetof(Carrier, std);
+    handlers.free_obj = closure_carrier_free<Carrier>;
+    handlers.get_gc = closure_carrier_get_gc<Carrier>;
+    handlers.clone_obj = nullptr;
+}
+
+void detail::initializeClosureCarrierHandlers() noexcept {
+    initialize_carrier_handlers<ClosureCarrier>(closure_carrier_handlers);
+    initialize_carrier_handlers<CompiledClosureCarrier>(compiled_closure_carrier_handlers);
 }
 
 static zend_object *newClosureCarrier(const ClosureFn &fn,
@@ -153,12 +187,13 @@ CompiledClosureSignature::CompiledClosureSignature(zif_handler handler,
 }
 
 CompiledClosureContext &getCompiledClosureContext(zend_execute_data *execute_data,
-                                                 const CompiledClosureSignature &signature) {
+                                                 const CompiledClosureSignature &signature,
+                                                 CompiledClosureCaptureLayout) {
     if (UNEXPECTED(Z_TYPE(execute_data->This) != IS_OBJECT ||
-                   Z_OBJ(execute_data->This)->handlers != &closure_carrier_handlers)) {
+                   Z_OBJ(execute_data->This)->handlers != &compiled_closure_carrier_handlers)) {
         throwError("Closure::call(), Closure::bind(), and Closure::bindTo() are not supported");
     }
-    auto *state = closure_carrier_from_obj(Z_OBJ(execute_data->This))->state();
+    auto *state = closure_carrier_from_obj<CompiledClosureCarrier>(Z_OBJ(execute_data->This))->state();
     if (UNEXPECTED(state->signature_ != &signature)) {
         throwError("Closure carrier does not match its compiled entry");
     }
@@ -195,16 +230,20 @@ Object newCompiledClosure(const CompiledClosureSignature &signature,
     zval bound;
     ZVAL_UNDEF(&bound);
     if (signature.context_required_) {
-        auto *carrier = static_cast<ClosureCarrier *>(zend_object_alloc(sizeof(ClosureCarrier), zend_standard_class_def));
+        // The carrier owns both its state and the trailing real zval array.
+        // Keep storage after the complete object, outside its property table.
+        auto *carrier = static_cast<CompiledClosureCarrier *>(
+            safe_emalloc(uses.size(), sizeof(zval), sizeof(CompiledClosureCarrier)));
+        auto *storage = reinterpret_cast<zval *>(reinterpret_cast<unsigned char *>(carrier) + sizeof(CompiledClosureCarrier));
         try {
-            new (carrier->state_storage) ClosureState(signature, object, uses);
+            new (carrier->state_storage) CompiledClosureState(signature, object, uses, storage);
         } catch (...) {
             efree(carrier);
             throw;
         }
         zend_object_std_init(&carrier->std, zend_standard_class_def);
         object_properties_init(&carrier->std, zend_standard_class_def);
-        carrier->std.handlers = &closure_carrier_handlers;
+        carrier->std.handlers = &compiled_closure_carrier_handlers;
         ZVAL_OBJ(&bound, &carrier->std);
     } else if (UNEXPECTED(uses.size() != 0 || !object.isNull() || scope != nullptr)) {
         throwError("A context-free compiled closure cannot capture values, bind an object, or change scope");
@@ -242,7 +281,7 @@ static Object newClosureImpl(const ClosureFn &fn,
                 throwError("Closure::call(), Closure::bind(), and Closure::bindTo() are not supported");
                 return;
             }
-            auto *state = closure_carrier_from_obj(Z_OBJ_P(ZEND_THIS))->state();
+            auto *state = closure_carrier_from_obj<ClosureCarrier>(Z_OBJ_P(ZEND_THIS))->state();
             auto rv = state->fn_(INTERNAL_FUNCTION_PARAM_PASSTHRU, state->this_, state->vars_);
             zval *retval = rv.direct_ptr();
             if (Z_ISREF_P(retval) && !(EX(func)->common.fn_flags & ZEND_ACC_RETURN_REFERENCE)) {

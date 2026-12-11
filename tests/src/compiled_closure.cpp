@@ -10,7 +10,7 @@ void returnValue(zval *return_value, Variant value) {
 }
 const CompiledClosureSignature &sumSignature() {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 auto &context = getCompiledClosureContext(execute_data, sumSignature());
                 RETVAL_LONG(context.vars_.getValue<Int>(0) + getCallArg(0).toInt());
@@ -20,7 +20,7 @@ const CompiledClosureSignature &sumSignature() {
 }
 const CompiledClosureSignature &snapshotSignature() {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 auto &context = getCompiledClosureContext(execute_data, snapshotSignature());
                 auto value = context.vars_.getValue<Array>(0);
@@ -32,7 +32,7 @@ const CompiledClosureSignature &snapshotSignature() {
 }
 const CompiledClosureSignature &referenceSignature() {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 auto &context = getCompiledClosureContext(execute_data, referenceSignature());
                 returnValue(return_value, context.vars_.get(0));
@@ -61,7 +61,7 @@ TEST(compiled_closure, shared_metadata_keeps_instance_state_and_clone_alive) {
 
 TEST(compiled_closure, optional_named_holes_and_reference_parameters) {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 getCompiledClosureContext(execute_data, signature);
                 auto value = getCallArgByRef(0);
@@ -85,7 +85,7 @@ TEST(compiled_closure, optional_named_holes_and_reference_parameters) {
 
 TEST(compiled_closure, variadic_metadata_and_named_arguments) {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 getCompiledClosureContext(execute_data, signature);
                 RETVAL_LONG(getCallArgNum());
@@ -142,7 +142,7 @@ TEST(compiled_closure, cycles_are_visible_to_zend_gc) {
 
 TEST(compiled_closure, mismatched_entry_rebinding_bounds_and_exceptions_are_checked) {
     static const CompiledClosureSignature wrong{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try { getCompiledClosureContext(execute_data, sumSignature()); }
             catch (zend_object *) {}
         }, {}};
@@ -160,7 +160,7 @@ TEST(compiled_closure, mismatched_entry_rebinding_bounds_and_exceptions_are_chec
 TEST(compiled_closure, bound_this_lexical_scope_and_strict_calls_are_preserved) {
     eval("class CompiledClosureParent {} class CompiledClosureChild extends CompiledClosureParent {}");
     static const CompiledClosureSignature scope_signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 auto &context = getCompiledClosureContext(execute_data, scope_signature);
                 Array result{String(zend_get_executed_scope()->name), context.this_};
@@ -173,7 +173,7 @@ TEST(compiled_closure, bound_this_lexical_scope_and_strict_calls_are_preserved) 
     ASSERT_STREQ(result.get(0).toCString(), "CompiledClosureParent");
     ASSERT_EQ(result.get(1).object(), object.object());
     static const CompiledClosureSignature strict_signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 getCompiledClosureContext(execute_data, strict_signature);
                 returnValue(return_value, call("sin", {"1"}));
@@ -185,7 +185,7 @@ TEST(compiled_closure, bound_this_lexical_scope_and_strict_calls_are_preserved) 
 
 TEST(compiled_closure, unbound_global_closures_need_no_carrier_and_reject_binding) {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 checkUnboundCompiledClosure(execute_data);
                 checkCallArgCount(1, 1, false);
@@ -215,7 +215,7 @@ TEST(compiled_closure, unbound_global_closures_need_no_carrier_and_reject_bindin
 
 TEST(compiled_closure, immediate_argument_views_preserve_references_and_own_string_values) {
     static const CompiledClosureSignature signature{
-        +[](INTERNAL_FUNCTION_PARAMETERS) {
+        [](INTERNAL_FUNCTION_PARAMETERS) {
             try {
                 checkUnboundCompiledClosure(execute_data);
                 checkCallArgCount(2, 2, false);
@@ -320,4 +320,59 @@ TEST(compiled_closure, typed_capture_conversion_owns_its_source_across_reentry) 
     }
     conversion_args = nullptr;
     conversion_weak = nullptr;
+}
+
+namespace {
+const CompiledClosureSignature &manyCapturesSignature() {
+    static const CompiledClosureSignature signature{
+        [](INTERNAL_FUNCTION_PARAMETERS) {
+            try {
+                auto &values = getCompiledClosureContext(execute_data, manyCapturesSignature()).vars_;
+                Int sum = 0;
+                for (size_t i = 0; i < 64; ++i) { sum += values.getValue<Int>(i); }
+                auto text = values.getValue<String>(64);
+                auto array = values.getValue<Array>(65);
+                array.append(9);
+                auto reference = values.get(66);
+                auto object = values.getValue<Object>(67);
+                Array result{sum, text, array, reference, object};
+                result.returnValueTo(return_value);
+            } catch (zend_object *) {}
+        }, {}};
+    return signature;
+}
+} // namespace
+TEST(compiled_closure, trailing_captures_preserve_ownership_clone_and_late_gc_edges) {
+    String text("snapshot");
+    Array array{1, 2};
+    Variant reference(4);
+    auto object = newObject("stdClass");
+    auto closure = newCompiledClosure(manyCapturesSignature(), {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, text, array, reference.toReference(), object});
+    Object weak_object(call(Array{"WeakReference", "create"}, {object}));
+    const auto *function = zend_get_closure_method_def(closure.object());
+    ASSERT_TRUE(function->common.fn_flags & ZEND_ACC_FAKE_CLOSURE);
+    Object clone(closure.object()->handlers->clone_obj(closure.object()), Ctor::Move);
+    closure.unset();
+    text = "changed";
+    array.append(3);
+    reference = 7;
+    object.unset();
+    {
+        auto result = clone().toArray();
+        ASSERT_EQ(result.get(0).toInt(), 2080);
+        ASSERT_STREQ(result.get(1).toCString(), "snapshot");
+        ASSERT_EQ(result.get(2).toArray().count(), 3u);
+        ASSERT_EQ(result.get(3).toInt(), 7);
+        ASSERT_EQ(result.get(4).object(), weak_object.call("get").object());
+    }
+    ASSERT_EQ(clone().toArray().get(2).toArray().count(), 3u);
+    // The cycle is in the final slot, after more than one cache line of captures.
+    weak_object.call("get").toObject().set("cycle", clone);
+    Object weak_closure(call(Array{"WeakReference", "create"}, {clone}));
+    clone.unset();
+    reference.unset();
+    zend_gc_collect_cycles();
+    ASSERT_TRUE(weak_closure.call("get").isNull());
+    ASSERT_TRUE(weak_object.call("get").isNull());
 }
