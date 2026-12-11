@@ -177,7 +177,9 @@ Object newCompiledClosure(const CompiledClosureSignature &signature,
     function.handler = signature.handler_;
     function.function_name = function_name.str();
     function.fn_flags = signature.flags_;
-    function.arg_info = reinterpret_cast<zend_internal_arg_info *>(
+    // Nano declares this field as zend_arg_info*, while standard PHP uses
+    // zend_internal_arg_info*. ZEND_ACC_USER_ARG_INFO selects our shared layout.
+    function.arg_info = reinterpret_cast<decltype(function.arg_info)>(
         const_cast<zend_arg_info *>(signature.parameters_.data()));
     function.num_args = static_cast<uint32_t>(signature.parameters_.size())
         - ((signature.flags_ & ZEND_ACC_VARIADIC) != 0);
