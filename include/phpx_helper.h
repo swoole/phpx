@@ -569,6 +569,16 @@ static inline Variant getCallArg(uint32_t i) {
     return {ZEND_CALL_ARG(EG(current_execute_data), i + 1), Ctor::CopyRef};
 }
 
+// Borrow only for immediate checked conversion to an owning/native value.
+// Generated closures finish this conversion before entering any user code.
+static inline Variant getCallArgView(uint32_t i) {
+    auto *frame = EG(current_execute_data);
+    if (UNEXPECTED(i >= ZEND_CALL_NUM_ARGS(frame))) {
+        return {};
+    }
+    return {ZEND_CALL_ARG(frame, i + 1), Ctor::Indirect};
+}
+
 static inline Reference getCallArgByRef(uint32_t i) {
     return {ZEND_CALL_ARG(EG(current_execute_data), i + 1), Ctor::CopyRef};
 }

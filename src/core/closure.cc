@@ -24,6 +24,9 @@
 namespace php {
 
 static void freeClosureFunction(zend_function *function) {
+    if (function == nullptr) {
+        return;
+    }
     if (function->common.arg_info != nullptr) {
         auto *arg_info = function->common.arg_info;
         const uint32_t parameter_count = function->common.num_args
@@ -36,14 +39,16 @@ static void freeClosureFunction(zend_function *function) {
     efree(function);
 }
 
-struct ClosureState {
-    Object this_;
+struct ClosureState : CompiledClosureContext {
     ClosureFn fn_;
-    Args vars_;
+    const CompiledClosureSignature *signature_ = nullptr;
     zend_function *zf_;
 
     ClosureState(const ClosureFn &fn, const Object &_this, const ArgList &uses, zend_function *zf)
-        : this_(_this), fn_(fn), vars_(uses), zf_(zf) {}
+        : CompiledClosureContext(_this, uses), fn_(fn), zf_(zf) {}
+
+    ClosureState(const CompiledClosureSignature &signature, const Object &object, const ArgList &uses)
+        : CompiledClosureContext(object, uses), signature_(&signature), zf_(nullptr) {}
 
     ~ClosureState() {
         freeClosureFunction(zf_);
@@ -118,6 +123,102 @@ static zend_object *newClosureCarrier(const ClosureFn &fn,
     object_properties_init(&carrier->std, zend_standard_class_def);
     carrier->std.handlers = &closure_carrier_handlers;
     return &carrier->std;
+}
+
+CompiledClosureSignature::CompiledClosureSignature(zif_handler handler,
+                                                   std::initializer_list<ClosureParameter> parameters,
+                                                   ClosureStrictTypes strict_types,
+                                                   bool context_required)
+    : handler_(handler), context_required_(context_required) {
+    parameters_.reserve(parameters.size());
+    flags_ = ZEND_ACC_USER_ARG_INFO;
+    if (strict_types == ClosureStrictTypes::Enabled) {
+        flags_ |= ZEND_ACC_STRICT_TYPES;
+    }
+    for (const auto &parameter : parameters) {
+        // The persistent literal constructor creates an immutable, private
+        // string without using Zend's request or intern-pool state. Reflection
+        // and concurrent ZTS requests can therefore share these names safely.
+        String name(parameter.name, strlen(parameter.name), true);
+        zend_arg_info info{};
+        info.name = name.str();
+        info.type = ZEND_TYPE_INIT_NONE(static_cast<uint32_t>(
+            _ZEND_ARG_INFO_FLAGS(parameter.by_ref ? 1 : 0, parameter.variadic ? 1 : 0, 0)));
+        parameters_.push_back(info);
+        required_count_ += parameter.required;
+        if (parameter.variadic) {
+            flags_ |= ZEND_ACC_VARIADIC;
+        }
+    }
+}
+
+CompiledClosureContext &getCompiledClosureContext(zend_execute_data *execute_data,
+                                                 const CompiledClosureSignature &signature) {
+    if (UNEXPECTED(Z_TYPE(execute_data->This) != IS_OBJECT ||
+                   Z_OBJ(execute_data->This)->handlers != &closure_carrier_handlers)) {
+        throwError("Closure::call(), Closure::bind(), and Closure::bindTo() are not supported");
+    }
+    auto *state = closure_carrier_from_obj(Z_OBJ(execute_data->This))->state();
+    if (UNEXPECTED(state->signature_ != &signature)) {
+        throwError("Closure carrier does not match its compiled entry");
+    }
+    return *state;
+}
+
+Object newCompiledClosure(const CompiledClosureSignature &signature,
+                          const ArgList &uses,
+                          const Object &object,
+                          zend_class_entry *scope) {
+    // zend_create_fake_closure copies the function header. Only the immutable
+    // arg_info must outlive this stack descriptor, not the descriptor itself.
+    zend_internal_function function{};
+    static const String function_name(ZEND_STRL("{closure}"), true);
+    function.type = ZEND_INTERNAL_FUNCTION;
+    function.handler = signature.handler_;
+    function.function_name = function_name.str();
+    function.fn_flags = signature.flags_;
+    function.arg_info = reinterpret_cast<zend_internal_arg_info *>(
+        const_cast<zend_arg_info *>(signature.parameters_.data()));
+    function.num_args = static_cast<uint32_t>(signature.parameters_.size())
+        - ((signature.flags_ & ZEND_ACC_VARIADIC) != 0);
+    function.required_num_args = signature.required_count_;
+    // A carrier needs an object scope for its binding. Without a carrier a
+    // global closure has no class scope, exactly like its PHP counterpart.
+    // A non-null scope without an object/called scope violates Zend's frame
+    // invariant (checked by PHP 8.4 Debug).
+    auto *lexical_scope = signature.context_required_ ? (scope ? scope : zend_standard_class_def) : nullptr;
+    auto *called_scope = object.isNull() ? scope : object.ce();
+    function.scope = lexical_scope;
+
+    zval bound;
+    ZVAL_UNDEF(&bound);
+    if (signature.context_required_) {
+        auto *carrier = static_cast<ClosureCarrier *>(zend_object_alloc(sizeof(ClosureCarrier), zend_standard_class_def));
+        try {
+            new (carrier->state_storage) ClosureState(signature, object, uses);
+        } catch (...) {
+            efree(carrier);
+            throw;
+        }
+        zend_object_std_init(&carrier->std, zend_standard_class_def);
+        object_properties_init(&carrier->std, zend_standard_class_def);
+        carrier->std.handlers = &closure_carrier_handlers;
+        ZVAL_OBJ(&bound, &carrier->std);
+    } else if (UNEXPECTED(uses.size() != 0 || !object.isNull() || scope != nullptr)) {
+        throwError("A context-free compiled closure cannot capture values, bind an object, or change scope");
+    }
+    zval closure;
+#if PHP_VERSION_ID >= 80600
+    zend_create_fake_closure(&closure, reinterpret_cast<zend_function *>(&function), lexical_scope, called_scope,
+                             Z_ISUNDEF(bound) ? nullptr : Z_OBJ(bound));
+#else
+    zend_create_fake_closure(&closure, reinterpret_cast<zend_function *>(&function), lexical_scope, called_scope,
+                             Z_ISUNDEF(bound) ? nullptr : &bound);
+#endif
+    if (!Z_ISUNDEF(bound)) {
+        zval_ptr_dtor(&bound);
+    }
+    return {&closure, Ctor::Move};
 }
 
 static Object newClosureImpl(const ClosureFn &fn,

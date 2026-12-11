@@ -25,6 +25,25 @@ String deleteBytes(const String &source, const TrimMask &mask, const String &cha
 }
 
 namespace {
+// Check bounded blocks without a data-dependent branch for every scalar.
+// An unsafe value still exits after at most one block; no values are converted.
+bool scalarPackedPrefix(const zend_array *array) {
+    const zval *cursor = array->arPacked;
+    const zval *end = cursor + array->nNumUsed;
+    while (end - cursor >= 16) {
+        unsigned char highest = 0;
+        for (unsigned int lane = 0; lane < 16; ++lane) {
+            highest = std::max(highest, Z_TYPE(cursor[lane]));
+        }
+        if (highest >= IS_ARRAY) { return false; }
+        cursor += 16;
+    }
+    while (cursor != end) {
+        if (Z_TYPE_P(cursor) >= IS_ARRAY) { return false; }
+        ++cursor;
+    }
+    return true;
+}
 void validateDelimiter(const String &delimiter) {
     if (UNEXPECTED(delimiter.empty())) {
         throwException(zend_ce_value_error, "explode(): Argument #1 ($separator) must not be empty");
@@ -137,9 +156,7 @@ Array arrayMergeAssign(Array &target, const Array &source) {
     zend_long next = 0;
     if (HT_IS_PACKED(table)) {
         if (!HT_IS_WITHOUT_HOLES(table)) { return fallback(); }
-        ZEND_HASH_PACKED_FOREACH_VAL(table, value) {
-            if (Z_TYPE_P(value) >= IS_ARRAY) { return fallback(); }
-        } ZEND_HASH_FOREACH_END();
+        if (!scalarPackedPrefix(table)) { return fallback(); }
         next = static_cast<zend_long>(zend_hash_num_elements(table));
     } else {
         zend_ulong index;

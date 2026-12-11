@@ -1533,6 +1533,18 @@ class Variant {
      */
     void moveTo(zval *dest);
 
+    // Write a by-value Zend return into fresh, non-aliasing storage. Keep this
+    // operation inline so a native scalar can become a direct ZVAL_* store.
+    // Indirect views and reference cells are copied by value, never exported.
+    void returnValueTo(zval *dest) noexcept {
+        if (UNEXPECTED(isIndirect() || isReference())) {
+            ZVAL_COPY_DEREF(dest, direct_ptr());
+        } else {
+            ZVAL_COPY_VALUE(dest, &val);
+            ZVAL_UNDEF(&val);
+        }
+    }
+
     void deref() {
         php::deref(direct_ptr());
     }
@@ -2670,6 +2682,28 @@ class Args {
         return params.data();
     }
     Variant get(size_t i) const;
+    // A typed capture is an invocation-local owning snapshot, never a view
+    // into the carrier. In particular arrays must still separate on write.
+    template <typename T>
+    T getValue(size_t i) const {
+        if (UNEXPECTED(i >= params.size())) {
+            throwError("Invalid closure capture index");
+            return {};
+        }
+        const zval *value = &params[i];
+        ZVAL_DEREF(value);
+        if constexpr (std::is_same_v<T, Int>) {
+            return Z_TYPE_P(value) == IS_LONG ? Z_LVAL_P(value) : Variant(value).toInt();
+        } else if constexpr (std::is_same_v<T, Float>) {
+            return Z_TYPE_P(value) == IS_DOUBLE ? Z_DVAL_P(value) : Variant(value).toFloat();
+        } else if constexpr (std::is_same_v<T, bool>) {
+            if (Z_TYPE_P(value) == IS_TRUE) { return true; }
+            if (Z_TYPE_P(value) == IS_FALSE) { return false; }
+            return Variant(value).toBool();
+        } else {
+            return T(value, Ctor::Copy);
+        }
+    }
     void set(size_t i, const Variant &value) {
         if (i < params.size()) {
             zval *target = &params[i];
@@ -3027,6 +3061,26 @@ class ForeachIterator {
     void assignValueRef(Variant &target);
 };
 
+/** By-value array snapshot with the general iterator reserved for runtime type changes. */
+class ArraySnapshotIterator {
+    Variant array_;
+    std::unique_ptr<ForeachIterator> fallback_;
+    zend_ulong position_ = 0;
+    zend_ulong current_position_ = 0;
+    zval *value_ = nullptr;
+
+  public:
+    explicit ArraySnapshotIterator(const Variant &iterable, zend_class_entry *scope = nullptr);
+    ~ArraySnapshotIterator();
+    ArraySnapshotIterator(const ArraySnapshotIterator &) = delete;
+    ArraySnapshotIterator &operator=(const ArraySnapshotIterator &) = delete;
+    bool next();
+    bool nextValue(Variant &value);
+    bool nextKeyValue(Variant &key, Variant &value);
+    Variant key();
+    Variant value() const;
+};
+
 class Box {
   public:
     Box() = default;
@@ -3175,6 +3229,51 @@ extern Object newClosureWithParameters(const ClosureFn &fn,
                                        zend_class_entry *scope,
                                        std::initializer_list<ClosureParameter> parameters,
                                        ClosureStrictTypes strict_types);
+// A compiled signature has static lifetime. Its immutable Zend arg_info and
+// names are shared across instances and requests; captures remain per object.
+class CompiledClosureSignature {
+    zif_handler handler_;
+    std::vector<zend_arg_info> parameters_;
+    uint32_t required_count_ = 0;
+    uint32_t flags_ = 0;
+    bool context_required_;
+
+    friend Object newCompiledClosure(const CompiledClosureSignature &, const ArgList &, const Object &, zend_class_entry *);
+
+  public:
+    PHPX_API CompiledClosureSignature(zif_handler handler,
+                                      std::initializer_list<ClosureParameter> parameters,
+                                      ClosureStrictTypes strict_types = ClosureStrictTypes::Disabled,
+                                      bool context_required = true);
+    CompiledClosureSignature(const CompiledClosureSignature &) = delete;
+    CompiledClosureSignature &operator=(const CompiledClosureSignature &) = delete;
+};
+
+struct CompiledClosureContext {
+    Object this_;
+    Args vars_;
+
+    CompiledClosureContext(const Object &object, const ArgList &uses) : this_(object), vars_(uses) {}
+};
+
+extern PHPX_API Object newCompiledClosure(const CompiledClosureSignature &signature,
+                                         const ArgList &uses = {},
+                                         const Object &object = {},
+                                         zend_class_entry *scope = nullptr);
+// Reject rebound carriers and a carrier from a different compiled entry.
+extern PHPX_API CompiledClosureContext &getCompiledClosureContext(zend_execute_data *execute_data,
+                                                                const CompiledClosureSignature &signature);
+
+// A global closure with no captures or bound object needs no carrier at all.
+// Its handler still rejects a foreign bound object or changed lexical scope.
+static inline void checkUnboundCompiledClosure(zend_execute_data *execute_data) {
+    if (UNEXPECTED(Z_TYPE(execute_data->This) == IS_OBJECT ||
+                   execute_data->func->common.scope != nullptr)) {
+        throwError("Closure::call(), Closure::bind(), and Closure::bindTo() are not supported");
+    }
+}
+
+
 extern PHPX_API Variant prepareScopedCallback(const Variant &callable, const CallableScope &scope);
 extern PHPX_API Object makeScopedCallable(const Variant &callable, const CallableScope &scope);
 extern PHPX_API Variant normalizeCallableClass(const Variant &callable, const CallableScope &scope);

@@ -422,4 +422,43 @@ void ForeachIterator::assignValueRef(Variant &target) {
     target.rebindReference(reference);
 }
 
+ArraySnapshotIterator::ArraySnapshotIterator(const Variant &iterable, zend_class_entry *scope) {
+    const zval *source = iterable.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(source) == IS_ARRAY)) {
+        ZVAL_COPY(array_.ptr(), source);
+    } else {
+        fallback_ = std::make_unique<ForeachIterator>(iterable, false, scope);
+    }
+}
+ArraySnapshotIterator::~ArraySnapshotIterator() = default;
+
+bool ArraySnapshotIterator::next() {
+    if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->next(); }
+    return advanceArraySnapshot(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_);
+}
+bool ArraySnapshotIterator::nextValue(Variant &value) {
+    if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->nextValue(value); }
+    if (!advanceArraySnapshot(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_)) { return false; }
+    assignForeachValue(value, value_);
+    return true;
+}
+bool ArraySnapshotIterator::nextKeyValue(Variant &key, Variant &value) {
+    if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->nextKeyValue(key, value); }
+    if (!advanceArraySnapshot(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_)) { return false; }
+    assignHashKey(key, Z_ARRVAL_P(array_.ptr()), current_position_, false);
+    // Preserve the existing general cursor's reentrant assignment order.
+    assignForeachValue(value, value_);
+    return true;
+}
+Variant ArraySnapshotIterator::key() {
+    if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->key(); }
+    Variant key;
+    assignHashKey(key, Z_ARRVAL_P(array_.ptr()), current_position_, false);
+    return key;
+}
+Variant ArraySnapshotIterator::value() const {
+    if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->value(); }
+    return Variant(value_);
+}
+
 }  // namespace php
