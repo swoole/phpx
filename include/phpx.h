@@ -3238,7 +3238,7 @@ class CompiledClosureSignature {
     uint32_t flags_ = 0;
     bool context_required_;
 
-    friend Object newCompiledClosure(const CompiledClosureSignature &, const ArgList &, const Object &, zend_class_entry *);
+    friend PHPX_API Object newCompiledClosure(const CompiledClosureSignature &, const ArgList &, const Object &, zend_class_entry *);
 
   public:
     PHPX_API CompiledClosureSignature(zif_handler handler,
