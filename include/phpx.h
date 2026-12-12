@@ -1144,10 +1144,15 @@ class Variant {
     void delRef() {
         Z_TRY_DELREF_P(&val);
     }
+    static void writeStringByte(zval *target, size_t offset, char byte) {
+        // Interned literals are immutable even when their refcount is one.
+        // Reinstall the zval type flags when the new string becomes refcounted.
+        zend_string *writable = zend_string_separate(Z_STR_P(target), false);
+        ZVAL_NEW_STR(target, writable);
+        ZSTR_VAL(writable)[offset] = byte;
+    }
     void setByteOfStr(char c) {
-        SEPARATE_STRING(zv());
-        Z_STRVAL_P(zv())[Z_FE_POS_P(ptr())] = c;
-        zend_string_forget_hash_val(Z_STR_P(zv()));
+        writeStringByte(zv(), Z_FE_POS_P(ptr()), c);
     }
     void setStr(zend_string *s) {
         if (ZSTR_IS_INTERNED(s)) {

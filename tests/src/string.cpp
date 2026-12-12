@@ -26,6 +26,24 @@ TEST(string, persistent_literal_is_immutable_without_refcount_updates) {
     ASSERT_EQ(GC_REFCOUNT(storage), references);
 }
 
+TEST(string, byte_writes_detach_persistent_literals) {
+    const String literal(ZEND_STRL("ab\0d"), true);
+    const auto hash = ZSTR_H(literal.str());
+    String direct(literal);
+    Variant indirect(literal);
+    direct.offsetSet(0, "X");
+    indirect.item(1, true) = "Y";
+
+    ASSERT_TRUE(Z_REFCOUNTED_P(direct.const_ptr()));
+    ASSERT_TRUE(Z_REFCOUNTED_P(indirect.const_ptr()));
+    EXPECT_NE(direct.str(), literal.str());
+    EXPECT_NE(Z_STR_P(indirect.const_ptr()), literal.str());
+    EXPECT_TRUE(direct.equals(String("Xb\0d", 4)));
+    EXPECT_TRUE(indirect.toString().equals(String("aY\0d", 4)));
+    EXPECT_TRUE(literal.equals(String("ab\0d", 4)));
+    EXPECT_EQ(ZSTR_H(literal.str()), hash);
+}
+
 TEST(string, builtin_empty_string_reuses_zend_storage) {
     static_assert(std::is_const_v<std::remove_reference_t<decltype(empty_string)>>);
     ASSERT_TRUE(empty_string.isString());

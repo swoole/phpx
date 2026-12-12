@@ -144,9 +144,7 @@ void String::offsetSet(Int _offset, const Variant &value) {
     }
     _offset = offset(_offset);
     if (_offset != -1 && wr_str.length() > 0) {
-        SEPARATE_STRING(zv);
-        Z_STRVAL_P(zv)[_offset] = wr_str.str()->val[0];
-        zend_string_forget_hash_val(Z_STR_P(zv));
+        writeStringByte(zv, _offset, wr_str.str()->val[0]);
     }
 }
 
