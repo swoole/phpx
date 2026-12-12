@@ -3029,9 +3029,14 @@ static inline T takeValue(T &source) {
  * wrapper directly from an indirect temporary.
  */
 static inline Variant copyValue(const Variant &source) {
-    Variant result;
-    result = source;
-    return result;
+    // Construct an owned value directly. Ctor::Copy resolves indirect
+    // slots and references, including an indirect slot holding a reference.
+    return Variant(source.const_ptr());
+}
+
+template <typename T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_same_v<T, zend_string *>, int> = 0>
+static inline Variant copyValue(T source) {
+    return Variant(source);
 }
 
 /**

@@ -1,4 +1,5 @@
 #include "phpx_test.h"
+#include "typephp_array_write.h"
 
 using namespace php;
 
@@ -237,4 +238,63 @@ TEST(array_hotpaths, array_argument_conversion_preserves_null_and_failure_inputs
     }
     EXPECT_TRUE(thrown);
     EXPECT_EQ(invalid.toStdString(), "not an array");
+}
+
+TEST(array_hotpaths, direct_writes_snapshot_borrowed_storage_before_growth) {
+    Array values;
+    for (int i = 0; i < 8; ++i) {
+        values.set(i, i + 1);
+    }
+    String name("name");
+    typephp_assign_string_dim(values, {{copyValue(name.str())}, {copyValue(values.item(0L, false))}});
+    values.set(0, 42);
+    EXPECT_EQ(values.get(name).toInt(), 1);
+    typephp_assign_string_dim(values, {{copyValue(name.str())}, {copyValue(values)}});
+    EXPECT_EQ(Array(values.get(name)).get(name).toInt(), 1);
+}
+
+TEST(array_hotpaths, direct_writes_preserve_cow_and_typed_references) {
+    eval(R"PHP(
+        class DimStoreHolder { public string $text = 'before'; }
+        $holder = new DimStoreHolder;
+        $GLOBALS['dim_store_refs'] = ['text' => &$holder->text, 'plain' => 'old'];
+    )PHP");
+    Array source(global("dim_store_refs"));
+    Array copy(source);
+    String text("text");
+    String value("updated");
+    typephp_assign_dim(copy, {copyValue(value)}, String("plain"));
+    EXPECT_EQ(source.get("plain").toStdString(), "old");
+    typephp_assign_string_dim(copy, {{copyValue(text.str())}, {copyValue(value)}});
+    EXPECT_EQ(source.get(text).toStdString(), "updated");
+    try {
+        typephp_assign_dim(copy, {copyValue(Array{})}, text);
+        FAIL() << "expected typed reference validation";
+    } catch (zend_object *) {
+        EXPECT_TRUE(catchException().instanceOf("TypeError"));
+    }
+    EXPECT_EQ(source.get(text).toStdString(), "updated");
+}
+
+TEST(array_hotpaths, direct_writes_install_before_throwing_destructor_reentry) {
+    eval(R"PHP(
+        class DimStoreDestructor {
+            public function __destruct() {
+                $GLOBALS['dim_store_seen'] = $GLOBALS['dim_store_array']['slot'];
+                $GLOBALS['dim_store_array'] = ['replaced' => true];
+                throw new RuntimeException('reentrant');
+            }
+        }
+        $GLOBALS['dim_store_array'] = ['slot' => new DimStoreDestructor];
+    )PHP");
+    Variant values(global("dim_store_array").direct_ptr(), Ctor::Indirect);
+    String key("slot");
+    try {
+        typephp_assign_string_dim(values, {{copyValue(key.str())}, {copyValue(String("installed"))}});
+        FAIL() << "expected destructor exception";
+    } catch (zend_object *) {
+        EXPECT_TRUE(catchException().instanceOf("RuntimeException"));
+    }
+    EXPECT_EQ(global("dim_store_seen").toStdString(), "installed");
+    EXPECT_TRUE(Array(values).get("replaced").toBool());
 }

@@ -14,23 +14,26 @@ static inline zval *findDim(HashTable *table, const String &key) {
     return zend_symtable_find(table, key.str());
 }
 
-// Literal keys proven non-numeric by the compiler.
-static inline zval *findDim(HashTable *table, zend_string *key) {
+// Plain literal keys can match the first bucket by identity on reads and writes.
+static inline Bucket *firstStringBucket(HashTable *table, zend_string *key) {
     if (HT_IS_PACKED(table) || table->nNumOfElements == 0) {
         return nullptr;
     }
-    // Handle an empty slot, identical key or unambiguous miss inline.
-    // Zend resolves collisions and equal strings with different storage.
     const zend_ulong hash = zend_string_hash_val(key);
     const uint32_t index = HT_HASH(table, static_cast<uint32_t>(hash) | table->nTableMask);
-    if (index == HT_INVALID_IDX) {
+    return index == HT_INVALID_IDX ? nullptr : HT_HASH_TO_BUCKET(table, index);
+}
+
+// Literal keys proven non-numeric by the compiler.
+static inline zval *findDim(HashTable *table, zend_string *key) {
+    auto *bucket = firstStringBucket(table, key);
+    if (!bucket) {
         return nullptr;
     }
-    auto *bucket = HT_HASH_TO_BUCKET(table, index);
     if (bucket->key == key) {
         return &bucket->val;
     }
-    if (bucket->h != hash && Z_NEXT(bucket->val) == HT_INVALID_IDX) {
+    if (bucket->h != ZSTR_H(key) && Z_NEXT(bucket->val) == HT_INVALID_IDX) {
         return nullptr;
     }
     return zend_hash_find_known_hash(table, key);

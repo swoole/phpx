@@ -6,6 +6,7 @@
 #include <typephp_value_capture.h>
 #include <typephp_array_literal.h>
 #include <typephp_array_probe.h>
+#include <typephp_array_write.h>
 
 #include <zend_attributes.h>
 #include <cstddef>
