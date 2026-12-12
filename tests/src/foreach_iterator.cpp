@@ -377,3 +377,26 @@ TEST(foreach_iterator, object_iterator_propagates_iteration_method_exceptions) {
         },
         "next failure");
 }
+
+TEST(foreach_iterator, packed_snapshot_preserves_position_across_holes_and_references) {
+    Variant source = 30;
+    Array rows{10, 20, 0, 40};
+    rows.del(1);
+    rows.set(2, source.toReference());
+    ArraySnapshotIterator iterator(rows);
+    Variant value("old");
+    ASSERT_TRUE(iterator.nextPackedValue(value));
+    ASSERT_EQ(iterator.key().toInt(), 0);
+    ASSERT_EQ(value.toInt(), 10);
+    rows.set(3, 99);
+    ASSERT_TRUE(iterator.nextPackedValue(value));
+    ASSERT_EQ(iterator.key().toInt(), 2);
+    ASSERT_EQ(value.toInt(), 30);
+    value = 31;
+    ASSERT_EQ(source.toInt(), 30);
+    ASSERT_TRUE(iterator.nextPackedValue(value));
+    ASSERT_EQ(iterator.key().toInt(), 3);
+    ASSERT_EQ(iterator.value().toInt(), 40);
+    ASSERT_EQ(value.toInt(), 40);
+    ASSERT_FALSE(iterator.nextPackedValue(value));
+}

@@ -1159,17 +1159,11 @@ static bool exists_impl(const Variant &v, const OperationChain &list, Variant &t
                 }
             } else if (tmp.isObject()) {
                 Object object(tmp);
-                if (is_last) {
-                    if (!object.offsetExists(expr.second)) {
-                        tmp = Variant();
-                        return false;
-                    }
-                    if (!fetch_last_value) {
-                        return true;
-                    }
-                    tmp = object.offsetGet(expr.second, BP_VAR_IS);
-                    return !tmp.isNull() && !tmp.isUndef();
+                if (is_last && !fetch_last_value) {
+                    return object.offsetExists(expr.second);
                 }
+                // BP_VAR_IS already checks offsetExists before offsetGet for
+                // ArrayAccess. A separate has_dimension would run it twice.
                 tmp = object.offsetGet(expr.second, BP_VAR_IS);
                 if (tmp.isNull() || tmp.isUndef()) {
                     return false;

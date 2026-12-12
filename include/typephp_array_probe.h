@@ -1,0 +1,165 @@
+#pragma once
+
+#include <phpx.h>
+
+namespace php::detail {
+
+// Only native integers and String storage reach these overloads. Preserve
+// Zend's treatment of canonical decimal strings as integer keys.
+static inline zval *findDim(HashTable *table, Int key) {
+    return zend_hash_index_find(table, static_cast<zend_ulong>(key));
+}
+
+static inline zval *findDim(HashTable *table, const String &key) {
+    return zend_symtable_find(table, key.str());
+}
+
+// Literal keys proven non-numeric by the compiler.
+static inline zval *findDim(HashTable *table, zend_string *key) {
+    if (HT_IS_PACKED(table) || table->nNumOfElements == 0) {
+        return nullptr;
+    }
+    // Handle an empty slot, identical key or unambiguous miss inline.
+    // Zend resolves collisions and equal strings with different storage.
+    const zend_ulong hash = zend_string_hash_val(key);
+    const uint32_t index = HT_HASH(table, static_cast<uint32_t>(hash) | table->nTableMask);
+    if (index == HT_INVALID_IDX) {
+        return nullptr;
+    }
+    auto *bucket = HT_HASH_TO_BUCKET(table, index);
+    if (bucket->key == key) {
+        return &bucket->val;
+    }
+    if (bucket->h != hash && Z_NEXT(bucket->val) == HT_INVALID_IDX) {
+        return nullptr;
+    }
+    return zend_hash_find_known_hash(table, key);
+}
+
+// A missing bucket is a definitive miss. A non-array requires the original
+// walker (string offsets, ArrayAccess), before any user code has executed.
+template <typename Key, typename... Rest>
+static inline const zval *probeDim(const zval *base, const Key &key, const Rest &...rest) {
+    if (UNEXPECTED(Z_TYPE_P(base) != IS_ARRAY)) {
+        return nullptr;
+    }
+    const zval *value = findDim(Z_ARRVAL_P(base), key);
+    if (value == nullptr) {
+        return undef();
+    }
+    if (UNEXPECTED(Z_TYPE_P(value) == IS_INDIRECT)) {
+        return nullptr;
+    }
+    ZVAL_DEREF(value);
+    if constexpr (sizeof...(rest) > 0) {
+        return probeDim(value, rest...);
+    }
+    return value;
+}
+
+} // namespace php::detail
+
+template <typename... Keys>
+static inline bool typephp_isset_dim(const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (UNEXPECTED(!value)) {
+        return php::exists(base, {{php::ArrayDimFetch, php::Variant(keys)}...});
+    }
+    return Z_TYPE_P(value) > IS_NULL;
+}
+
+template <typename... Keys>
+static inline bool typephp_empty_dim(const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (UNEXPECTED(!value || Z_TYPE_P(value) == IS_OBJECT)) {
+        return php::empty(base, {{php::ArrayDimFetch, php::Variant(keys)}...});
+    }
+    return !zend_is_true(value);
+}
+
+template <typename... Keys>
+static inline bool typephp_fetch_dim(php::Variant &result, const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (UNEXPECTED(!value)) {
+        return php::exists(base, {{php::ArrayDimFetch, php::Variant(keys)}...}, result);
+    }
+    // Snapshot before releasing the previous result, whose destructor may
+    // mutate the array. Never inspect the bucket after assignment.
+    if (Z_TYPE_P(value) <= IS_NULL) {
+        result = nullptr;
+        return false;
+    }
+    result = value;
+    return true;
+}
+
+// Array::get owns the read value, unlike a mixed receiver's item() view.
+static inline php::Variant typephp_read_array_string(const php::Array &base, zend_string *key) {
+    return {php::detail::findDim(Z_ARRVAL_P(base.unwrap_ptr()), key), php::Ctor::CopyRef};
+}
+
+// Match Variant::item(key, false), including indirect and reference views.
+template <typename Key>
+static inline php::Variant typephp_read_dim(php::Variant &base, const Key &key) {
+    const auto *root = base.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(root) != IS_ARRAY)) {
+        return base.item(key, false);
+    }
+    zval *value = php::detail::findDim(Z_ARRVAL_P(root), key);
+    if (!value) {
+        return php::Variant(php::undef());
+    }
+    if constexpr (php::is_integral_non_bool_v<Key>) {
+        php::throwErrorIfOccurred();
+    }
+    return php::Variant(value, php::zval_wrap(value));
+}
+
+// Only native scalar cases consume a borrowed bucket. Keep an owned
+// snapshot for conversions which may run PHP and invalidate the table.
+namespace php::detail {
+template <typename Convert, typename... Keys>
+static inline Int convertDimOr(const zval *value, Int fallback, Convert convert, const Variant &base, const Keys &...keys) {
+    Int converted = fallback;
+    {
+        Variant result(value);
+        if (value || exists(base, {{ArrayDimFetch, Variant(keys)}...}, result)) {
+            converted = convert(result);
+        }
+    }
+    throwErrorIfOccurred();
+    return converted;
+}
+} // namespace php::detail
+
+template <typename... Keys>
+static inline php::Int typephp_int_dim_or(php::Int fallback, const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (value) {
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return Z_LVAL_P(value);
+        }
+        if (Z_TYPE_P(value) <= IS_NULL) {
+            return fallback;
+        }
+    }
+    return php::detail::convertDimOr(value, fallback, [](const php::Variant &v) { return v.toInt(); }, base, keys...);
+}
+
+template <typename... Keys>
+static inline php::Int typephp_strlen_dim_or(zend_function *fn, php::Int fallback_length,
+                                             const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (value) {
+        if (Z_TYPE_P(value) == IS_STRING) {
+            return static_cast<php::Int>(Z_STRLEN_P(value));
+        }
+        if (Z_TYPE_P(value) <= IS_NULL) {
+            return fallback_length;
+        }
+    }
+    // Keep Zend's argument checks and diagnostics for every non-string.
+    return php::detail::convertDimOr(value, fallback_length, [fn](const php::Variant &v) {
+        return php::call(fn, php::VarList{v}).toInt();
+    }, base, keys...);
+}

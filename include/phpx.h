@@ -1023,6 +1023,25 @@ using enable_if_arithmetic_non_bool = std::enable_if_t<is_arithmetic_non_bool_v<
 
 namespace detail {
 
+// Shared by ordinary Variant assignment and iterator assignment. References
+// and indirect writable views retain their specialized assignment semantics.
+// target must be the raw wrapper slot (ptr()), not the resolved direct_ptr().
+static zend_always_inline bool tryAssignPlainValue(zval *target, const zval *source) {
+    if (UNEXPECTED(Z_TYPE_P(target) >= IS_REFERENCE)) {
+        return false;
+    }
+    zval previous;
+    ZVAL_COPY_VALUE(&previous, target);
+    // Acquire the source before releasing the previous value: source can be
+    // target itself or a value inside the container currently held by target.
+    zval_copy(target, source);
+    if (Z_REFCOUNTED(previous)) {
+        zval_ptr_dtor(&previous);
+    }
+    throwErrorIfOccurred();
+    return true;
+}
+
 enum class CompareRelation : uint8_t {
     Less,
     LessOrEqual,
@@ -3087,6 +3106,30 @@ class ArraySnapshotIterator {
     ArraySnapshotIterator &operator=(const ArraySnapshotIterator &) = delete;
     bool next();
     bool nextValue(Variant &value);
+    // A packed snapshot pins the slot until the next iteration. Fall back
+    // before advancing on holes and non-plain source values.
+    bool nextPackedValue(Variant &target) {
+        if (UNEXPECTED(fallback_ != nullptr || Z_TYPE_P(target.ptr()) >= IS_REFERENCE)) {
+            return nextValue(target);
+        }
+        auto *table = Z_ARRVAL_P(array_.ptr());
+        if (UNEXPECTED(!HT_IS_PACKED(table))) {
+            return nextValue(target);
+        }
+        if (position_ >= table->nNumUsed) {
+            value_ = nullptr;
+            return false;
+        }
+        auto *slot = &table->arPacked[position_];
+        if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE)) {
+            return nextValue(target);
+        }
+        current_position_ = position_++;
+        value_ = slot;
+        // The target has already passed the plain-storage check above.
+        detail::tryAssignPlainValue(target.ptr(), slot);
+        return true;
+    }
     bool nextKeyValue(Variant &key, Variant &value);
     Variant key();
     Variant value() const;

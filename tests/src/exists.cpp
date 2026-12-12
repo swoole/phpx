@@ -759,3 +759,56 @@ TEST(exists, array_object) {
     ASSERT_FALSE(exists(o, {{ArrayDimFetch, "key2"}}));
     ASSERT_STREQ(o.offsetGet("key").toCString(), "value");
 }
+
+TEST(exists, literal_dimension_matches_zend_after_collisions_and_resizing) {
+    Array values;
+    String missing("absent");
+    ASSERT_FALSE(typephp_isset_dim(values, missing.str()));
+    values.set(0, 11);
+    ASSERT_FALSE(typephp_isset_dim(values, missing.str()));
+    for (int i = 0; i < 512; ++i) {
+        String key("key" + std::to_string(i));
+        values.set(key, i);
+        ASSERT_TRUE(typephp_isset_dim(values, key.str()));
+    }
+    for (int i = 0; i < 1024; ++i) {
+        String key("key" + std::to_string(i));
+        auto *expected = zend_hash_find(values.array(), key.str());
+        ASSERT_EQ(php::detail::findDim(values.array(), key.str()), expected);
+        ASSERT_EQ(typephp_isset_dim(values, key.str()), i < 512);
+        ASSERT_EQ(typephp_int_dim_or(-1, values, key.str()), i < 512 ? i : -1);
+    }
+}
+
+TEST(exists, coalesced_dimension_snapshots_referenced_values) {
+    Variant source = 9;
+    Array values;
+    values.set("ref", source.toReference());
+    String key("ref");
+    Variant result;
+    ASSERT_TRUE(typephp_fetch_dim(result, values, key.str()));
+    source = nullptr;
+    ASSERT_EQ(result.toInt(), 9);
+    ASSERT_FALSE(typephp_isset_dim(values, key.str()));
+    ASSERT_TRUE(typephp_empty_dim(values, key.str()));
+    ASSERT_FALSE(typephp_fetch_dim(result, values, key.str()));
+    ASSERT_TRUE(result.isNull());
+}
+
+TEST(exists, fetching_array_access_uses_one_isset_and_one_get) {
+    eval(R"PHP(
+        class ProbeArrayAccess implements ArrayAccess {
+            public string $events = '';
+            function offsetExists(mixed $offset): bool { $this->events .= 'E'; return $offset === 'a'; }
+            function offsetGet(mixed $offset): mixed { $this->events .= 'G'; return null; }
+            function offsetSet(mixed $offset, mixed $value): void {}
+            function offsetUnset(mixed $offset): void {}
+        }
+    )PHP");
+    auto object = newObject("ProbeArrayAccess");
+    Variant result;
+    ASSERT_TRUE(typephp_isset_dim(object, String("a")));
+    ASSERT_FALSE(typephp_fetch_dim(result, object, String("a")));
+    ASSERT_FALSE(typephp_fetch_dim(result, object, String("b")));
+    ASSERT_STREQ(object.get("events").toCString(), "EEGE");
+}
