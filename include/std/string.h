@@ -126,14 +126,20 @@ struct TrimMask {
 PHPX_API String deleteBytes(const String &source, const TrimMask &mask, const String &characters);
 PHPX_API Variant explodeItem(const String &delimiter, const String &source, Int index, Int limit = ZEND_LONG_MAX);
 PHPX_API Variant explodeItem(const String &delimiter, const String &source, const Variant &index, Int limit = ZEND_LONG_MAX);
-class PHPX_API ExplodeTokens {
+class ExplodeTokens {
     String delimiter_;
     String source_;
     Int limit_;
 public:
-    ExplodeTokens(String delimiter, String source, Int limit = ZEND_LONG_MAX);
-    Variant item(Int index) const;
-    Variant item(const Variant &index) const;
+    PHPX_API ExplodeTokens(String delimiter, String source, Int limit = ZEND_LONG_MAX);
+    // Keep the special members previously exported by the Windows DLL.
+    PHPX_API ExplodeTokens(const ExplodeTokens &) = default;
+    PHPX_API ExplodeTokens(ExplodeTokens &&) = default;
+    PHPX_API ExplodeTokens &operator=(const ExplodeTokens &) = default;
+    PHPX_API ExplodeTokens &operator=(ExplodeTokens &&) = default;
+    PHPX_API ~ExplodeTokens() = default;
+    PHPX_API Variant item(Int index) const;
+    PHPX_API Variant item(const Variant &index) const;
 };
 
 PHPX_API Int trimLength(const String &source, int mode, const TrimMask &mask);
