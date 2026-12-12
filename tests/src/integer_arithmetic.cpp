@@ -1,4 +1,5 @@
 #include "phpx_test.h"
+#include "phpx_helper.h"
 
 #include <cmath>
 #include <limits>
@@ -199,4 +200,24 @@ TEST(integer_arithmetic, overloaded_object_operations_match_zend) {
     for (char op : {'+', '-', '*'}) {
         expectEquivalent(left, 5, op);
     }
+}
+
+TEST(integer_arithmetic, integer_left_add_preserves_overflow_and_object_order) {
+    const Variant one(1);
+    const Variant minus_one(-1);
+    EXPECT_TRUE((Int(4) + one).isInt());
+    EXPECT_EQ((Int(4) + one).toInt(), 5);
+    EXPECT_TRUE((ZEND_LONG_MAX + one).isFloat());
+    EXPECT_TRUE((ZEND_LONG_MIN + minus_one).isFloat());
+    auto handlers = std_object_handlers;
+    handlers.do_operation = [](zend_uchar opcode, zval *result, zval *left, zval *right) -> zend_result {
+        if (opcode != ZEND_ADD || Z_TYPE_P(left) != IS_LONG || Z_TYPE_P(right) != IS_OBJECT) {
+            return FAILURE;
+        }
+        ZVAL_LONG(result, Z_LVAL_P(left));
+        return SUCCESS;
+    };
+    auto object = newObject("stdClass");
+    object.object()->handlers = &handlers;
+    EXPECT_EQ((Int(17) + static_cast<const Variant &>(object)).toInt(), 17);
 }

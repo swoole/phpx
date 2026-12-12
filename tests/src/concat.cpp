@@ -146,3 +146,57 @@ TEST(integer_concat, object_operator_fallback_keeps_string_result_contract) {
     EXPECT_STREQ(concat({object, "suffix"}).data(), "17");
     EXPECT_STREQ(concat({empty_string, object}).data(), "17");
 }
+
+TEST(concat_fast, assign_preserves_binary_bytes_hash_and_utf8_properties) {
+    String out("abcd"), left("A\0", 2), right("BC");
+    auto *buffer = out.str();
+    zend_string_hash_val(buffer);
+    GC_ADD_FLAGS(buffer, IS_STR_VALID_UTF8);
+    assignConcat(out, left, right);
+    ASSERT_EQ(out.str(), buffer);
+    EXPECT_EQ(out.toStdString(), std::string("A\0BC", 4));
+    EXPECT_EQ(out.data()[out.length()], '\0');
+    EXPECT_EQ(ZSTR_H(out.str()), 0u);
+    EXPECT_FALSE(ZSTR_IS_VALID_UTF8(out.str()));
+    GC_ADD_FLAGS(left.str(), IS_STR_VALID_UTF8);
+    GC_ADD_FLAGS(right.str(), IS_STR_VALID_UTF8);
+    assignConcat(out, right, left);
+    EXPECT_TRUE(ZSTR_IS_VALID_UTF8(out.str()));
+    EXPECT_EQ(out.toStdString(), std::string("BCA\0", 4));
+}
+
+TEST(concat_fast, assign_keeps_shared_interned_and_aliased_inputs_intact) {
+    String out("abcd"), snapshot(out);
+    assignConcat(out, String("xy"), String("zw"));
+    EXPECT_STREQ(snapshot.data(), "abcd");
+    EXPECT_STREQ(out.data(), "xyzw");
+    String literal(ZEND_STRL("pool"), true);
+    out = literal;
+    assignConcat(out, String("ab"), String("cd"));
+    EXPECT_STREQ(literal.data(), "pool");
+    EXPECT_STREQ(out.data(), "abcd");
+    assignConcat(out, out, String("!"));
+    EXPECT_STREQ(out.data(), "abcd!");
+    assignConcat(out, String("#"), out);
+    EXPECT_STREQ(out.data(), "#abcd!");
+    assignConcat(out, out, out);
+    EXPECT_STREQ(out.data(), "#abcd!#abcd!");
+    assignConcat(out, empty_string, snapshot);
+    EXPECT_EQ(out.str(), snapshot.str());
+    zend_throw_exception(zend_ce_exception, "pending concat assignment", 0);
+    try_call([&]() { assignConcat(out, String("xy"), String("zw")); }, "pending concat assignment");
+    EXPECT_EQ(EG(exception), nullptr);
+    EXPECT_STREQ(out.data(), "abcd");
+}
+
+TEST(concat_fast, borrowed_parts_preserve_decimal_boundaries_and_binary_bytes) {
+    String prefix("a\0", 2), suffix("\0z", 2);
+    for (Int number : {Int(ZEND_LONG_MIN), Int(-1), Int(0), Int(10), Int(ZEND_LONG_MAX)}) {
+        auto result = concatParts({&prefix, number, &suffix, 0, &empty_string});
+        EXPECT_EQ(result.toStdString(), prefix.toStdString() + std::to_string(number) + suffix.toStdString() + "0");
+        EXPECT_EQ(result.data()[result.length()], '\0');
+    }
+    zend_throw_exception(zend_ce_exception, "pending concat parts", 0);
+    try_call([&]() { concatParts({&prefix, 42, &suffix}); }, "pending concat parts");
+    EXPECT_EQ(EG(exception), nullptr);
+}

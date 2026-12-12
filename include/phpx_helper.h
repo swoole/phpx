@@ -48,6 +48,80 @@ PHPX_API ZEND_COLD zend_never_inline void throwReturnTypeError(const Variant &va
                                                                const String &expected_type,
                                                                bool use_returned_word);
 
+namespace detail {
+// The strings are borrowed for one full expression. Digits live in the
+// argument itself, so no intermediate zend_string or pointer list is needed.
+struct ConcatPart {
+    const char *bytes;
+    size_t length;
+    char digits[MAX_LENGTH_OF_LONG + 1];
+
+    ConcatPart(const String *value) : bytes(value->data()), length(value->length()) {}
+    template <typename T, enable_if_integral_non_bool<T> = 0>
+    ConcatPart(T value) : bytes(nullptr) {
+        auto *end = digits + sizeof(digits) - 1;
+        length = static_cast<size_t>(end - zend_print_long_to_buf(end, static_cast<Int>(value)));
+    }
+
+    const char *data() const { return bytes ? bytes : digits + sizeof(digits) - 1 - length; }
+};
+} // namespace detail
+
+static inline String concatParts(std::initializer_list<detail::ConcatPart> parts) {
+    size_t total = 0;
+    for (const auto &part : parts) {
+        if (UNEXPECTED(part.length > ZSTR_MAX_LEN - total)) {
+            throwError("String size overflow");
+            return {};
+        }
+        total += part.length;
+    }
+    throwErrorIfOccurred();
+    auto *result = zend_string_alloc(total, false);
+    char *position = ZSTR_VAL(result);
+    for (const auto &part : parts) {
+        memcpy(position, part.data(), part.length);
+        position += part.length;
+    }
+    *position = '\0';
+    return String(result, Ctor::Move);
+}
+
+// Both inputs are evaluated String values. Reuse only an exclusive buffer
+// of exactly the required size, so the terminator stays in place.
+static inline void assignConcat(String &target, const String &left, const String &right) {
+    if (UNEXPECTED(Z_TYPE_P(target.ptr()) != IS_STRING || Z_TYPE_P(left.const_ptr()) != IS_STRING ||
+                   Z_TYPE_P(right.const_ptr()) != IS_STRING)) {
+        target = concat(left, right);
+        return;
+    }
+    zend_string *a = Z_STR_P(left.const_ptr());
+    zend_string *b = Z_STR_P(right.const_ptr());
+    const size_t first = ZSTR_LEN(a);
+    const size_t second = ZSTR_LEN(b);
+    if (UNEXPECTED(!first || !second || first > ZSTR_MAX_LEN - second)) {
+        target = concat(left, right);
+        return;
+    }
+
+    throwErrorIfOccurred();
+    zend_string *out = Z_STR_P(target.ptr());
+    const auto flags = ZSTR_GET_COPYABLE_CONCAT_PROPERTIES_BOTH(a, b);
+    if (ZSTR_LEN(out) == first + second && out != a && out != b &&
+        !(GC_FLAGS(out) & (IS_STR_INTERNED | IS_STR_PERSISTENT)) && GC_REFCOUNT(out) == 1) {
+        zend_string_forget_hash_val(out);
+        memcpy(ZSTR_VAL(out), ZSTR_VAL(a), first);
+        memcpy(ZSTR_VAL(out) + first, ZSTR_VAL(b), second);
+        GC_ADD_FLAGS(out, flags);
+        return;
+    }
+    // The old target may own either operand. Finish both reads before release.
+    zend_string *result = zend_string_concat2(ZSTR_VAL(a), first, ZSTR_VAL(b), second);
+    GC_ADD_FLAGS(result, flags);
+    ZVAL_NEW_STR(target.ptr(), result);
+    zend_string_release(out);
+}
+
 static inline bool same(Int a, Int b) {
     return a == b;
 }

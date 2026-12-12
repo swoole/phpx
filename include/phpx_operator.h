@@ -21,6 +21,13 @@
 namespace php {
 template <typename T>
 static inline Variant operator+(T a, const Variant &b) {
+    if constexpr (is_integral_non_bool_v<T>) {
+        // Only two integers can reuse the checked RHS overload in reverse.
+        // Keep the original operand order for conversions and object handlers.
+        if (EXPECTED(b.isInt())) {
+            return b + a;
+        }
+    }
     return Variant(a) + b;
 }
 
