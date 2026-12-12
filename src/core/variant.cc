@@ -1112,7 +1112,77 @@ Variant Variant::pow(const Variant &v) const {
     return calc_op(pow_function, const_ptr(), v.const_ptr());
 }
 
+namespace {
+
+String concatStringPair(zend_string *left, zend_string *right) {
+    zend_string *output;
+    if (ZSTR_LEN(left) == 0) {
+        output = zend_string_copy(right);
+    } else if (ZSTR_LEN(right) == 0) {
+        output = zend_string_copy(left);
+    } else {
+        if (UNEXPECTED(ZSTR_LEN(left) > ZSTR_MAX_LEN - ZSTR_LEN(right))) {
+            throwError("String size overflow");
+            return {};
+        }
+        output = zend_string_concat2(ZSTR_VAL(left), ZSTR_LEN(left), ZSTR_VAL(right), ZSTR_LEN(right));
+        GC_ADD_FLAGS(output, ZSTR_GET_COPYABLE_CONCAT_PROPERTIES_BOTH(left, right));
+    }
+    String result(output, Ctor::Move);
+    throwErrorIfOccurred();
+    return result;
+}
+
+String concatStringInteger(zend_string *string, zend_long value, bool integer_first) {
+    if (ZSTR_LEN(string) == 0) {
+        String result(value);
+        throwErrorIfOccurred();
+        return result;
+    }
+    char buffer[MAX_LENGTH_OF_LONG + 1];
+    char *end = buffer + sizeof(buffer) - 1;
+    char *digits = zend_print_long_to_buf(end, value);
+    const size_t digit_count = static_cast<size_t>(end - digits);
+    const size_t string_length = ZSTR_LEN(string);
+    if (UNEXPECTED(string_length > ZSTR_MAX_LEN - digit_count)) {
+        throwError("String size overflow");
+        return {};
+    }
+    const size_t length = string_length + digit_count;
+    auto *output = zend_string_alloc(length, false);
+    char *destination = ZSTR_VAL(output);
+    if (integer_first) {
+        memcpy(destination, digits, digit_count);
+        memcpy(destination + digit_count, ZSTR_VAL(string), string_length);
+    } else {
+        memcpy(destination, ZSTR_VAL(string), string_length);
+        memcpy(destination + string_length, digits, digit_count);
+    }
+    destination[length] = '\0';
+    if (ZSTR_IS_VALID_UTF8(string)) {
+        GC_ADD_FLAGS(output, IS_STR_VALID_UTF8);
+    }
+    String result(output, Ctor::Move);
+    throwErrorIfOccurred();
+    return result;
+}
+
+} // namespace
+
 String Variant::concat(const Variant &v) const {
+    const zval *left = unwrap_ptr();
+    const zval *right = v.unwrap_ptr();
+    if (Z_TYPE_P(left) == IS_STRING) {
+        if (Z_TYPE_P(right) == IS_LONG) {
+            return concatStringInteger(Z_STR_P(left), Z_LVAL_P(right), false);
+        }
+        if (Z_TYPE_P(right) == IS_STRING) {
+            return concatStringPair(Z_STR_P(left), Z_STR_P(right));
+        }
+    }
+    if (Z_TYPE_P(left) == IS_LONG && Z_TYPE_P(right) == IS_STRING) {
+        return concatStringInteger(Z_STR_P(right), Z_LVAL_P(left), true);
+    }
     return String(calc_op(concat_function, const_ptr(), v.const_ptr()));
 }
 

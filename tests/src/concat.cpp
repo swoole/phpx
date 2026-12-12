@@ -75,3 +75,74 @@ TEST(concat_fast, integer_conversion_preserves_pending_exception_and_releases_re
     EXPECT_EQ(EG(exception), nullptr);
     EXPECT_STREQ(toString(Int(42)).data(), "42");
 }
+
+TEST(integer_concat, both_orders_match_php_formatting_with_binary_and_empty_strings) {
+    for (Int value : {std::numeric_limits<Int>::min(), std::numeric_limits<Int>::max(), Int(-1024), Int(-1), Int(0), Int(1), Int(9), Int(10), Int(1000000)}) {
+        auto digits = call("strval", {value}).toStdString();
+        for (const std::string prefix : {std::string(), std::string("head"), std::string("a\0b", 3), std::string("\xff\xfe", 2)}) {
+            String string(prefix);
+            EXPECT_EQ(concat({string, value}).toStdString(), prefix + digits);
+            EXPECT_EQ(concat({value, string}).toStdString(), digits + prefix);
+            EXPECT_EQ(Variant(string).concat(Variant(value)).toStdString(), prefix + digits);
+            EXPECT_EQ(Variant(value).concat(Variant(string)).toStdString(), digits + prefix);
+        }
+    }
+}
+
+TEST(integer_concat, ownership_references_and_utf8_flags_are_preserved) {
+    String prefix("prefix");
+    GC_ADD_FLAGS(prefix.str(), IS_STR_VALID_UTF8);
+    Variant value(23);
+    auto reference = value.toReference();
+    auto result = concat({prefix, &reference});
+    ASSERT_TRUE(ZSTR_IS_VALID_UTF8(result.str()));
+    EXPECT_STREQ(result.data(), "prefix23");
+    prefix.append("changed");
+    value = 99;
+    EXPECT_STREQ(result.data(), "prefix23");
+    EXPECT_EQ(value.toInt(), 99);
+    for (Int digit = 0; digit <= 9; ++digit) {
+        EXPECT_EQ(concat({empty_string, digit}).str(), String(digit).str());
+        EXPECT_EQ(concat({digit, empty_string}).str(), String(digit).str());
+    }
+    String invalid("\xff", 1);
+    EXPECT_FALSE(ZSTR_IS_VALID_UTF8(concat({invalid, 7}).str()));
+}
+
+TEST(integer_concat, pending_exceptions_and_other_scalar_conversions_are_preserved) {
+    zend_throw_exception(zend_ce_exception, "pending concatenation", 0);
+    try_call([]() { concat({"prefix", std::numeric_limits<Int>::max()}); }, "pending concatenation");
+    EXPECT_EQ(EG(exception), nullptr);
+    EXPECT_STREQ(concat({"prefix", 1.25}).data(), "prefix1.25");
+    EXPECT_STREQ(concat({"prefix", true}).data(), "prefix1");
+    EXPECT_STREQ(concat({"prefix", nullptr}).data(), "prefix");
+    EXPECT_STREQ(concat({-12, "suffix"}).data(), "-12suffix");
+}
+
+TEST(integer_concat, string_pair_flags_empty_sharing_and_pending_exception_are_preserved) {
+    String left("left"), right("right");
+    GC_ADD_FLAGS(left.str(), IS_STR_VALID_UTF8);
+    EXPECT_FALSE(ZSTR_IS_VALID_UTF8(concat({left, right}).str()));
+    GC_ADD_FLAGS(right.str(), IS_STR_VALID_UTF8);
+    EXPECT_TRUE(ZSTR_IS_VALID_UTF8(concat({left, right}).str()));
+    EXPECT_EQ(concat({empty_string, left}).str(), left.str());
+    EXPECT_EQ(concat({left, empty_string}).str(), left.str());
+    zend_throw_exception(zend_ce_exception, "pending pair", 0);
+    try_call([&]() { concat({left, right}); }, "pending pair");
+    EXPECT_EQ(EG(exception), nullptr);
+    EXPECT_STREQ(left.data(), "left");
+    EXPECT_STREQ(right.data(), "right");
+}
+
+TEST(integer_concat, object_operator_fallback_keeps_string_result_contract) {
+    auto handlers = std_object_handlers;
+    handlers.do_operation = [](zend_uchar opcode, zval *result, zval *, zval *) -> zend_result {
+        if (opcode != ZEND_CONCAT) { return FAILURE; }
+        ZVAL_LONG(result, 17);
+        return SUCCESS;
+    };
+    auto object = newObject("stdClass");
+    object.object()->handlers = &handlers;
+    EXPECT_STREQ(concat({object, "suffix"}).data(), "17");
+    EXPECT_STREQ(concat({empty_string, object}).data(), "17");
+}
