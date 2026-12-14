@@ -260,6 +260,8 @@ install(FILES
     "${PHPX_ROOT}/include/phpx.h"
     "${PHPX_ROOT}/include/phpx_types.h"
     "${PHPX_ROOT}/include/phpx_compat.h"
+    "${PHPX_ROOT}/include/phpx_cast_policy.h"
+    "${PHPX_ROOT}/include/phpx_exception_policy.h"
     "${PHPX_ROOT}/include/phpx_scope_guard.h"
     "${PHPX_ROOT}/include/phpx_fake_scope_guard.h"
     "${PHPX_ROOT}/include/phpx_operator.h"
@@ -278,6 +280,12 @@ install(DIRECTORY "${PHPX_ROOT}/include/std/"
 )
 install(FILES
     "${PHPX_ROOT}/include/typephp_helper.h"
+    "${PHPX_ROOT}/include/typephp_array_literal.h"
+    "${PHPX_ROOT}/include/typephp_array_probe.h"
+    "${PHPX_ROOT}/include/typephp_array_write.h"
+    "${PHPX_ROOT}/include/typephp_mixed_string.h"
+    "${PHPX_ROOT}/include/typephp_resolved_call.h"
+    "${PHPX_ROOT}/include/typephp_value_capture.h"
     "${PHPX_ROOT}/include/typephp_fiber_generator.h"
     "${PHPX_ROOT}/include/typephp_runtime.h"
     DESTINATION include/phpx

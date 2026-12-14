@@ -76,10 +76,11 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
 
 // A null bucket value still counts. Let Zend handle conversions and
 // diagnostics for every key other than an integer or a string.
-static inline bool typephp_array_key_exists(zend_function *fn, const php::Variant &key, const php::Array &base) {
+template <typename Resolve>
+static zend_always_inline bool typephp_array_key_exists(Resolve resolve, const php::Variant &key, const php::Variant &base) {
     const auto *offset = key.unwrap_ptr();
     if (UNEXPECTED(!base.isArray())) {
-        return php::call(fn, php::VarList{key, base}).toBool();
+        return php::call(resolve(), php::VarList{key, base}).toBool();
     }
     if (Z_TYPE_P(offset) == IS_STRING) {
         return zend_symtable_exists(base.array(), Z_STR_P(offset));
@@ -87,7 +88,11 @@ static inline bool typephp_array_key_exists(zend_function *fn, const php::Varian
     if (Z_TYPE_P(offset) == IS_LONG) {
         return zend_hash_index_exists(base.array(), static_cast<zend_ulong>(Z_LVAL_P(offset)));
     }
-    return php::call(fn, php::VarList{key, base}).toBool();
+    return php::call(resolve(), php::VarList{key, base}).toBool();
+}
+
+static inline bool typephp_array_key_exists(zend_function *fn, const php::Variant &key, const php::Variant &base) {
+    return typephp_array_key_exists([fn] { return fn; }, key, base);
 }
 
 template <typename... Keys>

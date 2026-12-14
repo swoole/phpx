@@ -7,6 +7,7 @@
 #include <typephp_array_literal.h>
 #include <typephp_array_probe.h>
 #include <typephp_array_write.h>
+#include <typephp_mixed_string.h>
 
 #include <zend_attributes.h>
 #include <cstddef>
@@ -1517,6 +1518,71 @@ static zend_always_inline php::Variant typephp_copy_property(const php::Variant 
         }
         return php::copyValue(*value);
     });
+}
+
+static zend_always_inline typephp_detail::FieldString typephp_property_string(
+    const php::Variant &receiver, const php::String &name, zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, typephp_detail::fieldString);
+}
+
+template <TypePhpStringTransform Op>
+static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolve, const php::Variant &receiver,
+                                                  const php::String &name, zend_class_entry *scope,
+                                                  php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [resolve](const zval *value) {
+        return typephp_transform_string<Op>(resolve, value);
+    });
+}
+
+template <bool Strict>
+static inline bool typephp_compare_property(const php::String &literal, const php::Variant &receiver,
+                                            const php::String &name, zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [&](const zval *value) {
+        if (Z_TYPE_P(value) == IS_STRING) {
+            return zend_string_equals(Z_STR_P(value), literal.str());
+        }
+        // Own the operand before a loose comparison can invoke user code.
+        return !Strict && php::equals(php::copyValue(*value), literal);
+    });
+}
+
+static zend_always_inline void typephp_append_property(php::String &target, const php::Variant &receiver,
+                                                        const php::String &name, zend_class_entry *scope,
+                                                        php::PropertyCacheSlot &cache) {
+    typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [&](const zval *value) {
+        // A string append cannot call user code. On aliasing or conversion
+        // take a snapshot before concat_function can replace the destination.
+        if (Z_TYPE_P(value) != IS_STRING || !php::tryAppendParts(target, {Z_STR_P(value)})) {
+            target.append(php::copyValue(*value));
+        }
+    });
+}
+
+static inline bool typephp_property_is_string(const php::Variant &receiver, const php::String &name,
+                                             zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [](const zval *value) {
+        return Z_TYPE_P(value) == IS_STRING;
+    });
+}
+
+// Only count(array) can borrow the slot. Keep Countable dispatch and errors
+// in the regular count wrapper, with a snapshot across any callbacks.
+template <typename Count>
+static inline php::Int typephp_count_field(Count count, const php::Variant &receiver, const php::String &name,
+                                           zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [count](const zval *value) {
+        return Z_TYPE_P(value) == IS_ARRAY ? static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(value)))
+                                          : count(php::copyValue(*value), 0);
+    });
+}
+
+template <typename Count>
+static inline php::Int typephp_count_field(Count count, php::Variant &base, const php::String &key) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
+    if (EXPECTED(value && Z_TYPE_P(value) == IS_ARRAY)) {
+        return static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(value)));
+    }
+    return count(value ? php::copyValue(*value) : typephp_copy_dim(base, key), 0);
 }
 
 static inline php::Int typephp_property_strlen(zend_function *fn, const php::Variant &receiver, const php::String &name,
