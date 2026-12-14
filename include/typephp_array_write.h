@@ -130,3 +130,126 @@ static zend_always_inline void typephp_append_dim(php::Variant &base, php::Varia
     php::detail::appendArrayValue(target, rhs.ptr());
     ZVAL_UNDEF(rhs.ptr());
 }
+
+namespace php {
+
+enum class DimUpdate { Increment, Decrement, Add, Subtract };
+
+namespace detail {
+
+// BP_VAR_RW must warn before inserting a missing key. Zend also protects
+// the table and key if the error handler replaces the array or throws.
+static zend_always_inline zval *counterSlot(HashTable *table, zend_ulong index) {
+    zval *slot;
+    ZEND_HASH_INDEX_FIND(table, index, slot, missing);
+    return slot;
+missing:
+    return zend_undefined_offset_write(table, static_cast<zend_long>(index));
+}
+
+static zend_always_inline zval *counterSlot(HashTable *table, zend_string *key) {
+    zend_ulong index;
+    if (ZEND_HANDLE_NUMERIC(key, index)) {
+        return counterSlot(table, index);
+    }
+    auto *slot = zend_hash_find(table, key);
+    return EXPECTED(slot) ? slot : zend_undefined_index_write(table, key);
+}
+
+// Non-integer offsets may run user code. Pin the separated table during
+// conversion, as Zend does for BP_VAR_RW, then release it before insertion.
+static zend_never_inline zval *convertedCounterSlot(zval *root, const zval *offset) {
+    auto *table = Z_ARRVAL_P(root);
+    zend_ulong index = 0;
+    const bool empty = Z_TYPE_P(offset) <= IS_NULL;
+    {
+        Variant guard(root);
+        switch (Z_TYPE_P(offset)) {
+        case IS_TRUE:
+        case IS_FALSE:
+            index = Z_TYPE_P(offset) == IS_TRUE;
+            break;
+        case IS_DOUBLE:
+            index = static_cast<zend_ulong>(zend_dval_to_lval_safe(Z_DVAL_P(offset)));
+            break;
+        case IS_RESOURCE:
+            index = Z_RES_HANDLE_P(offset);
+            zend_use_resource_as_offset(offset);
+            break;
+        case IS_NULL:
+        case IS_UNDEF:
+#if PHP_VERSION_ID >= 80500
+            zend_error(E_DEPRECATED, "Using null as an array offset is deprecated, use an empty string instead");
+#endif
+            break;
+        default:
+            zend_illegal_container_offset(ZSTR_KNOWN(ZEND_STR_ARRAY), offset, BP_VAR_RW);
+            return nullptr;
+        }
+        // Only the original owner and the guard may still hold the table.
+        if (GC_REFCOUNT(table) != 2 || EG(exception)) {
+            return nullptr;
+        }
+    }
+    return empty ? counterSlot(table, ZSTR_EMPTY_ALLOC()) : counterSlot(table, index);
+}
+
+static zend_always_inline zval *counterSlot(zval *root, const Variant &key) {
+    const auto *offset = key.unwrap_ptr();
+    if (Z_TYPE_P(offset) == IS_LONG) {
+        return counterSlot(Z_ARRVAL_P(root), static_cast<zend_ulong>(Z_LVAL_P(offset)));
+    }
+    if (Z_TYPE_P(offset) == IS_STRING) {
+        return counterSlot(Z_ARRVAL_P(root), Z_STR_P(offset));
+    }
+    return convertedCounterSlot(root, offset);
+}
+
+static zend_always_inline zval *counterSlot(zval *root, Int key) {
+    return counterSlot(Z_ARRVAL_P(root), static_cast<zend_ulong>(key));
+}
+
+template <DimUpdate Op>
+static zend_never_inline void updateCounterSlow(Variant slot, Int step) {
+    if constexpr (Op == DimUpdate::Increment) {
+        ++slot;
+    } else if constexpr (Op == DimUpdate::Decrement) {
+        --slot;
+    } else if constexpr (Op == DimUpdate::Add) {
+        slot += step;
+    } else {
+        slot -= step;
+    }
+}
+
+}  // namespace detail
+}  // namespace php
+
+// Statement-only updates. The key is a simple local or literal and the
+// native integer step is captured by value before any diagnostic can run.
+template <php::DimUpdate Op, typename Key>
+static zend_always_inline void typephp_update_dim(php::Variant &base, const Key &key, php::Int step = 1) {
+    auto *root = base.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(root) != IS_ARRAY)) {
+        return php::detail::updateCounterSlow<Op>(base.item(key, true), step);
+    }
+    SEPARATE_ARRAY(root);
+    auto *slot = php::detail::counterSlot(root, key);
+    if (UNEXPECTED(!slot)) {
+        php::throwErrorIfOccurred();
+        return;
+    }
+    if (EXPECTED(Z_TYPE_P(slot) == IS_LONG)) {
+        constexpr bool add = Op == php::DimUpdate::Increment || Op == php::DimUpdate::Add;
+        zend_long result;
+        const bool overflow = add ? php::detail::intAddOverflow(Z_LVAL_P(slot), step, &result)
+                                  : php::detail::intSubOverflow(Z_LVAL_P(slot), step, &result);
+        if (EXPECTED(!overflow)) {
+            Z_LVAL_P(slot) = result;
+            return;
+        }
+    }
+    // References (including typed properties), coercion and overflow use
+    // the existing PHPX operators on the original bucket.
+    php::detail::updateCounterSlow<Op>(php::Variant(slot, php::zval_wrap(slot)), step);
+}
