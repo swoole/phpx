@@ -114,6 +114,47 @@ TEST(typephp_call, resolves_array_and_invokable_object_callables_without_retaini
     EXPECT_EQ(typephp_call_cached(array_callable, cache, VarList{2}).toInt(), 9);
 }
 
+TEST(typephp_call, packed_method_callbacks_rebind_objects_and_coexist_with_string_callables) {
+    eval(R"PHP(
+        class PhpxArrayMethod {
+            public function __construct(public int $id) {}
+            public function addId(int $x): int { return $this->id + $x; }
+            public function other(int $x): int { return $this->id - $x; }
+            private function hidden(int $x): int { return -1; }
+            public function __call(string $method, array $args): int { return 100 + $args[0]; }
+        }
+        class PhpxArrayOverride extends PhpxArrayMethod {
+            public function addId(int $x): int { return 10 * $this->id + $x; }
+        }
+        function phpx_array_plain(int $x): int { return $x * 2; }
+    )PHP");
+
+    FunctionCallCacheSlot cache;
+    Variant weak;
+    {
+        Variant first = eval("return new PhpxArrayMethod(7);");
+        weak = call("WeakReference::create", {first});
+        EXPECT_EQ(typephp_call_cached(Array{first, "addId"}, cache, VarList{3}).toInt(), 10);
+    }
+    EXPECT_TRUE(weak.call("get").isNull());
+
+    Variant second = eval("return new PhpxArrayMethod(9);");
+    Variant child = eval("return new PhpxArrayOverride(4);");
+    EXPECT_EQ(typephp_call_cached(Array{second, "addId"}, cache, VarList{3}).toInt(), 12);
+    EXPECT_EQ(typephp_call_cached(Array{second, "other"}, cache, VarList{3}).toInt(), 6);
+    EXPECT_EQ(typephp_call_cached(Array{child, "addId"}, cache, VarList{3}).toInt(), 43);
+    EXPECT_EQ(typephp_call_cached(Array{second, "hidden"}, cache, VarList{3}).toInt(), 103);
+    EXPECT_EQ(typephp_call_cached(Array{second, "ADDID"}, cache, VarList{3}).toInt(), 12);
+    EXPECT_EQ(typephp_call_cached("phpx_array_plain", cache, VarList{3}).toInt(), 6);
+    EXPECT_EQ(typephp_call_cached(Array{child, "addId"}, cache, VarList{3}).toInt(), 43);
+    EXPECT_EQ(typephp_call_cached("phpx_array_plain", cache, VarList{4}).toInt(), 8);
+    EXPECT_EQ(typephp_call_cached("abs", cache, VarList{-3}).toInt(), 3);
+    EXPECT_EQ(typephp_call_cached(Array{child, "addId"}, cache, VarList{4}).toInt(), 44);
+    EXPECT_EQ(typephp_call_cached("phpx_array_plain", cache, VarList{5}).toInt(), 10);
+    cache.reset();
+    EXPECT_EQ(typephp_call_cached(Array{second, "addId"}, cache, VarList{3}).toInt(), 12);
+}
+
 TEST(typephp_call, rejects_invalid_callbacks_receivers_and_scopes) {
     FunctionCallCacheSlot function_cache;
     try_call([&]() { (void) typephp_call_cached("phpx_missing_callback", function_cache); }, "Invalid callback");
@@ -209,6 +250,35 @@ TEST(typephp_call, explicit_closure_invoke_preserves_binding_references_and_life
     EXPECT_EQ(GC_REFCOUNT(reference_closure.object()), references);
 }
 
+TEST(typephp_call, guarded_receiver_requires_exact_non_lazy_class_and_pins_the_object) {
+    eval(R"PHP(
+        class PhpxGuardBase {
+            public int $id = 7;
+            public function read(): int { return $this->id; }
+        }
+        class PhpxGuardChild extends PhpxGuardBase {
+            public function read(): int { return 9; }
+        }
+    )PHP");
+    auto *base = getClassEntry("PhpxGuardBase");
+    Variant child = eval("return new PhpxGuardChild();");
+    Variant lazy = eval("return (new ReflectionClass(PhpxGuardBase::class))->newLazyGhost(static function ($o) {});");
+    EXPECT_FALSE(matchMethodReceiver(nullptr, base).isObject());
+    EXPECT_FALSE(matchMethodReceiver(child, base).isObject());
+    EXPECT_FALSE(matchMethodReceiver(lazy, base).isObject());
+    EXPECT_TRUE(zend_object_is_lazy(lazy.object()));
+
+    Variant original = eval("return new PhpxGuardBase();");
+    Variant weak = call("WeakReference::create", {original});
+    {
+        auto receiver = matchMethodReceiver(original, base);
+        original = child;
+        ASSERT_TRUE(receiver.isObject());
+        EXPECT_EQ(receiver.call("read").toInt(), 7);
+    }
+    EXPECT_TRUE(weak.call("get").isNull());
+}
+
 TEST(typephp_call, method_cache_guards_class_name_and_magic_trampolines) {
     eval(R"PHP(
         class PhpxCachedMethodFirst {
@@ -233,6 +303,8 @@ TEST(typephp_call, method_cache_guards_class_name_and_magic_trampolines) {
     EXPECT_EQ(typephp_call_method_cached(first, "run", cache, VarList{2}).toString(), "first:2");
     EXPECT_EQ(typephp_call_method_cached(second, "run", cache, VarList{3}).toString(), "second:3");
     EXPECT_EQ(typephp_call_method_cached(magic, "missing", cache, VarList{4}).toString(), "magic-missing:4");
+    EXPECT_EQ(typephp_call_method_cached(second, "run", cache, VarList{5}).toString(), "second:5");
+    EXPECT_EQ(typephp_call_method_cached(first, "run", cache, VarList{6}).toString(), "first:6");
 }
 
 TEST(typephp_call, scoped_method_cache_guards_lexical_and_called_scope) {
@@ -240,6 +312,7 @@ TEST(typephp_call, scoped_method_cache_guards_lexical_and_called_scope) {
         class PhpxScopedCachedMethod {
             public function scopeAnchor(): void {}
             private function hidden(int $value): string { return 'private:' . $value; }
+            public function visible(): string { return 'public'; }
             public function __call(string $name, array $args): string {
                 return 'magic-' . $name . ':' . $args[0];
             }
@@ -257,10 +330,16 @@ TEST(typephp_call, scoped_method_cache_guards_lexical_and_called_scope) {
     MethodCallCacheSlot cache;
 
     EXPECT_EQ(typephp_call_method_scoped_cached(target, "hidden", target_scope, cache, VarList{1}).toString(), "private:1");
+    EXPECT_EQ(typephp_call_method_scoped_cached(target, "visible", target_scope, cache).toString(), "public");
     EXPECT_EQ(typephp_call_method_scoped_cached(target, "hidden", target_scope, cache, VarList{2}).toString(), "private:2");
     EXPECT_EQ(typephp_call_method_cached(target, "hidden", cache, VarList{3}).toString(), "magic-hidden:3");
     EXPECT_EQ(typephp_call_method_scoped_cached(target, "hidden", foreign_scope, cache, VarList{4}).toString(),
               "magic-hidden:4");
+    EXPECT_EQ(typephp_call_method_scoped_cached(target, "visible", foreign_scope, cache).toString(), "public");
+    EXPECT_EQ(typephp_call_method_scoped_cached(target, "hidden", foreign_scope, cache, VarList{5}).toString(),
+              "magic-hidden:5");
+    cache.reset();
+    EXPECT_EQ(typephp_call_method_cached(target, "hidden", cache, VarList{6}).toString(), "magic-hidden:6");
 }
 
 TEST(typephp_call, scoped_method_cache_becomes_polymorphic_when_scope_changes) {

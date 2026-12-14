@@ -191,6 +191,78 @@ bool resolveClosureMethodCallable(const php::Variant &object,
     return resolveClosureCallable(object, cache);
 }
 
+using php::detail::hasStableMethods;
+using php::detail::MethodTarget;
+using php::detail::MethodTargets;
+
+bool matchesMethod(const MethodTarget &target, zend_object *object, zend_string *name) noexcept {
+    return target.ce == object->ce && zend_string_equals(target.function->common.function_name, name);
+}
+
+void bindMethod(zend_fcall_info_cache &resolved, zend_object *object, zend_function *function) noexcept {
+    resolved.function_handler = function;
+    resolved.calling_scope = object->ce;
+    resolved.called_scope = object->ce;
+    resolved.object = object;
+}
+
+// Follow ZEND_INIT_METHOD_CALL: resolve the first call in Zend and reject
+// trampolines, non-cacheable functions and handlers which replaced the object.
+// Variable names and array callbacks also need an exact, scope-stable binding.
+bool cacheableMethod(const zend_fcall_info_cache &resolved, zend_object *object, zend_string *name, bool scoped) {
+    const auto *function = resolved.function_handler;
+    constexpr uint32_t excluded = NON_CACHEABLE_CALL_FLAGS | ZEND_ACC_STATIC | ZEND_ACC_CHANGED |
+                                  ZEND_ACC_ABSTRACT | ZEND_ACC_CLOSURE | ZEND_ACC_DEPRECATED;
+    return resolved.object == object && resolved.closure == nullptr &&
+           resolved.calling_scope == object->ce && resolved.called_scope == object->ce &&
+           !(function->common.fn_flags & excluded) && (scoped || (function->common.fn_flags & ZEND_ACC_PUBLIC)) &&
+           function->common.function_name != nullptr && zend_string_equals(function->common.function_name, name) &&
+           zend_hash_find_ptr_lc(&object->ce->function_table, name) == function;
+}
+
+template <size_t N>
+bool lookupMethod(const MethodTargets<N> &cache,
+                  zend_object *object,
+                  zend_string *name,
+                  zend_fcall_info_cache &resolved) noexcept {
+    for (const auto &target : cache.entries) {
+        if (matchesMethod(target, object, name)) {
+            bindMethod(resolved, object, target.function);
+            return true;
+        }
+    }
+    return false;
+}
+
+template <size_t N>
+void rememberMethod(MethodTargets<N> &cache, zend_object *object, zend_function *function) noexcept {
+    // Keep hits read-only. Only shift the two or three entries on admission.
+    for (size_t i = N - 1; i > 0; --i) {
+        cache.entries[i] = cache.entries[i - 1];
+    }
+    cache.entries[0] = {object->ce, function};
+}
+
+// Never interpret [class, name], references, sparse arrays or qualified
+// callables as simple instance method calls.
+bool arrayMethod(const php::Variant &callable, zend_object *&object, zend_string *&name) noexcept {
+    const zval *value = callable.unwrap_ptr();
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return false;
+    }
+    const zend_array *pair = Z_ARR_P(value);
+    if (!HT_IS_PACKED(pair) || pair->nNumUsed != 2) {
+        return false;
+    }
+    const zval *items = pair->arPacked;
+    if (Z_TYPE(items[0]) != IS_OBJECT || Z_TYPE(items[1]) != IS_STRING) {
+        return false;
+    }
+    object = Z_OBJ(items[0]);
+    name = Z_STR(items[1]);
+    return hasStableMethods(object) && memchr(ZSTR_VAL(name), ':', ZSTR_LEN(name)) == nullptr;
+}
+
 bool isRelativeStaticCallable(zend_string *name) {
     const char *value = ZSTR_VAL(name);
     const size_t length = ZSTR_LEN(name);
@@ -226,7 +298,7 @@ void php::FunctionCallCacheSlot::reset() noexcept {
         zend_string_release(name_);
         name_ = nullptr;
     }
-    cache_ = {};
+    methods_ = {};
     if (polymorphic_cache_ != nullptr) {
         zend_hash_destroy(polymorphic_cache_);
         efree(polymorphic_cache_);
@@ -234,30 +306,18 @@ void php::FunctionCallCacheSlot::reset() noexcept {
     }
 }
 
-php::MethodCallCacheSlot::~MethodCallCacheSlot() {
-    reset();
-}
+php::MethodCallCacheSlot::~MethodCallCacheSlot() = default;
 
 php::MethodCallCacheSlot &php::MethodCallCacheSlot::uncached() {
     static MethodCallCacheSlot slot;
-    static const bool initialized = (slot.polymorphic_ = true);
+    static const bool initialized = (slot.disabled_ = true);
     (void) initialized;
     return slot;
 }
 
 void php::MethodCallCacheSlot::reset() noexcept {
-    if (name_ != nullptr) {
-        zend_string_release(name_);
-        name_ = nullptr;
-    }
-    class_entry_ = nullptr;
-    function_ = nullptr;
-    called_scope_ = nullptr;
-    lexical_scope_guard_ = nullptr;
-    called_scope_guard_ = nullptr;
-    this_scope_guard_ = nullptr;
+    methods_ = {};
     scoped_ = false;
-    polymorphic_ = false;
 }
 
 php::Variant php::FunctionCallCacheSlot::callImpl(const Variant &func,
@@ -269,7 +329,18 @@ php::Variant php::FunctionCallCacheSlot::callImpl(const Variant &func,
         if (EXPECTED(resolveClosureCallable(func, &resolved))) {
             return invokeCached(func, resolved.object, &resolved, param_count, params, named_args);
         }
-        resolved = resolveCallable(func, nullptr);
+        zend_object *object;
+        zend_string *name;
+        if (name_ == nullptr && arrayMethod(func, object, name)) {
+            if (!lookupMethod(methods_, object, name, resolved)) {
+                resolved = resolveCallable(func, nullptr);
+                if (name_ == nullptr && cacheableMethod(resolved, object, name, false)) {
+                    rememberMethod(methods_, object, resolved.function_handler);
+                }
+            }
+        } else {
+            resolved = resolveCallable(func, nullptr);
+        }
         return invokeCached(func, resolved.object, &resolved, param_count, params, named_args);
     }
 
@@ -304,7 +375,7 @@ php::Variant php::FunctionCallCacheSlot::callImpl(const Variant &func,
                 zend_hash_add_ptr(polymorphic_cache_, name_, copyCallCacheEntry(cache_));
                 zend_string_release(name_);
                 name_ = nullptr;
-                cache_ = {};
+                methods_ = {};
             }
             zend_hash_update_ptr(polymorphic_cache_, name, copyCallCacheEntry(resolved));
         }
@@ -325,36 +396,20 @@ php::Variant php::MethodCallCacheSlot::callImpl(
         return invokeCached(object, closure_call.object, &closure_call, param_count, params, named_args);
     }
 
-    zend_object *zend_object = Z_OBJ_P(object.unwrap_ptr());
-    if (UNEXPECTED(!method.isString()) || UNEXPECTED(polymorphic_)) {
-        zend_fcall_info_cache resolved = resolveMethodCallable(method, zend_object);
-        return invokeCached(method, zend_object, &resolved, param_count, params, named_args);
+    zend_object *target = Z_OBJ_P(object.unwrap_ptr());
+    zend_fcall_info_cache resolved{};
+    if (UNEXPECTED(!method.isString() || disabled_ || scoped_ || !hasStableMethods(target))) {
+        resolved = resolveMethodCallable(method, target);
+    } else {
+        zend_string *name = Z_STR_P(method.unwrap_ptr());
+        if (!lookupMethod(methods_, target, name, resolved)) {
+            resolved = resolveMethodCallable(method, target);
+            if (!scoped_ && cacheableMethod(resolved, target, name, false)) {
+                rememberMethod(methods_, target, resolved.function_handler);
+            }
+        }
     }
-
-    zend_string *name = Z_STR_P(method.unwrap_ptr());
-    if (EXPECTED(!scoped_ && class_entry_ == zend_object->ce && name_ != nullptr && zend_string_equals(name_, name))) {
-        zend_fcall_info_cache resolved{};
-        resolved.function_handler = function_;
-        resolved.called_scope = called_scope_;
-        resolved.object = zend_object;
-        return invokeCached(method, zend_object, &resolved, param_count, params, named_args);
-    }
-
-    if (UNEXPECTED(name_ != nullptr)) {
-        reset();
-        polymorphic_ = true;
-        zend_fcall_info_cache resolved = resolveMethodCallable(method, zend_object);
-        return invokeCached(method, zend_object, &resolved, param_count, params, named_args);
-    }
-
-    zend_fcall_info_cache resolved = resolveMethodCallable(method, zend_object);
-    if (EXPECTED(!(resolved.function_handler->common.fn_flags & NON_CACHEABLE_CALL_FLAGS))) {
-        class_entry_ = zend_object->ce;
-        name_ = zend_string_copy(name);
-        function_ = resolved.function_handler;
-        called_scope_ = resolved.called_scope;
-    }
-    return invokeCached(method, zend_object, &resolved, param_count, params, named_args);
+    return invokeCached(method, target, &resolved, param_count, params, named_args);
 }
 
 php::Variant php::MethodCallCacheSlot::callScopedImpl(const Variant &object,
@@ -380,39 +435,28 @@ php::Variant php::MethodCallCacheSlot::callScopedImpl(const Variant &object,
     zend_object *target_object = Z_OBJ_P(object.unwrap_ptr());
     zend_object *scope_object = scope.thisObject();
     zend_class_entry *this_scope = scope_object == nullptr ? nullptr : scope_object->ce;
-    if (UNEXPECTED(!method.isString()) || UNEXPECTED(polymorphic_)) {
+    if (UNEXPECTED(!method.isString() || disabled_ || !hasStableMethods(target_object))) {
         zend_fcall_info_cache resolved = resolveMethodCallable(method, target_object, &scope);
         return invokeCached(method, target_object, &resolved, param_count, params, named_args);
     }
 
     zend_string *name = Z_STR_P(method.unwrap_ptr());
-    if (EXPECTED(scoped_ && class_entry_ == target_object->ce && name_ != nullptr &&
-                 zend_string_equals(name_, name) && lexical_scope_guard_ == scope.lexicalScope() &&
-                 called_scope_guard_ == scope.calledScope() && this_scope_guard_ == this_scope)) {
-        zend_fcall_info_cache resolved{};
-        resolved.function_handler = function_;
-        resolved.called_scope = called_scope_;
-        resolved.object = target_object;
-        return invokeCached(method, target_object, &resolved, param_count, params, named_args);
-    }
-
-    if (UNEXPECTED(name_ != nullptr)) {
-        reset();
-        polymorphic_ = true;
-        zend_fcall_info_cache resolved = resolveMethodCallable(method, target_object, &scope);
-        return invokeCached(method, target_object, &resolved, param_count, params, named_args);
-    }
-
-    zend_fcall_info_cache resolved = resolveMethodCallable(method, target_object, &scope);
-    if (EXPECTED(!(resolved.function_handler->common.fn_flags & NON_CACHEABLE_CALL_FLAGS))) {
-        class_entry_ = target_object->ce;
-        name_ = zend_string_copy(name);
-        function_ = resolved.function_handler;
-        called_scope_ = resolved.called_scope;
-        lexical_scope_guard_ = scope.lexicalScope();
-        called_scope_guard_ = scope.calledScope();
-        this_scope_guard_ = this_scope;
-        scoped_ = true;
+    zend_fcall_info_cache resolved{};
+    const auto same_scope = [&]() {
+        return scoped_ && scoped_methods_.lexical == scope.lexicalScope() &&
+               scoped_methods_.called == scope.calledScope() && scoped_methods_.receiver == this_scope;
+    };
+    if (!same_scope() || !lookupMethod(scoped_methods_.targets, target_object, name, resolved)) {
+        resolved = resolveMethodCallable(method, target_object, &scope);
+        if (cacheableMethod(resolved, target_object, name, true)) {
+            // Resolution may re-enter this site. Check the key again before
+            // inserting, and never carry targets across a visibility change.
+            if (!same_scope()) {
+                scoped_methods_ = {{}, scope.lexicalScope(), scope.calledScope(), this_scope};
+                scoped_ = true;
+            }
+            rememberMethod(scoped_methods_.targets, target_object, resolved.function_handler);
+        }
     }
     return invokeCached(method, target_object, &resolved, param_count, params, named_args);
 }

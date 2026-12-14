@@ -743,6 +743,40 @@ class PropertyCacheSlot final {
 
 static_assert(sizeof(PropertyCacheSlot) == sizeof(void *) * 3);
 
+namespace detail {
+// Only a standard, non-lazy receiver has a class-stable method lookup.
+static inline bool hasStableMethods(zend_object *object) noexcept {
+    return object->handlers->get_method == zend_std_get_method && !zend_object_is_lazy(object);
+}
+
+// A target borrows request-stable class and method metadata, never an object.
+struct MethodTarget {
+    zend_class_entry *ce;
+    zend_function *function;
+};
+
+template <size_t N>
+struct MethodTargets {
+    MethodTarget entries[N];
+};
+}  // namespace detail
+
+// Only an exact class with standard dispatch can use the compiled body.
+// Pin the receiver for the call even if the callee replaces an alias.
+static inline Object matchMethodReceiver(const Variant &receiver, const zend_class_entry *expected) noexcept {
+    if (receiver.isObject() && receiver.ce() == expected && detail::hasStableMethods(receiver.object())) {
+        return Object(receiver.object());
+    }
+    return {};
+}
+
+// The native branch and Zend fallback share the same left-to-right argument list.
+template <size_t Index, size_t N>
+static inline const Variant &callArgument(const VarList<N> &args) noexcept {
+    static_assert(Index < N);
+    return args.values_[Index];
+}
+
 /**
  * Request-local cache owned by one TypePHP dynamic function-call site.
  *
@@ -753,7 +787,12 @@ static_assert(sizeof(PropertyCacheSlot) == sizeof(void *) * 3);
  */
 class PHPX_API FunctionCallCacheSlot final {
     zend_string *name_ = nullptr;
-    zend_fcall_info_cache cache_{};
+    // name_ selects the active member. A string uses cache_ until promotion
+    // to the hash table. Otherwise the two public targets share this space.
+    union {
+        detail::MethodTargets<2> methods_{};
+        zend_fcall_info_cache cache_;
+    };
     zend_array *polymorphic_cache_ = nullptr;
 
     Variant callImpl(const Variant &func,
@@ -779,17 +818,22 @@ class PHPX_API FunctionCallCacheSlot final {
     }
 };
 
-/** Request-local monomorphic cache for one dynamic method-call site. */
+/** Request-local cache for one dynamic method-call site. */
 class PHPX_API MethodCallCacheSlot final {
-    zend_class_entry *class_entry_ = nullptr;
-    zend_string *name_ = nullptr;
-    zend_function *function_ = nullptr;
-    zend_class_entry *called_scope_ = nullptr;
-    zend_class_entry *lexical_scope_guard_ = nullptr;
-    zend_class_entry *called_scope_guard_ = nullptr;
-    zend_class_entry *this_scope_guard_ = nullptr;
+    struct ScopedMethods {
+        detail::MethodTargets<2> targets;
+        zend_class_entry *lexical;
+        zend_class_entry *called;
+        zend_class_entry *receiver;
+    };
+    // An unscoped site has room for three targets within the original slot.
+    // Scoped calls share one complete visibility key across two targets.
+    union {
+        detail::MethodTargets<3> methods_{};
+        ScopedMethods scoped_methods_;
+    };
     bool scoped_ = false;
-    bool polymorphic_ = false;
+    bool disabled_ = false;
 
     Variant callImpl(const Variant &object,
                      const Variant &method,
