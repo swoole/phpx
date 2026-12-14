@@ -181,6 +181,30 @@ TEST(std_array, array_search) {
     ASSERT_STREQ(fn::array_search("7", keyed).toCString(), "named");
 }
 
+TEST(std_array, scalar_search_matches_zend_for_references_holes_and_numeric_strings) {
+    Array values = eval(R"PHP(
+        $number = 42;
+        $text = "a\0b";
+        $input = [0 => '01', 1 => 'removed', '' => 1, 'ref' => &$number, 7 => &$text,
+                  'duplicate' => 42, 'exponent' => '1e2', -3 => '100', 'end' => null];
+        unset($input[1]);
+        return $input;
+    )PHP");
+    Array packed = eval("return [0, 'before', 3, '03', 'after'];");
+    Array holes = eval("$items = [0, 1, 2, 3]; unset($items[1]); return $items;");
+    for (const auto *input : {&values, &packed, &holes}) {
+        for (const Variant &needle : {Variant(0), Variant(1), Variant(2), Variant(3), Variant(42), Variant("42"),
+                                      Variant("100"), Variant("1.0"), Variant("a\0b", 3), Variant("missing"),
+                                      Variant(false), Variant(nullptr), Variant(1.0)}) {
+            for (bool strict : {false, true}) {
+                auto expected = php::call("array_search", {needle, *input, strict});
+                EXPECT_TRUE(fn::array_search(needle, *input, strict).same(expected));
+                EXPECT_EQ(fn::in_array(needle, *input, strict), !expected.isFalse());
+            }
+        }
+    }
+}
+
 TEST(std_array, searches_propagate_comparison_exceptions) {
     eval(R"(
         class PhpxThrowingSearchValue {
@@ -237,6 +261,7 @@ TEST(std_array, searches_snapshot_arguments_before_comparison_callbacks) {
             eval(R"(
                 $GLOBALS['phpx_search_needle'] = 'needle';
                 $GLOBALS['phpx_search_values'] = [
+                    'prefix' => 'skip',
                     'first' => new PhpxMutatingSearchValue('other'),
                     'match' => 'needle',
                     'last' => new PhpxMutatingSearchValue('needle'),

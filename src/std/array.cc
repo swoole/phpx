@@ -8,6 +8,8 @@
 
 #include "std/array.h"
 
+#include <optional>
+
 namespace php::fn {
 
 static String count_method{ZEND_STRL("count"), true};
@@ -16,69 +18,108 @@ static String count_method{ZEND_STRL("count"), true};
 // Internal comparison helpers
 // ========================
 
-/**
- * Search array for a value. Returns true/false or the key depending on behavior.
- * behavior: 0 = return bool (in_array), 1 = return key (array_search)
- */
-static Variant _search_array(const Variant &needle, const Array &haystack, bool strict, int behavior) {
-    // Loose comparisons can invoke user code that replaces the caller's inputs.
-    Variant search_value(needle);
-    Array values(haystack.unwrap_ptr());
-    zend_array *ht = values.array();
-    zval *entry;
-    zend_ulong num_idx;
-    zend_string *str_idx;
+namespace {
 
-    if (strict) {
-        ZEND_HASH_FOREACH_KEY_VAL(ht, num_idx, str_idx, entry) {
+template <bool ReturnKey>
+using SearchResult = std::conditional_t<ReturnKey, Variant, bool>;
+
+// Keep the first matching key, including zero and the empty string. The
+// membership specialization needs neither the key nor a boxed return value.
+template <bool ReturnKey, typename Matches>
+static zend_always_inline SearchResult<ReturnKey> findEntry(zend_array *table, Matches matches) {
+    zval *entry;
+    if constexpr (ReturnKey) {
+        zend_ulong index;
+        zend_string *key;
+        ZEND_HASH_FOREACH_KEY_VAL(table, index, key, entry) {
             ZVAL_DEREF(entry);
-            bool matches = fast_is_identical_function(NO_CONST_V(search_value), entry);
-            throwErrorIfOccurred();
-            if (matches) {
-                if (behavior == 0) {
-                    return Variant(true);
-                } else {
-                    if (str_idx) {
-                        return Variant(str_idx);
-                    } else {
-                        return Variant(static_cast<zend_long>(num_idx));
-                    }
-                }
+            if (matches(entry)) {
+                return key ? Variant(key) : Variant(static_cast<zend_long>(index));
             }
-        }
-        ZEND_HASH_FOREACH_END();
+        } ZEND_HASH_FOREACH_END();
     } else {
-        ZEND_HASH_FOREACH_KEY_VAL(ht, num_idx, str_idx, entry) {
+        ZEND_HASH_FOREACH_VAL(table, entry) {
             ZVAL_DEREF(entry);
-            bool matches = fast_equal_check_function(NO_CONST_V(search_value), entry);
-            throwErrorIfOccurred();
-            if (matches) {
-                if (behavior == 0) {
-                    return Variant(true);
-                } else {
-                    if (str_idx) {
-                        return Variant(str_idx);
-                    } else {
-                        return Variant(static_cast<zend_long>(num_idx));
-                    }
-                }
+            if (matches(entry)) {
+                return true;
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    return false;
+}
+
+// User comparisons may replace both caller variables. Keep the original
+// table alive without copying its entries or detaching referenced values.
+struct SearchInputs {
+    Variant needle;
+    Array haystack;
+
+    SearchInputs(const Variant &value, const Array &values) : needle(value), haystack(values.unwrap_ptr()) {}
+};
+
+template <bool ReturnKey, int Type, bool Strict>
+static SearchResult<ReturnKey> scalarSearch(const Variant &needle, const Array &haystack) {
+    auto *target = NO_CONST_V(needle);
+    std::optional<SearchInputs> snapshot;
+    return findEntry<ReturnKey>(haystack.array(), [&](zval *entry) {
+        if (EXPECTED(Z_TYPE_P(entry) == Type)) {
+            if constexpr (Type == IS_LONG) {
+                return Z_LVAL_P(entry) == Z_LVAL_P(target);
+            } else if constexpr (Strict) {
+                return zend_string_equals(Z_STR_P(target), Z_STR_P(entry));
+            } else {
+                return zend_fast_equal_strings(Z_STR_P(target), Z_STR_P(entry));
             }
         }
-        ZEND_HASH_FOREACH_END();
+        if constexpr (Strict) {
+            return false;
+        }
+        // Int/string comparisons are side-effect free. Before delegating
+        // other loose comparisons to Zend, pin the inputs once and keep
+        // iterating the same table, even across a reentrant object cast.
+        if (UNEXPECTED(Z_TYPE_P(entry) != IS_LONG && Z_TYPE_P(entry) != IS_STRING && !snapshot)) {
+            snapshot.emplace(needle, haystack);
+            target = snapshot->needle.unwrap_ptr();
+        }
+        const bool matches = zend_compare(target, entry) == 0;
+        throwErrorIfOccurred();
+        return matches;
+    });
+}
+
+template <bool ReturnKey>
+static SearchResult<ReturnKey> searchArray(const Variant &needle, const Array &haystack, bool strict) {
+    const auto *value = needle.unwrap_ptr();
+    if (Z_TYPE_P(value) == IS_LONG) {
+        return strict ? scalarSearch<ReturnKey, IS_LONG, true>(needle, haystack)
+                      : scalarSearch<ReturnKey, IS_LONG, false>(needle, haystack);
+    }
+    if (Z_TYPE_P(value) == IS_STRING) {
+        return strict ? scalarSearch<ReturnKey, IS_STRING, true>(needle, haystack)
+                      : scalarSearch<ReturnKey, IS_STRING, false>(needle, haystack);
     }
 
-    return Variant(false);
+    SearchInputs snapshot(needle, haystack);
+    auto *target = snapshot.needle.unwrap_ptr();
+    return findEntry<ReturnKey>(snapshot.haystack.array(), [target, strict](zval *entry) {
+        const bool matches = strict ? fast_is_identical_function(target, entry)
+                                    : fast_equal_check_function(target, entry);
+        throwErrorIfOccurred();
+        return matches;
+    });
 }
+
+}  // namespace
 
 // ========================
 // 1. in_array
 // ========================
 
 Bool in_array(const Variant &needle, const Array &haystack, bool strict) {
-    Variant result = _search_array(needle, haystack, strict, 0);
+    const bool result = searchArray<false>(needle, haystack, strict);
     // Releasing the snapshots can run user destructors after the last comparison.
     throwErrorIfOccurred();
-    return result.toBool();
+    return result;
 }
 
 // ========================
@@ -332,7 +373,7 @@ Int detail::array_push_impl(Variant &arg, const Variant *values, std::size_t val
 // ========================
 
 Variant array_search(const Variant &needle, const Array &haystack, bool strict) {
-    Variant result = _search_array(needle, haystack, strict, 1);
+    Variant result = searchArray<true>(needle, haystack, strict);
     throwErrorIfOccurred();
     return result;
 }
