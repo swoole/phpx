@@ -1,6 +1,6 @@
 #pragma once
 
-#include <phpx.h>
+#include <phpx_helper.h>
 
 namespace php::detail {
 
@@ -46,7 +46,19 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
     if (UNEXPECTED(Z_TYPE_P(base) != IS_ARRAY)) {
         return nullptr;
     }
-    const zval *value = findDim(Z_ARRVAL_P(base), key);
+    const zval *value;
+    if constexpr (std::is_same_v<Key, Variant>) {
+        const auto *offset = key.unwrap_ptr();
+        if (Z_TYPE_P(offset) == IS_STRING) {
+            value = zend_symtable_find(Z_ARRVAL_P(base), Z_STR_P(offset));
+        } else if (Z_TYPE_P(offset) == IS_LONG) {
+            value = findDim(Z_ARRVAL_P(base), Z_LVAL_P(offset));
+        } else {
+            return nullptr;
+        }
+    } else {
+        value = findDim(Z_ARRVAL_P(base), key);
+    }
     if (value == nullptr) {
         return undef();
     }
@@ -61,6 +73,22 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
 }
 
 } // namespace php::detail
+
+// A null bucket value still counts. Let Zend handle conversions and
+// diagnostics for every key other than an integer or a string.
+static inline bool typephp_array_key_exists(zend_function *fn, const php::Variant &key, const php::Array &base) {
+    const auto *offset = key.unwrap_ptr();
+    if (UNEXPECTED(!base.isArray())) {
+        return php::call(fn, php::VarList{key, base}).toBool();
+    }
+    if (Z_TYPE_P(offset) == IS_STRING) {
+        return zend_symtable_exists(base.array(), Z_STR_P(offset));
+    }
+    if (Z_TYPE_P(offset) == IS_LONG) {
+        return zend_hash_index_exists(base.array(), static_cast<zend_ulong>(Z_LVAL_P(offset)));
+    }
+    return php::call(fn, php::VarList{key, base}).toBool();
+}
 
 template <typename... Keys>
 static inline bool typephp_isset_dim(const php::Variant &base, const Keys &...keys) {
@@ -99,6 +127,16 @@ static inline bool typephp_fetch_dim(php::Variant &result, const php::Variant &b
 // Array::get owns the read value, unlike a mixed receiver's item() view.
 static inline php::Variant typephp_read_array_string(const php::Array &base, zend_string *key) {
     return {php::detail::findDim(Z_ARRVAL_P(base.unwrap_ptr()), key), php::Ctor::CopyRef};
+}
+
+// A value-consuming read needs neither a writable view nor a second copy.
+static zend_always_inline php::Variant typephp_copy_dim(php::Variant &base, const php::String &key) {
+    const auto *root = base.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(root) != IS_ARRAY)) {
+        return php::copyValue(base.item(key, false));
+    }
+    auto *value = php::detail::findDim(Z_ARRVAL_P(root), key);
+    return php::copyValue(value ? *value : *php::undef());
 }
 
 // Match Variant::item(key, false), including indirect and reference views.
@@ -165,4 +203,28 @@ static inline php::Int typephp_strlen_dim_or(zend_function *fn, php::Int fallbac
     return php::detail::convertDimOr(value, fallback_length, [fn](const php::Variant &v) {
         return php::call(fn, php::VarList{v}).toInt();
     }, base, keys...);
+}
+
+// Consume a coalesced integer directly. Non-integers and overloaded offsets
+// use the ordinary lookup and PHPX arithmetic, including conversions/errors.
+template <bool Subtract, typename... Keys>
+static inline php::Variant typephp_dim_arithmetic(php::Int fallback, php::Int amount,
+                                                  const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (value && (Z_TYPE_P(value) == IS_LONG || Z_TYPE_P(value) <= IS_NULL)) {
+        zval lhs, rhs, result;
+        ZVAL_LONG(&lhs, Z_TYPE_P(value) == IS_LONG ? Z_LVAL_P(value) : fallback);
+        ZVAL_LONG(&rhs, amount);
+        if constexpr (Subtract) {
+            fast_long_sub_function(&result, &lhs, &rhs);
+        } else {
+            fast_long_add_function(&result, &lhs, &rhs);
+        }
+        return php::Variant(&result, php::Ctor::Move);
+    }
+    php::Variant operand(value);
+    if (!value && !php::exists(base, {{php::ArrayDimFetch, php::Variant(keys)}...}, operand)) {
+        operand = fallback;
+    }
+    return Subtract ? operand - amount : operand + amount;
 }

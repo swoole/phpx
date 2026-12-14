@@ -1360,6 +1360,26 @@ PHPX_API void typephp_write_property_cached(const php::Variant &object,
                                             zend_class_entry *scope,
                                             php::PropertyCacheSlot &cache);
 
+// A native integer needs no indirect/reference resolution or owning
+// temporary. Let Zend enforce visibility, types, readonly and hooks.
+template <typename T, php::enable_if_integral_non_bool<T> = 0>
+static zend_always_inline void typephp_write_property_cached(const php::Variant &receiver, const php::String &member,
+                                                             T value, zend_class_entry *scope,
+                                                             php::PropertyCacheSlot &cache) {
+    php::detail::ValueCapture input{php::copyValue(value)};
+    auto *target = receiver.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(target) != IS_OBJECT || (scope && (scope->ce_flags & ZEND_ACC_TRAIT)))) {
+        typephp_write_property_cached(receiver, member, input.get(), scope, cache);
+        return;
+    }
+    auto *object = Z_OBJ_P(target);
+    {
+        php::FakeScopeGuard guard{scope};
+        object->handlers->write_property(object, member.str(), input.value.ptr(), cache.data());
+    }
+    php::throwErrorIfOccurred();
+}
+
 /**
  * Bind an object property to an existing PHP reference while preserving
  * declared-property type sources and runtime property-handler semantics.
@@ -1393,6 +1413,160 @@ PHPX_API php::Int typephp_read_integer_property(const php::Variant &object,
                                                 zend_class_entry *expected,
                                                 const php::String &name,
                                                 zend_class_entry *scope);
+
+// The VM supplies a dedicated three-pointer cache to has_property for a
+// constant name. Leave offset validation, magic methods and hooks to Zend.
+static inline bool typephp_has_property(const php::Variant &receiver, const php::String &name,
+                                        zend_class_entry *scope, php::PropertyCacheSlot &cache,
+                                        php::PropertyOperation op) {
+    const auto *value = receiver.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT)) {
+        return false;
+    }
+    auto *object = Z_OBJ_P(value);
+    php::FakeScopeGuard guard{scope};
+    const bool result = object->handlers->has_property(object, name.str(), op, cache.data());
+    php::throwErrorIfOccurred();
+    return result;
+}
+
+namespace typephp_detail {
+template <int Mode, typename Consume>
+static zend_never_inline auto readPropertySlow(zend_object *object, const php::String &name, zend_class_entry *scope,
+                                               void **cache, Consume consume) {
+    zval rv;
+    ZVAL_UNDEF(&rv);
+    zval *slot;
+    {
+        php::FakeScopeGuard guard{scope};
+        slot = object->handlers->read_property(object, name.str(), Mode, cache, &rv);
+    }
+    if (UNEXPECTED(EG(exception))) {
+        zval_ptr_dtor(&rv);
+        php::throwErrorIfOccurred();
+    }
+    if (UNEXPECTED(slot == &rv)) {
+        php::Variant owned(&rv, php::Ctor::Move);
+        return consume(owned.unwrap_ptr());
+    }
+    if (UNEXPECTED(!slot)) {
+        return consume(php::undef());
+    }
+    ZVAL_DEINDIRECT(slot);
+    ZVAL_DEREF(slot);
+    return consume(slot);
+}
+
+// BP_VAR_IS performs the complete ?? lookup, including __isset and __get.
+// Never retain a borrowed property address across assignment or conversion.
+template <int Mode, typename Consume>
+static zend_always_inline auto probeProperty(const php::Variant &receiver, const php::String &name,
+                                             zend_class_entry *scope, php::PropertyCacheSlot &cache, Consume consume) {
+    const auto *value = receiver.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT)) {
+        if constexpr (Mode == BP_VAR_R) {
+            auto result = typephp_read_property_scoped(receiver, name, scope, php::AttrMode::Get);
+            return consume(result.unwrap_ptr());
+        }
+        return consume(php::undef());
+    }
+    auto *object = Z_OBJ_P(value);
+    // As in FETCH_OBJ_R, the cache is local to one name, scope and
+    // operation. Only Zend's ordinary initialized slots can be borrowed.
+    const bool standard = object->handlers->read_property == zend_std_read_property
+        && !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY));
+    if (standard) {
+        if (object->ce == cache.data()[0]) {
+            const auto offset = reinterpret_cast<uintptr_t>(cache.data()[1]);
+            if (IS_VALID_PROPERTY_OFFSET(offset)) {
+                auto *property = OBJ_PROP(object, offset);
+                if (EXPECTED(!Z_ISUNDEF_P(property))) {
+                    ZVAL_DEREF(property);
+                    return consume(property);
+                }
+            }
+        }
+        // Dynamic offsets are only hints. As in FETCH_OBJ_R, validate the
+        // bounds and actual key against this object's current property table.
+        if (object->ce == zend_standard_class_def && object->ce == cache.data()[0]
+            && object->properties && !HT_IS_PACKED(object->properties)) {
+            const auto offset = reinterpret_cast<uintptr_t>(cache.data()[1]);
+            if (IS_DYNAMIC_PROPERTY_OFFSET(offset) && !IS_UNKNOWN_DYNAMIC_PROPERTY_OFFSET(offset)) {
+                const auto index = ZEND_DECODE_DYN_PROP_OFFSET(offset) / sizeof(Bucket);
+                if (index < object->properties->nNumUsed) {
+                    auto &bucket = object->properties->arData[index];
+                    if (bucket.key && zend_string_equals(bucket.key, name.str())
+                        && Z_TYPE(bucket.val) != IS_INDIRECT && !Z_ISUNDEF(bucket.val)) {
+                        auto *property = &bucket.val;
+                        ZVAL_DEREF(property);
+                        return consume(property);
+                    }
+                }
+            }
+        }
+    }
+    return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
+}
+} // namespace typephp_detail
+
+static zend_always_inline php::Variant typephp_copy_property(const php::Variant &receiver, const php::String &name,
+                                                            zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [](const zval *value) {
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return php::copyValue(Z_LVAL_P(value));
+        }
+        return php::copyValue(*value);
+    });
+}
+
+static inline php::Int typephp_property_strlen(zend_function *fn, const php::Variant &receiver, const php::String &name,
+                                               zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [fn](const zval *value) -> php::Int {
+        if (Z_TYPE_P(value) == IS_STRING) {
+            return static_cast<php::Int>(Z_STRLEN_P(value));
+        }
+        return php::call(fn, php::VarList{php::Variant(value)}).toInt();
+    });
+}
+
+static inline php::Int typephp_property_int(const php::Variant &receiver, const php::String &name,
+                                            zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [](const zval *value) -> php::Int {
+        return Z_TYPE_P(value) == IS_LONG ? Z_LVAL_P(value) : php::Variant(value).toInt();
+    });
+}
+
+static inline bool typephp_property_bool(const php::Variant &receiver, const php::String &name,
+                                         zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [](const zval *value) {
+        if (Z_TYPE_P(value) <= IS_TRUE) {
+            return Z_TYPE_P(value) == IS_TRUE;
+        }
+        return Z_TYPE_P(value) == IS_OBJECT ? php::Variant(value).toBool() : static_cast<bool>(zend_is_true(value));
+    });
+}
+
+static inline bool typephp_fetch_property(php::Variant &target, const php::Variant &receiver, const php::String &name,
+                                          zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_IS>(receiver, name, scope, cache, [&](const zval *value) {
+        if (Z_TYPE_P(value) <= IS_NULL) {
+            target = nullptr;
+            return false;
+        }
+        target = php::Variant(value);
+        return true;
+    });
+}
+
+static inline php::Int typephp_int_property_or(php::Int fallback, const php::Variant &receiver, const php::String &name,
+                                              zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_IS>(receiver, name, scope, cache, [fallback](const zval *value) -> php::Int {
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return Z_LVAL_P(value);
+        }
+        return Z_TYPE_P(value) <= IS_NULL ? fallback : php::Variant(value).toInt();
+    });
+}
 
 /**
  * Read a statically named property through its normal object handler while

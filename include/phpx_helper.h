@@ -32,6 +32,12 @@ extern "C" {
 
 namespace php {
 
+// Capture a borrowed Zend slot directly, resolving references and indirect
+// buckets exactly as copyValue(const Variant &) does.
+static zend_always_inline Variant copyValue(const zval &source) {
+    return Variant(&source, Ctor::Copy);
+}
+
 /**
  * Slow paths for declared parameter and return-type boundary failures.
  *
@@ -56,6 +62,10 @@ struct ConcatPart {
     size_t length;
     char digits[MAX_LENGTH_OF_LONG + 1];
 
+  protected:
+    ConcatPart() : bytes(nullptr), length(SIZE_MAX) {}
+
+  public:
     ConcatPart(const String *value) : bytes(value->data()), length(value->length()) {}
     template <typename T, enable_if_integral_non_bool<T> = 0>
     ConcatPart(T value) : bytes(nullptr) {
@@ -65,7 +75,56 @@ struct ConcatPart {
 
     const char *data() const { return bytes ? bytes : digits + sizeof(digits) - 1 - length; }
 };
+
+// A mixed local can be borrowed only when it already holds a string.
+// Signal a miss without converting anything or running user code.
+struct AppendPart : ConcatPart {
+    using ConcatPart::ConcatPart;
+    AppendPart(const Variant *value) {
+        const auto *slot = value->unwrap_ptr();
+        if (Z_TYPE_P(slot) == IS_STRING) {
+            bytes = Z_STRVAL_P(slot);
+            length = Z_STRLEN_P(slot);
+        }
+    }
+};
 } // namespace detail
+
+// All operands are pure local reads. A failed guard leaves the target
+// untouched so the caller can evaluate PHP's original concatenation.
+static zend_always_inline bool tryAppendParts(String &target, std::initializer_list<detail::AppendPart> parts) {
+    if (UNEXPECTED(Z_TYPE_P(target.ptr()) != IS_STRING)) {
+        return false;
+    }
+    auto *out = target.str();
+    if (UNEXPECTED((GC_FLAGS(out) & IS_STR_PERSISTENT) && !ZSTR_IS_INTERNED(out))) {
+        return false;
+    }
+    const size_t prefix = ZSTR_LEN(out);
+    size_t size = prefix;
+    for (const auto &part : parts) {
+        // extend may relocate out, invalidating a self-append operand.
+        if (UNEXPECTED(part.length > ZSTR_MAX_LEN - size || (part.length && part.bytes == ZSTR_VAL(out)))) {
+            return false;
+        }
+        size += part.length;
+    }
+    if (size == prefix) {
+        return true;
+    }
+    out = zend_string_extend(out, size, false);
+    ZVAL_STR(target.ptr(), out);
+    auto *position = ZSTR_VAL(out) + prefix;
+    for (const auto &part : parts) {
+        if (!part.length) {
+            continue;
+        }
+        memcpy(position, part.data(), part.length);
+        position += part.length;
+    }
+    *position = '\0';
+    return true;
+}
 
 static inline String concatParts(std::initializer_list<detail::ConcatPart> parts) {
     size_t total = 0;
