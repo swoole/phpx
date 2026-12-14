@@ -1,6 +1,8 @@
 #pragma once
 
 #include <typephp_array_probe.h>
+#include <std/array.h>
+#include <std/string.h>
 #include <memory>
 
 using TypePhpBuiltinResolver = zend_function *(*)();
@@ -13,6 +15,74 @@ static inline php::Int typephp_mixed_strlen(TypePhpBuiltinResolver resolve, cons
         return static_cast<php::Int>(Z_STRLEN_P(slot));
     }
     return php::call(resolve(), php::VarList{value}).toInt();
+}
+
+// Keep the original arity on the slow path. The compiler has proved that
+// optional length/limit operands are native integers without side effects.
+template <typename... Length>
+static inline php::String typephp_mixed_substr(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                              php::Int offset, Length... length) {
+    const auto *slot = source.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(slot) == IS_STRING)) {
+        return php::fn::substr(php::String(Z_STR_P(slot)), offset, length...);
+    }
+    return php::call(resolve(), php::VarList{source, offset, length...}).toString();
+}
+
+template <typename... Limit>
+static inline php::Array typephp_mixed_explode(TypePhpBuiltinResolver resolve, const php::String &delimiter,
+                                              const php::Variant &source, Limit... limit) {
+    const auto *slot = source.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(slot) == IS_STRING)) {
+        return php::fn::explode(delimiter, php::String(Z_STR_P(slot)), limit...);
+    }
+    return php::callArray(resolve(), php::VarList{delimiter, source, limit...});
+}
+
+template <typename... Limit>
+static inline php::Variant typephp_mixed_explode_item(TypePhpBuiltinResolver resolve, const php::String &delimiter,
+                                                     const php::Variant &source, const php::Int &index, Limit... limit) {
+    const auto *slot = source.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(slot) == IS_STRING)) {
+        return php::fn::explodeItem(delimiter, php::String(Z_STR_P(slot)), index, limit...);
+    }
+    auto tokens = php::callArray(resolve(), php::VarList{delimiter, source, limit...});
+    return php::copyValue(tokens.item(index, false));
+}
+
+// The glue is a literal. Capture the array by value so element conversions
+// can reassign the source without invalidating php_implode's iterator.
+static inline php::String typephp_mixed_implode(TypePhpBuiltinResolver resolve, const php::String &glue,
+                                               php::Variant pieces) {
+    if (UNEXPECTED(!pieces.isArray())) {
+        return php::call(resolve(), php::VarList{glue, pieces}).toString();
+    }
+    php::String result;
+    php_implode(glue.str(), pieces.array(), result.ptr());
+    pieces.unset();
+    php::throwErrorIfOccurred();
+    return result;
+}
+
+static inline php::Array typephp_mixed_array_keys(TypePhpBuiltinResolver resolve, const php::Variant &input) {
+    if (EXPECTED(input.isArray())) {
+        return php::fn::array_keys(php::Array(input.unwrap_ptr()));
+    }
+    return php::callArray(resolve(), php::VarList{input});
+}
+
+static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve, const php::String &search,
+                                                const php::String &replacement, const php::Variant &subject) {
+    const auto *slot = subject.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
+        // Array subjects return arrays and retain their keys.
+        return php::call(resolve(), php::VarList{search, replacement, subject});
+    }
+    if (search.empty()) {
+        return php::copyValue(*slot);
+    }
+    return php::String(php_str_to_str(Z_STRVAL_P(slot), Z_STRLEN_P(slot), search.data(), search.length(),
+                                      replacement.data(), replacement.length()), php::Ctor::Move);
 }
 
 enum class TypePhpStringTransform { Trim, Lower, Upper };

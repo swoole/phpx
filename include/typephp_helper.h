@@ -1624,6 +1624,16 @@ static inline bool typephp_fetch_property(php::Variant &target, const php::Varia
     });
 }
 
+// A literal fallback is safe to evaluate eagerly. Preserve all non-null
+// types and take the value before an array append can invalidate the slot.
+static zend_always_inline php::Variant typephp_field_or(const php::String &fallback, const php::Variant &receiver,
+                                                          const php::String &name, zend_class_entry *scope,
+                                                          php::PropertyCacheSlot &cache) {
+    return typephp_detail::probeProperty<BP_VAR_IS>(receiver, name, scope, cache, [&](const zval *value) {
+        return Z_TYPE_P(value) <= IS_NULL ? php::copyValue(fallback) : php::copyValue(*value);
+    });
+}
+
 static inline php::Int typephp_int_property_or(php::Int fallback, const php::Variant &receiver, const php::String &name,
                                               zend_class_entry *scope, php::PropertyCacheSlot &cache) {
     return typephp_detail::probeProperty<BP_VAR_IS>(receiver, name, scope, cache, [fallback](const zval *value) -> php::Int {
