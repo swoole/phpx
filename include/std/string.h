@@ -11,6 +11,12 @@
 #include "phpx.h"
 #include <optional>
 
+namespace php::detail {
+// The caller validates a non-empty needle and an expanding replacement respectively.
+PHPX_API Int countSubstring(const zend_string *source, const String &needle);
+PHPX_API String expandByte(zend_string *source, char byte, const String &replacement);
+} // namespace php::detail
+
 namespace php::fn {
 
 // ========================

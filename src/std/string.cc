@@ -7,12 +7,100 @@
 */
 
 #include "std/string.h"
+#include <algorithm>
 #include <vector>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 extern "C" {
 // php_explode_negative_limit is PHPAPI in string.c but not declared in php_string.h
 PHPAPI void php_explode_negative_limit(const zend_string *delim, zend_string *str, zval *return_value, zend_long limit);
 }
+
+namespace php::detail {
+
+static inline size_t countByte(const char *cursor, const char *end, char byte) {
+    size_t count = 0;
+    // Consume only complete vectors. Widen each block before accumulating so
+    // long runs of the same byte cannot overflow an eight-bit lane.
+#if defined(__SSE2__) || defined(_M_X64)
+    if (end - cursor >= 16) {
+        const auto needle = _mm_set1_epi8(byte);
+        const auto zero = _mm_setzero_si128();
+        auto sums = zero;
+        do {
+            const auto chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(cursor));
+            const auto matches = _mm_sub_epi8(zero, _mm_cmpeq_epi8(chunk, needle));
+            sums = _mm_add_epi64(sums, _mm_sad_epu8(matches, zero));
+            cursor += 16;
+        } while (end - cursor >= 16);
+        uint64_t lanes[2];
+        memcpy(lanes, &sums, sizeof(lanes));
+        count = static_cast<size_t>(lanes[0] + lanes[1]);
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const auto needle = vdupq_n_u8(static_cast<uint8_t>(byte));
+    while (end - cursor >= 16) {
+        const auto chunk = vld1q_u8(reinterpret_cast<const uint8_t *>(cursor));
+        count += vaddvq_u8(vshrq_n_u8(vceqq_u8(chunk, needle), 7));
+        cursor += 16;
+    }
+#endif
+    return count + std::count(cursor, end, byte);
+}
+
+Int countSubstring(const zend_string *source, const String &needle) {
+    const auto *pattern = needle.str();
+    const auto length = ZSTR_LEN(pattern);
+    const auto *data = ZSTR_VAL(pattern);
+    ZEND_ASSERT(length != 0);
+    const char *cursor = ZSTR_VAL(source);
+    const char *end = cursor + ZSTR_LEN(source);
+    if (length == 1) {
+        return static_cast<Int>(countByte(cursor, end, *data));
+    }
+    const auto countMatches = [&](size_t width) {
+        Int count = 0;
+        while (const char *match = php_memnstr(cursor, data, width, end)) {
+            ++count;
+            cursor = match + width;
+        }
+        return count;
+    };
+    // php_memnstr checks the first and last bytes separately. A known pair
+    // has no interior, so the compiler can remove memcmp from the loop.
+    return length == 2 ? countMatches(2) : countMatches(length);
+}
+
+String expandByte(zend_string *source, char byte, const String &replacement) {
+    ZEND_ASSERT(replacement.length() > 1);
+    // Expansion needs the exact size. Reuse the byte count instead of
+    // doing two passes of substring searches in php_str_to_str().
+    const char *cursor = ZSTR_VAL(source);
+    const char *end = cursor + ZSTR_LEN(source);
+    size_t matches = countByte(cursor, end, byte);
+    if (!matches) {
+        return String(source);
+    }
+    auto *result = zend_string_safe_alloc(matches, replacement.length() - 1, ZSTR_LEN(source), false);
+    char *out = ZSTR_VAL(result);
+    do {
+        const char *hit = static_cast<const char *>(memchr(cursor, byte, end - cursor));
+        memcpy(out, cursor, hit - cursor);
+        out += hit - cursor;
+        memcpy(out, replacement.data(), replacement.length());
+        out += replacement.length();
+        cursor = hit + 1;
+    } while (--matches);
+    memcpy(out, cursor, end - cursor);
+    ZSTR_VAL(result)[ZSTR_LEN(result)] = '\0';
+    return String(result, Ctor::Move);
+}
+
+} // namespace php::detail
 
 namespace php::fn {
 

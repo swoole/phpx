@@ -1601,6 +1601,16 @@ static zend_always_inline typephp_detail::FieldString typephp_property_string(
     return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, typephp_detail::fieldString);
 }
 
+template <auto Search, typename... Option>
+static inline php::Variant typephp_search_property(TypePhpBuiltinResolver resolve, const php::Variant &receiver,
+                                                 const php::String &name, zend_class_entry *scope,
+                                                 php::PropertyCacheSlot &cache, const php::String &needle,
+                                                 Option... option) {
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [&](const zval *value) {
+        return typephp_mixed_search<Search>(resolve, value, needle, option...);
+    });
+}
+
 template <TypePhpStringTransform Op>
 static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolve, const php::Variant &receiver,
                                                   const php::String &name, zend_class_entry *scope,

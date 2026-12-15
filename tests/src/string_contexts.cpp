@@ -70,6 +70,27 @@ TEST(string_contexts, slice_replace_matches_php_for_empty_binary_and_overlapping
     }
 }
 
+TEST(string_contexts, byte_counts_and_expansion_match_php_across_block_boundaries) {
+    std::string bytes;
+    for (int i = 0; i < 256; ++i) {
+        bytes.push_back(static_cast<char>(i));
+    }
+    const String replacement(std::string("x\0y", 3));
+    for (int length : {0, 1, 15, 16, 17, 31, 32, 33, 255, 256, 257, 4097}) {
+        const auto text = bytes.substr(0, length) + std::string(length, '\xff');
+        String source(text);
+        for (int i = 0; i < 256; ++i) {
+            const char byte = static_cast<char>(i);
+            const String needle(std::string(1, byte));
+            EXPECT_EQ(php::detail::countSubstring(source.str(), needle),
+                      call("substr_count", {source, needle}).toInt());
+            EXPECT_EQ(php::detail::expandByte(source.str(), byte, replacement).toStdString(),
+                      call("str_replace", {needle, replacement, source}).toStdString());
+        }
+        EXPECT_EQ(source.toStdString(), text);
+    }
+}
+
 TEST(string_contexts, key_join_preserves_integer_string_order_holes_and_input) {
     const std::vector<const char *> sources{"return [];",
                                             "return [1,2,3];",

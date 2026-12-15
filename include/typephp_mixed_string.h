@@ -167,6 +167,36 @@ static inline bool typephp_mixed_array_is_list(TypePhpBuiltinResolver resolve, c
     return php::call(resolve(), php::VarList{input}).toBool();
 }
 
+// Keep omitted arguments omitted on the Zend path. The PHPX search functions
+// all have a third parameter with a zero (or false) default.
+template <auto Search, typename... Option>
+static inline php::Variant typephp_mixed_search(TypePhpBuiltinResolver resolve, const zval *slot,
+                                              const php::String &needle, Option... option) {
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
+        return php::call(resolve(), php::VarList{php::copyValue(*slot), needle, option...});
+    }
+    if constexpr (sizeof...(Option) == 0) {
+        return Search(php::String(Z_STR_P(slot)), needle, 0);
+    } else {
+        return Search(php::String(Z_STR_P(slot)), needle, option...);
+    }
+}
+
+template <auto Search, typename... Option>
+static inline php::Variant typephp_mixed_search(TypePhpBuiltinResolver resolve, const php::Variant &input,
+                                              const php::String &needle, Option... option) {
+    return typephp_mixed_search<Search>(resolve, input.unwrap_ptr(), needle, option...);
+}
+
+static inline php::Int typephp_substr_count(TypePhpBuiltinResolver resolve, const php::Variant &input,
+                                            const php::String &needle) {
+    const auto *slot = input.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING || needle.empty())) {
+        return php::call(resolve(), php::VarList{input, needle}).toInt();
+    }
+    return php::detail::countSubstring(Z_STR_P(slot), needle);
+}
+
 static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve, const php::String &search,
                                                 const php::String &replacement, const php::Variant &subject) {
     const auto *slot = subject.unwrap_ptr();
@@ -176,6 +206,9 @@ static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve,
     }
     if (search.empty()) {
         return php::copyValue(*slot);
+    }
+    if (search.length() == 1 && replacement.length() > 1) {
+        return php::detail::expandByte(Z_STR_P(slot), *search.data(), replacement);
     }
     return php::String(php_str_to_str(Z_STRVAL_P(slot), Z_STRLEN_P(slot), search.data(), search.length(),
                                       replacement.data(), replacement.length()), php::Ctor::Move);
