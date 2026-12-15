@@ -138,6 +138,9 @@ extern "C" int typephp_runtime_start_with_entry(typephp_module_getter get_module
                 zend_error(E_ERROR, "Failed to initialize request for module [%s]", typephp_runtime_module->name);
             }
             if (entrypoint) {
+                // Like the CLI SAPI, attribute application diagnostics to
+                // the active PHP function once request startup has finished.
+                PG(during_request_startup) = 0;
                 entrypoint();
             }
         } catch (zend_object *e) {
