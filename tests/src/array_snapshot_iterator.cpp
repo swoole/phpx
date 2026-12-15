@@ -131,3 +131,48 @@ TEST(array_snapshot_iterator, mixed_cursor_pins_objects_and_preserves_iteration_
         EXPECT_FALSE(iterator.nextPackedValue(value));
     }
 }
+
+TEST(array_snapshot_iterator, split_key_binding_reads_the_value_after_conversion) {
+    auto check = [](auto &cursor) {
+        Var key, value;
+        ASSERT_TRUE(cursor.nextKey(key));
+        EXPECT_EQ(key.toInt(), 3);
+        eval("$GLOBALS['split_slot'] = 20;");
+        cursor.assignCurrentValue(value);
+        EXPECT_EQ(value.toInt(), 20);
+        value = 30;
+        EXPECT_EQ(eval("return $GLOBALS['split_slot'];").toInt(), 20);
+        ASSERT_TRUE(cursor.nextKey(key));
+        EXPECT_EQ(key.toStdString(), "last");
+        cursor.assignCurrentValue(value);
+        EXPECT_EQ(value.toInt(), 40);
+        EXPECT_FALSE(cursor.nextKey(key));
+    };
+    Var source = eval("$GLOBALS['split_slot']=10;return [3=>&$GLOBALS['split_slot'],'last'=>40];");
+    ArraySnapshotIterator array(source);
+    check(array);
+    eval("$GLOBALS['split_slot']=10;");
+    auto mixed = ForeachIterator::byValue(source);
+    check(mixed);
+    eval("unset($GLOBALS['split_slot']);");
+}
+
+TEST(array_snapshot_iterator, mixed_cursor_accepts_temporary_views_and_owned_arrays) {
+    Var owner = eval("return [[1, 2]];");
+    auto view = ForeachIterator::byValue(owner.item(0, false));
+    owner.unset();
+    Var value;
+    ASSERT_TRUE(view.nextPackedValue(value));
+    EXPECT_EQ(value.toInt(), 1);
+    ASSERT_TRUE(view.nextPackedValue(value));
+    EXPECT_EQ(value.toInt(), 2);
+    EXPECT_FALSE(view.nextPackedValue(value));
+
+    auto owned = ForeachIterator::byValue(eval("return ['x' => 3];"));
+    Var key;
+    ASSERT_TRUE(owned.nextKey(key));
+    EXPECT_EQ(key.toStdString(), "x");
+    owned.assignCurrentValue(value);
+    EXPECT_EQ(value.toInt(), 3);
+    EXPECT_FALSE(owned.nextKey(key));
+}

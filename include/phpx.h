@@ -1023,6 +1023,10 @@ using enable_if_arithmetic_non_bool = std::enable_if_t<is_arithmetic_non_bool_v<
 
 namespace detail {
 
+// T& with this constraint leaves rvalue moves and derived wrappers alone.
+template <typename T>
+using enable_if_variant = std::enable_if_t<std::is_same_v<std::remove_const_t<T>, Variant>, int>;
+
 // Shared by ordinary Variant assignment and iterator assignment. References
 // and indirect writable views retain their specialized assignment semantics.
 // target must be the raw wrapper slot (ptr()), not the resolved direct_ptr().
@@ -2007,6 +2011,14 @@ class String : public Variant {
         checkString();
     }
     String(const Variant &v) : String(v.const_ptr()) {}
+    template <typename T, detail::enable_if_variant<T> = 0>
+    String &operator=(T &source) {
+        const zval *value = source.const_ptr();
+        if (EXPECTED(Z_TYPE_P(value) == IS_STRING) && detail::tryAssignPlainValue(ptr(), value)) {
+            return *this;
+        }
+        return *this = String(source);
+    }
     template <typename T, enable_if_integral_non_bool<T> = 0>
     explicit String(T v) {
         copyFrom(static_cast<Int>(v));
@@ -2377,6 +2389,14 @@ class Array : public Variant {
         checkArray();
     }
     Array(const Variant &v) : Array(v.const_ptr()) {}
+    template <typename T, detail::enable_if_variant<T> = 0>
+    Array &operator=(T &source) {
+        const zval *value = source.const_ptr();
+        if (EXPECTED(Z_TYPE_P(value) == IS_ARRAY) && detail::tryAssignPlainValue(ptr(), value)) {
+            return *this;
+        }
+        return *this = Array(source);
+    }
     Array(Variant &&v)
         : Variant(v.const_ptr(), Z_TYPE_P(v.ptr()) == IS_ARRAY ? Ctor::Move : Ctor::Copy) {
         // Consume only an ordinary owned array. References and indirect views
@@ -3040,6 +3060,15 @@ static inline Variant copyValue(T source) {
 }
 
 namespace detail {
+// nextKey() can be followed by a conversion that reenters PHP. Only
+// consume the current slot after that conversion has completed.
+template <typename Cursor>
+static zend_always_inline void assignCurrentValue(const Cursor &cursor, const zval *slot, Variant &target) {
+    if (UNEXPECTED(!slot || Z_TYPE_P(slot) >= IS_REFERENCE) || !tryAssignPlainValue(target.ptr(), slot)) {
+        target = cursor.value();
+    }
+}
+
 // Both cursors pin the array. On a hole or reference, retry the same
 // position using the cursor's general assignment and dereference rules.
 template <typename Cursor>
@@ -3104,11 +3133,15 @@ class ForeachIterator {
     bool nextObject();
     bool isPropertyVisible(const Bucket *bucket, const zval *value) const;
     void assignCurrentKey(Variant &target) const;
-    void assignCurrentValue(Variant &target) const;
 
-    struct SnapshotTag {};
-    ForeachIterator(SnapshotTag, const zval *array) : mode_(Mode::ArraySnapshot) {
-        ZVAL_COPY(array_.ptr(), array);
+    void initObject();
+
+    struct OwnedArrayTag {};
+    struct OwnedObjectTag {};
+    ForeachIterator(OwnedArrayTag, Variant &&array) : array_(std::move(array)), mode_(Mode::ArraySnapshot) {}
+    ForeachIterator(OwnedObjectTag, Variant &&object, zend_class_entry *scope)
+        : iterable_(std::move(object)), scope_(scope) {
+        initObject();
     }
 
   public:
@@ -3122,10 +3155,14 @@ class ForeachIterator {
 
     // A mixed local can hold a reference. Pin its current value, even
     // if an iterator callback later rebinds the source.
-    static ForeachIterator byValue(const Variant &iterable, zend_class_entry *scope = nullptr) {
-        const zval *source = iterable.unwrap_ptr();
-        if (EXPECTED(Z_TYPE_P(source) == IS_ARRAY)) {
-            return ForeachIterator(SnapshotTag{}, source);
+    static ForeachIterator byValue(Variant iterable, zend_class_entry *scope = nullptr) {
+        // Only owned values can be moved. References and indirect views
+        // still need the general constructor to acquire the current value.
+        if (EXPECTED(Z_TYPE_P(iterable.const_ptr()) == IS_ARRAY)) {
+            return ForeachIterator(OwnedArrayTag{}, std::move(iterable));
+        }
+        if (Z_TYPE_P(iterable.const_ptr()) == IS_OBJECT) {
+            return ForeachIterator(OwnedObjectTag{}, std::move(iterable), scope);
         }
         return ForeachIterator(iterable, false, scope);
     }
@@ -3138,6 +3175,11 @@ class ForeachIterator {
         }
         key_ready_ = false;
         return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target);
+    }
+    // Allow a typed key write to finish before dereferencing the current value.
+    bool nextKey(Variant &key);
+    void assignCurrentValue(Variant &target) const {
+        detail::assignCurrentValue(*this, value_, target);
     }
     bool nextKeyValue(Variant &key, Variant &value);
     Variant key();
@@ -3166,6 +3208,10 @@ class ArraySnapshotIterator {
             return nextValue(target);
         }
         return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target);
+    }
+    bool nextKey(Variant &key);
+    void assignCurrentValue(Variant &target) const {
+        detail::assignCurrentValue(*this, value_, target);
     }
     bool nextKeyValue(Variant &key, Variant &value);
     Variant key();

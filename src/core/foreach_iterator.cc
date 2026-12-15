@@ -86,6 +86,18 @@ static zend_always_inline void assignHashKey(Variant &target,
     target = std::move(property_name_value);
 }
 
+static zend_always_inline bool advanceArrayKey(zend_array *array,
+                                              zend_ulong &position,
+                                              zend_ulong &current_position,
+                                              zval *&current_value,
+                                              Variant &key) {
+    if (!advanceArraySnapshot(array, position, current_position, current_value)) {
+        return false;
+    }
+    assignHashKey(key, array, current_position, false);
+    return true;
+}
+
 }  // namespace
 
 ForeachIterator::ForeachIterator(const Variant &iterable, bool by_ref, zend_class_entry *scope)
@@ -124,6 +136,10 @@ ForeachIterator::ForeachIterator(const Variant &iterable, bool by_ref, zend_clas
 
     // The cursor owns the object even if a callback replaces the source.
     ZVAL_COPY(iterable_.ptr(), iterable.unwrap_ptr());
+    initObject();
+}
+
+void ForeachIterator::initObject() {
     zend_object *object = Z_OBJ_P(iterable_.unwrap_ptr());
     zend_class_entry *ce = object->ce;
     if (ce->get_iterator) {
@@ -336,10 +352,6 @@ void ForeachIterator::assignCurrentKey(Variant &target) const {
     target = nullptr;
 }
 
-void ForeachIterator::assignCurrentValue(Variant &target) const {
-    assignForeachValue(target, value_);
-}
-
 bool ForeachIterator::nextValue(Variant &value) {
     if (mode_ == Mode::ArraySnapshot) {
         key_ready_ = false;
@@ -358,13 +370,25 @@ bool ForeachIterator::nextValue(Variant &value) {
     return true;
 }
 
+bool ForeachIterator::nextKey(Variant &key) {
+    if (mode_ == Mode::ArraySnapshot) {
+        key_ready_ = false;
+        return advanceArrayKey(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, key);
+    }
+    if (!next()) {
+        return false;
+    }
+    // Keep a user iterator's key alive across the subsequent conversion.
+    key = this->key();
+    return true;
+}
+
 bool ForeachIterator::nextKeyValue(Variant &key, Variant &value) {
     if (mode_ == Mode::ArraySnapshot) {
         key_ready_ = false;
-        if (!advanceArraySnapshot(Z_ARRVAL_P(array_.direct_ptr()), position_, current_position_, value_)) {
+        if (!advanceArrayKey(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, key)) {
             return false;
         }
-        assignHashKey(key, Z_ARRVAL_P(array_.direct_ptr()), current_position_, false);
     } else {
         if (!next()) {
             return false;
@@ -447,10 +471,13 @@ bool ArraySnapshotIterator::nextValue(Variant &value) {
     assignForeachValue(value, value_);
     return true;
 }
+bool ArraySnapshotIterator::nextKey(Variant &key) {
+    if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->nextKey(key); }
+    return advanceArrayKey(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, key);
+}
 bool ArraySnapshotIterator::nextKeyValue(Variant &key, Variant &value) {
     if (UNEXPECTED(fallback_ != nullptr)) { return fallback_->nextKeyValue(key, value); }
-    if (!advanceArraySnapshot(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_)) { return false; }
-    assignHashKey(key, Z_ARRVAL_P(array_.ptr()), current_position_, false);
+    if (!advanceArrayKey(Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, key)) { return false; }
     // Preserve the existing general cursor's reentrant assignment order.
     assignForeachValue(value, value_);
     return true;

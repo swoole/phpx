@@ -134,3 +134,22 @@ TEST(array_assignment, empty_containers_replace_previous_array) {
     check(values);
     check(std::tuple<>{});
 }
+
+TEST(array_assignment, variant_lvalue_owns_the_array_before_releasing_the_destination) {
+    const Variant source = eval("return [42];");
+    checkAssignmentAfterDestructorException([&](Array &target) { target = source; }, 0);
+    Array target;
+    target = source;
+    target.set(0, 13);
+    EXPECT_EQ(source.offsetGet(0).toInt(), 42);
+    EXPECT_EQ(target.get(0).toInt(), 13);
+
+    Variant empty(nullptr);
+    target = empty;
+    EXPECT_TRUE(target.empty());
+
+    Variant owned = eval("return [9];");
+    target = std::move(owned);
+    EXPECT_TRUE(owned.isUndef());
+    EXPECT_EQ(target.get(0).toInt(), 9);
+}

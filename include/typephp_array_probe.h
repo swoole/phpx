@@ -179,6 +179,21 @@ static inline php::Variant typephp_read_dim(php::Variant &base, const Key &key) 
     return php::Variant(value, php::zval_wrap(value));
 }
 
+// A discarded assignment result needs an owned value, never a writable
+// view of the bucket. Acquire it before releasing the previous destination.
+template <typename Key>
+static zend_always_inline void typephp_read_dim_into(php::Variant &target, php::Variant &base, const Key &key) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
+    if (UNEXPECTED(!value || Z_ISUNDEF_P(value) || Z_TYPE_P(target.ptr()) >= IS_REFERENCE)) {
+        target = typephp_read_dim(base, key);
+        return;
+    }
+    if constexpr (php::is_integral_non_bool_v<Key>) {
+        php::throwErrorIfOccurred();
+    }
+    php::detail::tryAssignPlainValue(target.ptr(), value);
+}
+
 // Only native scalar cases consume a borrowed bucket. Keep an owned
 // snapshot for conversions which may run PHP and invalidate the table.
 namespace php::detail {

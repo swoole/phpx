@@ -322,3 +322,25 @@ TEST(string, assign) {
     s = false;
     ASSERT_STREQ(s.toCString(), "");
 }
+
+TEST(string, variant_lvalue_preserves_conversion_and_writable_views) {
+    Variant source("text");
+    String target;
+    target = source;
+    target.append("!");
+    EXPECT_EQ(source.toStdString(), "text");
+    EXPECT_EQ(target.toStdString(), "text!");
+
+    String view(target.ptr(), Ctor::Indirect);
+    view = source;
+    EXPECT_TRUE(view.isIndirect());
+    EXPECT_EQ(target.toStdString(), "text");
+
+    const Variant number(123);
+    target = number;
+    EXPECT_EQ(target.toStdString(), "123");
+    Variant other(source.ptr(), Ctor::Indirect);
+    target = other;
+    source = "replaced";
+    EXPECT_EQ(target.toStdString(), "text");
+}
