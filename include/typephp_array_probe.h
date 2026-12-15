@@ -1,6 +1,8 @@
 #pragma once
 
 #include <phpx_helper.h>
+#include <std/array.h>
+#include <algorithm>
 
 namespace php::detail {
 
@@ -73,6 +75,79 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
 }
 
 } // namespace php::detail
+
+// Aggregate initialization sequences the reads. Temporary field snapshots
+// remain alive until the call returns, while pure locals need no copy.
+struct TypePhpMergeOperands {
+    const php::Variant &left;
+    const php::Variant &right;
+};
+
+template <typename Resolve>
+static inline php::Array typephp_array_merge(Resolve resolve, TypePhpMergeOperands args) {
+    const auto *left = args.left.unwrap_ptr();
+    const auto *right = args.right.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(left) == IS_ARRAY && Z_TYPE_P(right) == IS_ARRAY)) {
+        return php::fn::detail::mergeArrayPair(left, right);
+    }
+    return php::callArray(resolve(), php::VarList{args.left, args.right});
+}
+
+namespace typephp_detail {
+
+// Dense input, numeric keys discarded. As in ext/standard/array.c, unwrap a
+// reference owned only by its slot, but retain references shared with callers.
+template <bool Reverse>
+static inline php::Array copyPackedRange(zend_array *source, uint32_t start, uint32_t length) {
+    if (!length) {
+        return php::Array::emptyValue();
+    }
+    auto *result = zend_new_array(length);
+    zend_hash_real_init_packed(result);
+    ZEND_HASH_FILL_PACKED(result) {
+        for (uint32_t i = 0; i < length; ++i) {
+            auto *entry = &source->arPacked[start + (Reverse ? length - 1 - i : i)];
+            auto *copy = php::fn::detail::copyArrayEntry(entry);
+            ZEND_HASH_FILL_ADD(copy);
+        }
+    } ZEND_HASH_FILL_END();
+    return php::Array::adoptArray(result);
+}
+
+static inline zend_array *denseList(const php::Variant &value) {
+    const auto *slot = value.unwrap_ptr();
+    if (Z_TYPE_P(slot) != IS_ARRAY) {
+        return nullptr;
+    }
+    auto *table = Z_ARRVAL_P(slot);
+    return (HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table)) || !zend_hash_num_elements(table) ? table : nullptr;
+}
+} // namespace typephp_detail
+
+template <typename Resolve>
+static inline php::Array typephp_array_reverse(Resolve resolve, const php::Variant &input) {
+    if (auto *table = typephp_detail::denseList(input)) {
+        return typephp_detail::copyPackedRange<true>(table, 0, zend_hash_num_elements(table));
+    }
+    return php::callArray(resolve(), php::VarList{input});
+}
+
+template <typename Resolve, typename... Length>
+static inline php::Array typephp_array_slice(Resolve resolve, const php::Variant &input, php::Int offset, Length... limit) {
+    if (auto *table = typephp_detail::denseList(input)) {
+        const php::Int size = zend_hash_num_elements(table);
+        // Clamp before adding, including PHP_INT_MIN and PHP_INT_MAX.
+        const auto start = offset < 0 ? std::max<php::Int>(0, size + offset) : std::min(offset, size);
+        const auto remaining = size - start;
+        php::Int length = remaining;
+        if constexpr (sizeof...(Length) == 1) {
+            length = php::Int{limit...};
+            length = length < 0 ? std::max<php::Int>(0, remaining + length) : std::min(length, remaining);
+        }
+        return typephp_detail::copyPackedRange<false>(table, static_cast<uint32_t>(start), static_cast<uint32_t>(length));
+    }
+    return php::callArray(resolve(), php::VarList{input, offset, limit...});
+}
 
 // A null bucket value still counts. Let Zend handle conversions and
 // diagnostics for every key other than an integer or a string.

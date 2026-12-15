@@ -327,18 +327,52 @@ Array array_merge(const Array &array) {
 }
 
 Array array_merge(const Array &array, const Array &other) {
-    // PHP's two-argument empty-array shortcut preserves the next insertion index.
-    if (array.empty() && array_merge_can_copy_empty_pair(other.array())) {
-        return Array(other);
+    return detail::mergeArrayPair(array.unwrap_ptr(), other.unwrap_ptr());
+}
+
+Array detail::mergeArrayPair(const zval *left, const zval *right) {
+    auto *first = Z_ARRVAL_P(left);
+    auto *second = Z_ARRVAL_P(right);
+    // The two-argument empty shortcut also preserves the next insertion index.
+    if (!zend_hash_num_elements(first) && array_merge_can_copy_empty_pair(second)) {
+        return Array(right);
     }
-    if (other.empty() && array_merge_can_copy_empty_pair(array.array())) {
-        return Array(array);
+    if (!zend_hash_num_elements(second) && array_merge_can_copy_empty_pair(first)) {
+        return Array(left);
     }
 
-    Array result = array_merge(array);
-    SEPARATE_ARRAY(result.ptr());
-    php_array_merge(result.array(), other.array());
-    return result;
+    const auto count = static_cast<uint64_t>(zend_hash_num_elements(first)) + zend_hash_num_elements(second);
+    if (UNEXPECTED(count >= HT_MAX_SIZE)) {
+        // The element limit and its diagnostic depend on the PHP version.
+        return callArray(getFunction(String("array_merge")), VarList{Array(left), Array(right)});
+    }
+
+    // As in php_array_merge_wrapper, the first input has unique keys. Reserve
+    // the total size once and only do collision checks for the second input.
+    auto *dest = zend_new_array(static_cast<uint32_t>(count));
+    zval *entry;
+    if (HT_IS_PACKED(first)) {
+        zend_hash_real_init_packed(dest);
+        ZEND_HASH_FILL_PACKED(dest) {
+            ZEND_HASH_PACKED_FOREACH_VAL(first, entry) {
+                auto *copy = detail::copyArrayEntry(entry);
+                ZEND_HASH_FILL_ADD(copy);
+            } ZEND_HASH_FOREACH_END();
+        } ZEND_HASH_FILL_END();
+    } else {
+        zend_hash_real_init_mixed(dest);
+        zend_string *key;
+        ZEND_HASH_MAP_FOREACH_STR_KEY_VAL(first, key, entry) {
+            auto *copy = detail::copyArrayEntry(entry);
+            if (key) {
+                _zend_hash_append(dest, key, copy);
+            } else {
+                zend_hash_next_index_insert_new(dest, copy);
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    php_array_merge(dest, second);
+    return Array::adoptArray(dest);
 }
 
 // ========================

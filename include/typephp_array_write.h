@@ -50,6 +50,20 @@ static zend_always_inline zval *lookupWritableDim(HashTable *table, const zval *
     return slot;
 }
 
+// An exclusive packed array with spare capacity needs no lookup or resize.
+// Keep Zend's insertion path for holes, iterators and non-default cursors.
+static zend_always_inline bool tryAppendPacked(zend_array *table, zval *value) {
+    if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || table->nNumUsed != table->nNextFreeElement
+        || table->nNumUsed >= table->nTableSize || HT_HAS_ITERATORS(table) || table->nInternalPointer != 0) {
+        return false;
+    }
+    ZEND_HASH_FILL_PACKED(table) {
+        ZEND_HASH_FILL_ADD(value);
+    } ZEND_HASH_FILL_END();
+    ZVAL_UNDEF(value);
+    return true;
+}
+
 template <bool ExactString>
 static zend_always_inline void assignDim(Variant &base, const Variant &key, Variant &value) {
     auto *root = base.unwrap_ptr();
@@ -74,13 +88,8 @@ static zend_always_inline void assignDim(Variant &base, const Variant &key, Vari
         // A packed table can accept its next explicit integer key with
         // one insertion. Holes, negative keys and overflow use normal lookup.
         auto *offset = key.const_ptr();
-        if (Z_TYPE_P(offset) == IS_LONG && HT_IS_PACKED(table)
-            && Z_LVAL_P(offset) == table->nNumUsed && Z_LVAL_P(offset) == table->nNextFreeElement
-            && table->nNumUsed < table->nTableSize && !HT_HAS_ITERATORS(table) && table->nInternalPointer == 0) {
-            ZEND_HASH_FILL_PACKED(table) {
-                ZEND_HASH_FILL_ADD(value.ptr());
-            } ZEND_HASH_FILL_END();
-            ZVAL_UNDEF(value.ptr());
+        if (Z_TYPE_P(offset) == IS_LONG && Z_LVAL_P(offset) == table->nNumUsed
+            && tryAppendPacked(table, value.ptr())) {
             return;
         }
         slot = lookupWritableDim(table, offset);
@@ -129,6 +138,22 @@ static zend_always_inline void typephp_append_dim(php::Variant &base, php::Varia
     }
     php::detail::appendArrayValue(target, rhs.ptr());
     ZVAL_UNDEF(rhs.ptr());
+}
+
+// Only owned array results reach this path. Keep the value alive across
+// COW separation and transfer ownership only after successful insertion.
+static zend_always_inline void typephp_append_owned_array(php::Array &base, php::Array value) {
+    auto *target = base.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(target) != IS_ARRAY)) {
+        typephp_append_dim(base, value);
+        return;
+    }
+    auto *table = Z_ARRVAL_P(target);
+    if (GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)
+        && php::detail::tryAppendPacked(table, value.ptr())) {
+        return;
+    }
+    typephp_append_dim(base, value);
 }
 
 namespace php {

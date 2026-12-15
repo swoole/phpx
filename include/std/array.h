@@ -95,6 +95,21 @@ Variant array_key_last(const Array &array);
 // Array merge operations
 // ========================
 
+namespace detail {
+// Both operands have already been dereferenced and checked for IS_ARRAY.
+PHPX_API Array mergeArrayPair(const zval *left, const zval *right);
+
+// Copy a value into a new array, retaining only shared references. The
+// caller transfers this added reference directly into the destination.
+static zend_always_inline zval *copyArrayEntry(zval *entry) {
+    if (UNEXPECTED(Z_ISREF_P(entry) && Z_REFCOUNT_P(entry) == 1)) {
+        entry = Z_REFVAL_P(entry);
+    }
+    Z_TRY_ADDREF_P(entry);
+    return entry;
+}
+} // namespace detail
+
 PHPX_API Array arrayMergeAssign(Array &target, const Array &source);
 Array array_merge();
 Array array_merge(const Array &array);
