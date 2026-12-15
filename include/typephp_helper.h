@@ -10,6 +10,7 @@
 #include <typephp_mixed_string.h>
 
 #include <zend_attributes.h>
+#include <zend_closures.h>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -760,6 +761,19 @@ template <size_t N>
 struct MethodTargets {
     MethodTarget entries[N];
 };
+
+static inline bool resolveObjectCallable(zend_object *object, zend_fcall_info_cache *cache) noexcept {
+    // Only borrow the function and binding for this invocation. Caching
+    // either would pin captures or leave dangling pointers after rebinding.
+    ZEND_ASSERT(object->handlers->get_closure != nullptr);
+    if (UNEXPECTED(object->handlers->get_closure(
+                       object, &cache->calling_scope, &cache->function_handler, &cache->object, true) != SUCCESS)) {
+        return false;
+    }
+    cache->called_scope = cache->calling_scope;
+    cache->closure = object;
+    return true;
+}
 }  // namespace detail
 
 // Only an exact class with standard dispatch can use the compiled body.
@@ -801,6 +815,45 @@ class PHPX_API FunctionCallCacheSlot final {
                      zval *params,
                      zend_array *named_args);
 
+    zend_always_inline const zend_fcall_info_cache *findTarget(
+        const zval *value, zend_fcall_info_cache &resolved) const noexcept {
+        if (EXPECTED(Z_TYPE_P(value) == IS_OBJECT)) {
+            // Use the current binding for each call, never a cached object.
+            zend_object *object = Z_OBJ_P(value);
+            if (object->ce != zend_ce_closure &&
+                (object->handlers->get_closure != zend_std_get_closure || zend_object_is_lazy(object))) {
+                return nullptr;
+            }
+            if (!detail::resolveObjectCallable(object, &resolved) ||
+                (resolved.function_handler->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE)) {
+                return nullptr;
+            }
+            return &resolved;
+        }
+        // Only callImpl populates this slot, excluding relative names and trampolines.
+        return Z_TYPE_P(value) == IS_STRING && name_ && zend_string_equals(name_, Z_STR_P(value)) ? &cache_ : nullptr;
+    }
+
+    static zend_always_inline Variant invokeKnown(const zend_fcall_info_cache &target,
+                                                  uint32_t count,
+                                                  zval *params,
+                                                  zend_array *named_args) {
+        Variant result;
+        zend_call_known_function(target.function_handler, target.object, target.called_scope,
+                                 result.ptr(), count, params, named_args);
+        throwErrorIfOccurred();
+        return result;
+    }
+
+    zend_always_inline Variant dispatch(const Variant &func, uint32_t count, zval *params, zend_array *named_args) {
+        zend_fcall_info_cache resolved;
+        const auto *target = findTarget(func.unwrap_ptr(), resolved);
+        if (EXPECTED(target && EG(active))) {
+            return invokeKnown(*target, count, params, named_args);
+        }
+        return callImpl(func, count, params, named_args);
+    }
+
   public:
     FunctionCallCacheSlot() = default;
     ~FunctionCallCacheSlot();
@@ -808,14 +861,14 @@ class PHPX_API FunctionCallCacheSlot final {
     FunctionCallCacheSlot &operator=(const FunctionCallCacheSlot &) = delete;
 
     void reset() noexcept;
-    Variant call(const Variant &func) {
-        return callImpl(func, 0, nullptr, nullptr);
+    zend_always_inline Variant call(const Variant &func) {
+        return dispatch(func, 0, nullptr, nullptr);
     }
     Variant call(const Variant &func, Args &args, zend_array *named_args = nullptr) {
-        return callImpl(func, args.count(), args.ptr(), named_args);
+        return dispatch(func, args.count(), args.ptr(), named_args);
     }
-    Variant call(const Variant &func, FixedArgs args, zend_array *named_args = nullptr) {
-        return callImpl(func, args.count(), args.ptr(), named_args);
+    zend_always_inline Variant call(const Variant &func, FixedArgs args, zend_array *named_args = nullptr) {
+        return dispatch(func, args.count(), args.ptr(), named_args);
     }
 };
 
@@ -1245,8 +1298,8 @@ static zend_always_inline php::Variant typephp_call_cached(const php::Variant &f
     return cache.call(func, args, named_args);
 }
 
-static inline php::Variant typephp_call_cached(const php::Variant &func,
-                                               php::FunctionCallCacheSlot &cache) {
+static zend_always_inline php::Variant typephp_call_cached(const php::Variant &func,
+                                                            php::FunctionCallCacheSlot &cache) {
     return cache.call(func);
 }
 

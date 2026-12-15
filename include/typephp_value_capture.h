@@ -12,6 +12,13 @@ namespace php::detail {
 union ValueCapture {
     Variant value;
 
+    // A native numeric operation on these slots never invokes user code.
+    // References, indirect views and coercions still require a snapshot.
+    static bool canBorrowNumber(const Variant &value) noexcept {
+        const auto type = Z_TYPE_P(value.const_ptr());
+        return type == IS_LONG || type == IS_DOUBLE;
+    }
+
     const Variant &get() const noexcept { return value; }
 
     ~ValueCapture() {

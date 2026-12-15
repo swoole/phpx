@@ -114,6 +114,28 @@ TEST(typephp_call, resolves_array_and_invokable_object_callables_without_retaini
     EXPECT_EQ(typephp_call_cached(array_callable, cache, VarList{2}).toInt(), 9);
 }
 
+TEST(typephp_call, invokable_instances_keep_their_own_binding_and_scope) {
+    eval(R"PHP(
+        class PhpxBoundInvokable {
+            public function __construct(private int $n) {}
+            public function __invoke(int $x): string { return static::class . ':' . ($this->n + $x); }
+        }
+        class PhpxBoundInvokableChild extends PhpxBoundInvokable {}
+    )PHP");
+    FunctionCallCacheSlot cache;
+    Variant a = eval("return new PhpxBoundInvokable(10);");
+    Variant b = eval("return new PhpxBoundInvokable(20);");
+    Variant child = eval("return new PhpxBoundInvokableChild(30);");
+    const uint32_t references = GC_REFCOUNT(a.object());
+    EXPECT_EQ(typephp_call_cached(a, cache, VarList{1}).toString(), "PhpxBoundInvokable:11");
+    EXPECT_EQ(typephp_call_cached(b, cache, VarList{2}).toString(), "PhpxBoundInvokable:22");
+    EXPECT_EQ(typephp_call_cached(child, cache, VarList{3}).toString(), "PhpxBoundInvokableChild:33");
+    EXPECT_EQ(typephp_call_cached("strlen", cache, VarList{"abc"}).toInt(), 3);
+    EXPECT_EQ(typephp_call_cached(a, cache, VarList{4}).toString(), "PhpxBoundInvokable:14");
+    EXPECT_EQ(typephp_call_cached("strlen", cache, VarList{"abcd"}).toInt(), 4);
+    EXPECT_EQ(GC_REFCOUNT(a.object()), references);
+}
+
 TEST(typephp_call, packed_method_callbacks_rebind_objects_and_coexist_with_string_callables) {
     eval(R"PHP(
         class PhpxArrayMethod {
@@ -195,6 +217,22 @@ TEST(typephp_call, closure_fast_path_preserves_binding_named_arguments_and_refer
     std::array<Variant, 1> args{&reference};
     EXPECT_EQ(typephp_call_cached(by_reference, cache, args).toInt(), 21);
     EXPECT_EQ(value.toInt(), 21);
+}
+
+TEST(typephp_call, closure_dispatch_uses_the_current_capture_after_exceptions_and_string_calls) {
+    Variant factory = eval("return static fn (int $n) => static fn () => $n;");
+    FunctionCallCacheSlot cache;
+    Variant first = typephp_call_cached(factory, cache, VarList{11});
+    Variant second = typephp_call_cached(factory, cache, VarList{22});
+    Variant throwing = eval("return static function () { throw new RuntimeException('callback failed'); };");
+    const uint32_t references = GC_REFCOUNT(throwing.object());
+
+    EXPECT_EQ(typephp_call_cached(first, cache).toInt(), 11);
+    try_call([&]() { (void) typephp_call_cached(throwing, cache); }, "callback failed");
+    EXPECT_EQ(GC_REFCOUNT(throwing.object()), references);
+    EXPECT_EQ(typephp_call_cached(second, cache).toInt(), 22);
+    EXPECT_EQ(typephp_call_cached("strlen", cache, VarList{"abc"}).toInt(), 3);
+    EXPECT_EQ(typephp_call_cached(first, cache).toInt(), 11);
 }
 
 TEST(typephp_call, explicit_closure_invoke_preserves_binding_references_and_lifetime) {
