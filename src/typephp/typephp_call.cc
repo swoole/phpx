@@ -1,4 +1,11 @@
 #include <typephp_helper.h>
+#ifndef PHPX_NANO
+#include <zend_observer.h>
+extern "C" {
+#include <ext/pcre/php_pcre.h>
+#include <ext/standard/basic_functions.h>
+}
+#endif
 
 namespace {
 
@@ -443,4 +450,29 @@ php::Variant php::MethodCallCacheSlot::callScopedImpl(const Variant &object,
 void typephp_throw_member_call_on_non_object(const php::Variant &v, const char *method) {
     const char *type = v.isUndef() || v.isNull() ? "null" : v.typeStr();
     php::throwError("Call to a member function %s() on %s", method, type);
+}
+
+// Match an existing PHP PCRE cache entry only. A miss must call preg_match()
+// with its normal frame so that compilation warnings have the right context.
+// Never retain a cache pointer across calls: PCRE can evict it at any time.
+php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
+                                const php::Variant &subject) {
+#if !defined(PHPX_NANO) && PHP_VERSION_ID >= 80400 && PHP_VERSION_ID < 80600
+    const auto *input = subject.unwrap_ptr();
+    // pcre_get_compiled_regex_cache_ex prefixes the key for non-C locales.
+    if (EXPECTED(Z_TYPE_P(input) == IS_STRING && !BG(ctype_string) && !zend_execute_internal &&
+                 !ZEND_OBSERVER_ENABLED && function->type == ZEND_INTERNAL_FUNCTION &&
+                 function->internal_function.module && !strcmp(function->internal_function.module->name, "pcre"))) {
+        auto *entry = static_cast<pcre_cache_entry *>(zend_hash_find_ptr(&PCRE_G(pcre_cache), pattern.str()));
+        if (EXPECTED(entry != nullptr)) {
+            php::Variant result;
+            php_pcre_pce_incref(entry);
+            php_pcre_match_impl(entry, Z_STR_P(input), result.ptr(), nullptr, false, 0, 0);
+            php_pcre_pce_decref(entry);
+            php::throwErrorIfOccurred();
+            return result;
+        }
+    }
+#endif
+    return php::call(function, php::VarList{pattern, subject});
 }

@@ -1,11 +1,93 @@
 #pragma once
 
+#include <phpx_helper.h>
 #include <typephp_array_probe.h>
 #include <std/array.h>
 #include <std/string.h>
 #include <memory>
+#include <string_view>
 
 using TypePhpBuiltinResolver = zend_function *(*)();
+
+// Invalid parts retain ConcatPart's SIZE_MAX sentinel. A miss must not
+// convert an operand: sprintf may call __toString() more than once.
+struct TypePhpFormatPart : php::detail::ConcatPart {
+    using ConcatPart::ConcatPart;
+
+    size_t size() const { return length; }
+
+    template <size_t N>
+    static constexpr std::string_view literal(const char (&bytes)[N]) {
+        return {bytes, N - 1};
+    }
+
+    static TypePhpFormatPart text(const php::Variant &value) {
+        const auto *slot = value.unwrap_ptr();
+        if (Z_TYPE_P(slot) == IS_STRING) {
+            return Z_STR_P(slot);
+        }
+        if (Z_TYPE_P(slot) == IS_LONG) {
+            return Z_LVAL_P(slot);
+        }
+        return {};
+    }
+
+    static TypePhpFormatPart decimal(const php::Variant &value, size_t width) {
+        const auto *slot = value.unwrap_ptr();
+        if (UNEXPECTED(Z_TYPE_P(slot) != IS_LONG || width > MAX_LENGTH_OF_LONG)) {
+            return {};
+        }
+        const auto number = Z_LVAL_P(slot);
+        TypePhpFormatPart part(number);
+        if (width > part.length) {
+            auto *start = part.digits + sizeof(part.digits) - 1 - width;
+            memset(start, '0', width - part.length + (number < 0));
+            if (number < 0) {
+                *start = '-';
+            }
+            part.length = width;
+        }
+        return part;
+    }
+};
+
+// Keep literal lengths visible to the C++ optimizer. Invalid substitutions
+// fail the same bound check as an oversized PHP formatted_print result.
+template <typename... Parts>
+static zend_always_inline zend_string *typephp_try_format(const Parts &...parts) {
+    size_t total = 0;
+    auto measure = [&](size_t length) {
+        if (UNEXPECTED(length > INT_MAX - 1 - total)) {
+            return false;
+        }
+        total += length;
+        return true;
+    };
+    if (UNEXPECTED(!(measure(parts.size()) && ...))) {
+        return nullptr;
+    }
+    auto *result = zend_string_alloc(total, false);
+    auto *out = ZSTR_VAL(result);
+    auto write = [&](const auto &part) {
+        memcpy(out, part.data(), part.size());
+        out += part.size();
+    };
+    (write(parts), ...);
+    *out = '\0';
+    return result;
+}
+
+template <typename Format, typename... Args>
+static zend_always_inline php::String typephp_sprintf(TypePhpBuiltinResolver resolve, const php::String &format,
+                                                      Format render, const Args &...args) {
+    if (auto *result = render(args...)) {
+        return php::String(result, php::Ctor::Move);
+    }
+    return php::call(resolve(), php::VarList{format, args...}).toString();
+}
+
+PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
+                                         const php::Variant &subject);
 
 // Only borrow the string when the argument already has the required type.
 // Let the original builtin handle conversions, diagnostics and exceptions.
