@@ -8,6 +8,7 @@
 #include <typephp_array_probe.h>
 #include <typephp_array_write.h>
 #include <typephp_mixed_string.h>
+#include <std/math.h>
 
 #include <zend_attributes.h>
 #include <zend_closures.h>
@@ -1100,6 +1101,28 @@ static inline zend_class_entry *typephp_get_called_ce(php::Object &this_) noexce
 
 static inline php::Str typephp_get_called_class(zend_class_entry *called_scope) {
     return called_scope == nullptr ? php::empty_string : php::Str(called_scope->name);
+}
+
+static inline php::String typephp_mixed_get_class(TypePhpBuiltinResolver resolve, const php::Variant &value) {
+    if (EXPECTED(value.isObject())) {
+        return php::String(value.ce()->name);
+    }
+    return php::call(resolve(), php::VarList{value}).toString();
+}
+
+static inline php::Variant typephp_mixed_abs(TypePhpBuiltinResolver resolve, const php::Variant &value) {
+    if (EXPECTED(value.isInt() || value.isFloat())) {
+        return php::fn::abs(value);
+    }
+    return php::call(resolve(), php::VarList{value});
+}
+
+static inline php::Int typephp_mixed_ord_at(TypePhpBuiltinResolver resolve, php::Variant &source, php::Int offset) {
+    if (EXPECTED(source.isString())) {
+        return php::String(source.unwrap_ptr()).byteAt(offset);
+    }
+    auto value = typephp_read_dim(source, offset);
+    return php::call(resolve(), php::VarList{php::deindirect(value)}).toInt();
 }
 
 /**

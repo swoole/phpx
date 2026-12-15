@@ -71,6 +71,20 @@ static inline php::Array typephp_mixed_array_keys(TypePhpBuiltinResolver resolve
     return php::callArray(resolve(), php::VarList{input});
 }
 
+static inline php::Array typephp_mixed_array_values(TypePhpBuiltinResolver resolve, const php::Variant &input) {
+    if (EXPECTED(input.isArray())) {
+        return php::fn::array_values(php::Array(input.unwrap_ptr()));
+    }
+    return php::callArray(resolve(), php::VarList{input});
+}
+
+static inline bool typephp_mixed_array_is_list(TypePhpBuiltinResolver resolve, const php::Variant &input) {
+    if (EXPECTED(input.isArray())) {
+        return zend_array_is_list(input.array());
+    }
+    return php::call(resolve(), php::VarList{input}).toBool();
+}
+
 static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve, const php::String &search,
                                                 const php::String &replacement, const php::Variant &subject) {
     const auto *slot = subject.unwrap_ptr();
@@ -85,7 +99,7 @@ static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve,
                                       replacement.data(), replacement.length()), php::Ctor::Move);
 }
 
-enum class TypePhpStringTransform { Trim, Lower, Upper };
+enum class TypePhpStringTransform { Trim, Lower, Upper, LowerFirst, UpperFirst };
 
 template <TypePhpStringTransform Op>
 static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolve, const zval *slot) {
@@ -97,6 +111,10 @@ static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolv
         return php::String(php_trim(s, nullptr, 0, 3), php::Ctor::Move);
     } else if constexpr (Op == TypePhpStringTransform::Lower) {
         return php::String(zend_string_tolower(s), php::Ctor::Move);
+    } else if constexpr (Op == TypePhpStringTransform::LowerFirst) {
+        return php::fn::lcfirst(php::String(s));
+    } else if constexpr (Op == TypePhpStringTransform::UpperFirst) {
+        return php::fn::ucfirst(php::String(s));
     } else {
         return php::String(zend_string_toupper(s), php::Ctor::Move);
     }
@@ -107,7 +125,7 @@ static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolv
     return typephp_transform_string<Op>(resolve, value.unwrap_ptr());
 }
 
-enum class TypePhpStringTest { StartsWith, Contains, PositionZero, PositionFalse };
+enum class TypePhpStringTest { StartsWith, EndsWith, Contains, PositionZero, PositionFalse };
 
 template <TypePhpStringTest Test>
 static inline bool typephp_test_string(TypePhpBuiltinResolver resolve, const php::Variant &value, const php::String &needle) {
@@ -124,6 +142,9 @@ static inline bool typephp_test_string(TypePhpBuiltinResolver resolve, const php
     auto *s = Z_STR_P(slot);
     if constexpr (Test == TypePhpStringTest::StartsWith || Test == TypePhpStringTest::PositionZero) {
         return zend_string_starts_with(s, needle.str());
+    }
+    if constexpr (Test == TypePhpStringTest::EndsWith) {
+        return php::fn::str_ends_with(php::String(s), needle);
     }
     const bool found = needle.length() == 0 ||
         php_memnstr(ZSTR_VAL(s), needle.data(), needle.length(), ZSTR_VAL(s) + ZSTR_LEN(s)) != nullptr;
