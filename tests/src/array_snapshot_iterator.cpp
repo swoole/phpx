@@ -94,3 +94,40 @@ TEST(array_snapshot_iterator, packed_merge_type_checks_cover_block_boundaries_an
     }
     eval("unset($GLOBALS['snapshot_merge_ref']);");
 }
+
+TEST(array_snapshot_iterator, mixed_cursor_falls_back_before_advancing_and_refreshes_cached_keys) {
+    Var source = eval("$GLOBALS['mixed_slot']=3; $a=[1,2,&$GLOBALS['mixed_slot'],4]; unset($a[1]); return $a;");
+    auto iterator = ForeachIterator::byValue(source);
+    source.unset();
+    Var value;
+    ASSERT_TRUE(iterator.nextPackedValue(value));
+    EXPECT_EQ(iterator.key().toInt(), 0);
+    EXPECT_EQ(value.toInt(), 1);
+    eval("$GLOBALS['mixed_slot']=30;");
+    ASSERT_TRUE(iterator.nextPackedValue(value));
+    EXPECT_EQ(iterator.key().toInt(), 2);
+    EXPECT_EQ(value.toInt(), 30);
+    value = 99;
+    EXPECT_EQ(eval("return $GLOBALS['mixed_slot'];").toInt(), 30);
+    ASSERT_TRUE(iterator.nextPackedValue(value));
+    EXPECT_EQ(iterator.key().toInt(), 3);
+    EXPECT_EQ(value.toInt(), 4);
+    EXPECT_FALSE(iterator.nextPackedValue(value));
+    eval("unset($GLOBALS['mixed_slot']);");
+}
+
+TEST(array_snapshot_iterator, mixed_cursor_pins_objects_and_preserves_iteration_mode) {
+    for (const char *expression : {"(object)['x'=>1,'y'=>2]", "new ArrayIterator(['x'=>1,'y'=>2])"}) {
+        Var source = eval((std::string("return ") + expression + ";").c_str());
+        auto iterator = ForeachIterator::byValue(source);
+        source.unset();
+        Var key, value;
+        ASSERT_TRUE(iterator.nextPackedValue(value));
+        EXPECT_EQ(iterator.key().toStdString(), "x");
+        EXPECT_EQ(value.toInt(), 1);
+        ASSERT_TRUE(iterator.nextKeyValue(key, value));
+        EXPECT_EQ(key.toStdString(), "y");
+        EXPECT_EQ(value.toInt(), 2);
+        EXPECT_FALSE(iterator.nextPackedValue(value));
+    }
+}

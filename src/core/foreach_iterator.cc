@@ -122,7 +122,8 @@ ForeachIterator::ForeachIterator(const Variant &iterable, bool by_ref, zend_clas
         return;
     }
 
-    iterable_ = Variant(iterable.const_ptr(), Ctor::CopyRef);
+    // The cursor owns the object even if a callback replaces the source.
+    ZVAL_COPY(iterable_.ptr(), iterable.unwrap_ptr());
     zend_object *object = Z_OBJ_P(iterable_.unwrap_ptr());
     zend_class_entry *ce = object->ce;
     if (ce->get_iterator) {
@@ -343,6 +344,11 @@ bool ForeachIterator::nextValue(Variant &value) {
     if (mode_ == Mode::ArraySnapshot) {
         key_ready_ = false;
         if (!advanceArraySnapshot(Z_ARRVAL_P(array_.direct_ptr()), position_, current_position_, value_)) {
+            return false;
+        }
+    } else if (mode_ == Mode::HashTable) {
+        key_ready_ = false;
+        if (!nextHashTable()) {
             return false;
         }
     } else if (!next()) {

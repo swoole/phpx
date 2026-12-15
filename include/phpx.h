@@ -3039,6 +3039,34 @@ static inline Variant copyValue(T source) {
     return Variant(source);
 }
 
+namespace detail {
+// Both cursors pin the array. On a hole or reference, retry the same
+// position using the cursor's general assignment and dereference rules.
+template <typename Cursor>
+static zend_always_inline bool nextPackedValue(Cursor &cursor,
+                                               zend_array *table,
+                                               zend_ulong &position,
+                                               zend_ulong &index,
+                                               zval *&value,
+                                               Variant &target) {
+    if (UNEXPECTED(!HT_IS_PACKED(table) || Z_TYPE_P(target.ptr()) >= IS_REFERENCE)) {
+        return cursor.nextValue(target);
+    }
+    if (position >= table->nNumUsed) {
+        value = nullptr;
+        return false;
+    }
+    auto *slot = &table->arPacked[position];
+    if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE)) {
+        return cursor.nextValue(target);
+    }
+    index = position++;
+    value = slot;
+    tryAssignPlainValue(target.ptr(), slot);
+    return true;
+}
+}  // namespace detail
+
 /**
  * A single-pass cursor over PHP arrays and objects.
  *
@@ -3078,6 +3106,11 @@ class ForeachIterator {
     void assignCurrentKey(Variant &target) const;
     void assignCurrentValue(Variant &target) const;
 
+    struct SnapshotTag {};
+    ForeachIterator(SnapshotTag, const zval *array) : mode_(Mode::ArraySnapshot) {
+        ZVAL_COPY(array_.ptr(), array);
+    }
+
   public:
     explicit ForeachIterator(const Variant &iterable, bool by_ref = false, zend_class_entry *scope = nullptr);
     ~ForeachIterator();
@@ -3087,8 +3120,25 @@ class ForeachIterator {
     ForeachIterator(ForeachIterator &&) = delete;
     ForeachIterator &operator=(ForeachIterator &&) = delete;
 
+    // A mixed local can hold a reference. Pin its current value, even
+    // if an iterator callback later rebinds the source.
+    static ForeachIterator byValue(const Variant &iterable, zend_class_entry *scope = nullptr) {
+        const zval *source = iterable.unwrap_ptr();
+        if (EXPECTED(Z_TYPE_P(source) == IS_ARRAY)) {
+            return ForeachIterator(SnapshotTag{}, source);
+        }
+        return ForeachIterator(iterable, false, scope);
+    }
+
     bool next();
     bool nextValue(Variant &value);
+    bool nextPackedValue(Variant &target) {
+        if (UNEXPECTED(mode_ != Mode::ArraySnapshot)) {
+            return nextValue(target);
+        }
+        key_ready_ = false;
+        return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target);
+    }
     bool nextKeyValue(Variant &key, Variant &value);
     Variant key();
     Variant value() const;
@@ -3111,29 +3161,11 @@ class ArraySnapshotIterator {
     ArraySnapshotIterator &operator=(const ArraySnapshotIterator &) = delete;
     bool next();
     bool nextValue(Variant &value);
-    // A packed snapshot pins the slot until the next iteration. Fall back
-    // before advancing on holes and non-plain source values.
     bool nextPackedValue(Variant &target) {
-        if (UNEXPECTED(fallback_ != nullptr || Z_TYPE_P(target.ptr()) >= IS_REFERENCE)) {
+        if (UNEXPECTED(fallback_ != nullptr)) {
             return nextValue(target);
         }
-        auto *table = Z_ARRVAL_P(array_.ptr());
-        if (UNEXPECTED(!HT_IS_PACKED(table))) {
-            return nextValue(target);
-        }
-        if (position_ >= table->nNumUsed) {
-            value_ = nullptr;
-            return false;
-        }
-        auto *slot = &table->arPacked[position_];
-        if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE)) {
-            return nextValue(target);
-        }
-        current_position_ = position_++;
-        value_ = slot;
-        // The target has already passed the plain-storage check above.
-        detail::tryAssignPlainValue(target.ptr(), slot);
-        return true;
+        return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target);
     }
     bool nextKeyValue(Variant &key, Variant &value);
     Variant key();
