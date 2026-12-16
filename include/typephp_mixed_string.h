@@ -99,6 +99,20 @@ static inline php::Int typephp_mixed_strlen(TypePhpBuiltinResolver resolve, cons
     return php::call(resolve(), php::VarList{value}).toInt();
 }
 
+// Only a plain string read can finish without running user code. Take the
+// normal snapshot before conversions or overloaded offsets can mutate base.
+template <typename Key>
+static inline php::Int typephp_dim_strlen(TypePhpBuiltinResolver resolve, php::Variant &base, const Key &key) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
+    if (EXPECTED(value && Z_TYPE_P(value) == IS_STRING)) {
+        if constexpr (php::is_integral_non_bool_v<Key>) {
+            php::throwErrorIfOccurred();
+        }
+        return static_cast<php::Int>(Z_STRLEN_P(value));
+    }
+    return typephp_mixed_strlen(resolve, php::copyValue(typephp_read_dim(base, key)));
+}
+
 // Keep the original arity on the slow path. The compiler has proved that
 // optional length/limit operands are native integers without side effects.
 template <typename... Length>
