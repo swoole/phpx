@@ -1100,6 +1100,20 @@ static inline auto getCreateObjectFn(zend_class_entry *ce) {
 
 }  // namespace php
 
+// A static Zend frame carries the late-bound class in the value field of
+// an UNDEF This slot. Keep the class pointer, without copying call flags
+// or treating the slot as a refcounted receiver.
+static inline php::Object typephp_static_method_scope(const zend_execute_data *frame) {
+    php::Object scope;
+    if (EXPECTED(Z_TYPE(frame->This) == IS_UNDEF)) {
+        ZVAL_UNDEF(scope.ptr());
+        Z_PTR_P(scope.ptr()) = Z_PTR(frame->This);
+    } else {
+        scope = php::Object(&frame->This);
+    }
+    return scope;
+}
+
 /**
  * Hot AOT equivalents of php::getCalledCe()/getCalledClass(). Keep these in
  * the TypePHP helper layer so generated code can inline the representation
