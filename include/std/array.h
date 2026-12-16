@@ -144,7 +144,22 @@ inline Bool array_is_list(const Array &array) {
 // Array in-place mutation
 // ========================
 
+inline Bool shuffle(Array &input) {
+    auto *slot = input.unwrap_ptr();
+    SEPARATE_ARRAY(slot);
+    php_array_data_shuffle(php_random_default_engine(), slot);
+    throwErrorIfOccurred();
+    return true;
+}
+
+// The complete argument list can be forwarded to Zend without reevaluation.
+PHPX_API Int array_unshift(zend_function *fn, FixedArgs args);
+PHPX_API Array array_splice(zend_function *fn, FixedArgs args);
+
 namespace detail {
+// The caller has separated the array. Packed shifts require a dense table
+// without live iterators.
+PHPX_API Variant takeArrayValue(zend_array *table, bool front);
 Int array_push_impl(Variant &arg, const Variant *values, std::size_t value_count);
 }  // namespace detail
 

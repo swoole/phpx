@@ -375,6 +375,166 @@ Array detail::mergeArrayPair(const zval *left, const zval *right) {
     return Array::adoptArray(dest);
 }
 
+// Both operations reindex integer keys and reset the internal pointer. Keep
+// Zend's implementation for keys, holes, iterators, and argument coercion.
+static bool canEditPacked(const zval *slot, uint32_t insertions) {
+    if (Z_TYPE_P(slot) != IS_ARRAY) {
+        return false;
+    }
+    auto *ht = Z_ARRVAL_P(slot);
+    return HT_IS_PACKED(ht) && HT_IS_WITHOUT_HOLES(ht) && !HT_HAS_ITERATORS(ht)
+        && insertions < HT_MAX_SIZE - ht->nNumUsed;
+}
+
+// Transfer ownership of the removed slots. No destructor or callback may run
+// between moving the tail and filling the gap. All inputs are argument snapshots.
+static zval *editPacked(zval *slot, uint32_t start, uint32_t removed, uint32_t inserted, zend_array *result) {
+    SEPARATE_ARRAY(slot);
+    auto *ht = Z_ARRVAL_P(slot);
+    const uint32_t size = ht->nNumUsed - removed + inserted;
+    if (size > ht->nTableSize || (HT_FLAGS(ht) & HASH_FLAG_UNINITIALIZED)) {
+        zend_hash_extend(ht, size, true);
+    }
+    auto *gap = ht->arPacked;
+    if (start) {
+        gap += start;
+    }
+    if (removed) {
+        zend_hash_real_init_packed(result);
+        memcpy(result->arPacked, gap, sizeof(zval) * removed);
+        result->nNumUsed = result->nNumOfElements = removed;
+        result->nNextFreeElement = removed;
+    }
+    const auto tail = ht->nNumUsed - start - removed;
+    if (tail && removed != inserted) {
+        memmove(gap + inserted, gap + removed, sizeof(zval) * tail);
+    }
+    ht->nNumUsed = ht->nNumOfElements = size;
+    ht->nNextFreeElement = size ? static_cast<zend_long>(size) : ZEND_LONG_MIN;
+    ht->nInternalPointer = 0;
+    return gap;
+}
+
+Int array_unshift(zend_function *fn, FixedArgs args) {
+    if (UNEXPECTED(args.count() < 2 || !Z_ISREF_P(args.ptr()))) {
+        return call(fn, args).toInt();
+    }
+    auto *slot = args.ptr();
+    ZVAL_DEREF(slot);
+    const auto count = args.count() - 1;
+    if (UNEXPECTED(!canEditPacked(slot, count))) {
+        return call(fn, args).toInt();
+    }
+    // An explicit reference could point back to the target being moved.
+    for (uint32_t i = 1; i < args.count(); ++i) {
+        if (UNEXPECTED(Z_ISREF_P(args.ptr() + i))) {
+            return call(fn, args).toInt();
+        }
+    }
+    auto *gap = editPacked(slot, 0, 0, count, nullptr);
+    for (uint32_t i = 0; i < count; ++i) {
+        ZVAL_COPY(gap + i, args.ptr() + i + 1);
+    }
+    return Z_ARRVAL_P(slot)->nNumOfElements;
+}
+
+Array array_splice(zend_function *fn, FixedArgs args) {
+    if (UNEXPECTED(args.count() < 2 || args.count() > 4 || !Z_ISREF_P(args.ptr()))) {
+        return callArray(fn, args);
+    }
+    auto *params = args.ptr();
+    auto *slot = params;
+    ZVAL_DEREF(slot);
+    auto *replacement = args.count() == 4 ? params + 3 : nullptr;
+    if (UNEXPECTED(Z_TYPE(params[1]) != IS_LONG
+        || (args.count() >= 3 && Z_TYPE(params[2]) != IS_LONG && Z_TYPE(params[2]) != IS_NULL)
+        || (replacement && (Z_TYPE_P(replacement) == IS_OBJECT || Z_ISREF_P(replacement))))) {
+        return callArray(fn, args);
+    }
+    auto *items = replacement && Z_TYPE_P(replacement) == IS_ARRAY ? Z_ARRVAL_P(replacement) : nullptr;
+    const uint32_t inserted = items ? items->nNumOfElements : (replacement && Z_TYPE_P(replacement) != IS_NULL);
+    if (UNEXPECTED(!canEditPacked(slot, inserted))) {
+        return callArray(fn, args);
+    }
+    const zend_long size = Z_ARRVAL_P(slot)->nNumOfElements;
+    const auto offset = Z_LVAL(params[1]);
+    const auto start = offset < 0 ? std::max<zend_long>(0, size + offset) : std::min(offset, size);
+    const auto remaining = size - start;
+    const auto length = args.count() >= 3 && Z_TYPE(params[2]) == IS_LONG ? Z_LVAL(params[2]) : remaining;
+    const auto removed = length < 0 ? std::max<zend_long>(0, remaining + length) : std::min(length, remaining);
+    // Let Zend rebuild an oversized table after a large deletion instead
+    // of retaining its entire allocation for the lifetime of a small list.
+    if (UNEXPECTED(size > 1024 && removed > size / 2 && inserted < removed / 2)) {
+        return callArray(fn, args);
+    }
+    auto *result = zend_new_array(static_cast<uint32_t>(removed));
+    auto *gap = editPacked(slot, static_cast<uint32_t>(start), static_cast<uint32_t>(removed), inserted, result);
+    if (items) {
+        zval *item;
+        ZEND_HASH_FOREACH_VAL(items, item) {
+            ZVAL_COPY(gap, item);
+            ++gap;
+        } ZEND_HASH_FOREACH_END();
+    } else if (inserted) {
+        ZVAL_COPY(gap, replacement);
+    }
+    return Array::adoptArray(result);
+}
+
+Variant detail::takeArrayValue(zend_array *table, bool front) {
+    if (!zend_hash_num_elements(table)) {
+        return Variant(nullptr);
+    }
+    if (front) {
+        zend_hash_internal_pointer_reset(table);
+    } else {
+        zend_hash_internal_pointer_end(table);
+    }
+    const uint32_t index = table->nInternalPointer;
+    auto *entry = zend_hash_get_current_data(table);
+    ZEND_ASSERT(entry != nullptr);
+    // Capture the dereferenced result before removal releases the bucket.
+    Variant result(entry);
+    if (HT_IS_PACKED(table)) {
+        zend_hash_packed_del_val(table, entry);
+        if (front) {
+            const uint32_t remaining = table->nNumOfElements;
+            if (remaining) {
+                memmove(table->arPacked, table->arPacked + 1, sizeof(zval) * remaining);
+                ZVAL_UNDEF(table->arPacked + remaining);
+            }
+            table->nNumUsed = remaining;
+            table->nNextFreeElement = remaining;
+        } else if (table->nNextFreeElement == static_cast<zend_long>(index) + 1) {
+            table->nNextFreeElement = index;
+        }
+    } else {
+        auto *bucket = table->arData + index;
+        const auto key = static_cast<zend_long>(bucket->h);
+        if (!front && !bucket->key && key != ZEND_LONG_MAX && key + 1 == table->nNextFreeElement) {
+            table->nNextFreeElement = key;
+        }
+        zend_hash_del_bucket(table, bucket);
+        if (front) {
+            zend_ulong next = 0;
+            bool rehash = false;
+            Bucket *item;
+            ZEND_HASH_MAP_FOREACH_BUCKET(table, item) {
+                if (!item->key) {
+                    rehash |= item->h != next;
+                    item->h = next++;
+                }
+            } ZEND_HASH_FOREACH_END();
+            table->nNextFreeElement = static_cast<zend_long>(next);
+            if (rehash) {
+                zend_hash_rehash(table);
+            }
+        }
+    }
+    zend_hash_internal_pointer_reset(table);
+    return result;
+}
+
 // ========================
 // 16. array_push (in-place)
 // ========================

@@ -278,3 +278,108 @@ static zend_always_inline void typephp_update_dim(php::Variant &base, const Key 
     // the existing PHPX operators on the original bucket.
     php::detail::updateCounterSlow<Op>(php::Variant(slot, php::zval_wrap(slot)), step);
 }
+
+namespace php {
+
+// Used only in a fixed argument list for a resolved in-place builtin.
+// Variant(&value) promotes the actual slot, so Zend separates only real
+// array owners. The temporary lives through the call (including unwinding).
+class BuiltinArrayRef final {
+    Array &value_;
+    bool promoted_;
+
+  public:
+    explicit BuiltinArrayRef(Array &value) noexcept : value_(value), promoted_(Z_TYPE_P(value.ptr()) == IS_ARRAY) {}
+    BuiltinArrayRef(const BuiltinArrayRef &) = delete;
+    BuiltinArrayRef &operator=(const BuiltinArrayRef &) = delete;
+
+    Variant arg() const {
+        return Variant(&value_);
+    }
+
+    ~BuiltinArrayRef() noexcept {
+        auto *slot = value_.ptr();
+        // Never break an existing alias, or one still held after re-entry.
+        if (promoted_ && Z_ISREF_P(slot) && Z_REFCOUNT_P(slot) == 1) {
+            ZVAL_UNREF(slot);
+        }
+    }
+};
+
+} // namespace php
+
+enum class TypePhpArrayOp { Pop, Shift, Reset, End, Next, Prev, Current, Key };
+
+namespace typephp_detail {
+
+template <typename T>
+static zend_never_inline php::Variant callArrayByReference(zend_function *fn, T &input) {
+    if constexpr (std::is_same_v<T, php::Array>) {
+        return php::call(fn, php::VarList{php::BuiltinArrayRef(input).arg()});
+    } else {
+        auto ref = input.toReference();
+        return php::call(fn, php::VarList{&ref});
+    }
+}
+
+} // namespace typephp_detail
+
+template <TypePhpArrayOp Op, typename Resolve, typename T>
+static inline php::Variant typephp_array_op(Resolve resolve, T &input) {
+    constexpr bool reads = Op == TypePhpArrayOp::Current || Op == TypePhpArrayOp::Key;
+    auto *slot = input.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_ARRAY)) {
+        if constexpr (reads) {
+            return php::call(resolve(), php::VarList{input});
+        }
+        return typephp_detail::callArrayByReference(resolve(), input);
+    }
+    if constexpr (Op == TypePhpArrayOp::Shift) {
+        auto *table = Z_ARRVAL_P(slot);
+        // Let Zend compact holes and update external iterator positions.
+        if (UNEXPECTED(HT_HAS_ITERATORS(table) || (HT_IS_PACKED(table) && !HT_IS_WITHOUT_HOLES(table)))) {
+            return typephp_detail::callArrayByReference(resolve(), input);
+        }
+    }
+    if constexpr (!reads) {
+        SEPARATE_ARRAY(slot);
+    }
+    auto *table = Z_ARRVAL_P(slot);
+    if constexpr (Op == TypePhpArrayOp::Pop || Op == TypePhpArrayOp::Shift) {
+        return php::fn::detail::takeArrayValue(table, Op == TypePhpArrayOp::Shift);
+    } else if constexpr (Op == TypePhpArrayOp::Key) {
+        php::Variant result;
+        zend_hash_get_current_key_zval(table, result.ptr());
+        return result;
+    } else {
+        if (zend_hash_num_elements(table) == 0) {
+            return php::Variant(false);
+        }
+        if constexpr (Op == TypePhpArrayOp::Reset) {
+            zend_hash_internal_pointer_reset(table);
+        } else if constexpr (Op == TypePhpArrayOp::End) {
+            zend_hash_internal_pointer_end(table);
+        } else if constexpr (Op == TypePhpArrayOp::Next) {
+            zend_hash_move_forward(table);
+        } else if constexpr (Op == TypePhpArrayOp::Prev) {
+            zend_hash_move_backwards(table);
+        }
+        const auto *entry = zend_hash_get_current_data(table);
+        return entry ? php::Variant(entry) : php::Variant(false);
+    }
+}
+
+// The compiler has already captured these expressions in PHP evaluation order.
+template <size_t N>
+static inline php::Int typephp_array_push_values(php::Array &input, php::VarList<N> &&values) {
+    return php::fn::detail::array_push_impl(input, values.values_.data(), N);
+}
+
+template <typename Resolve, typename... Values>
+static inline php::Int typephp_array_push(Resolve resolve, php::Variant &input, const Values &...values) {
+    if (EXPECTED(input.isArray())) {
+        return php::fn::array_push(input, values...);
+    }
+    auto ref = input.toReference();
+    return php::call(resolve(), php::VarList{&ref, values...}).toInt();
+}

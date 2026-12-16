@@ -1,5 +1,6 @@
 #include "phpx_test.h"
 #include "phpx_std.h"
+#include "typephp_array_write.h"
 
 #include <limits>
 
@@ -809,6 +810,90 @@ TEST(std_array, array_is_list) {
 
     Array empty;
     ASSERT_TRUE(fn::array_is_list(empty));
+}
+
+TEST(std_array, pop_and_shift_match_zend_for_values_cursor_and_next_key) {
+    for (const auto *expression : {
+             "return [];",
+             "return [null, false, 'x', [1]];",
+             "return ['only' => 1];",
+             "return ['a' => 1, 7 => 2, 'b' => 3, -4 => 4];",
+             "return [-6 => 'x', -5 => 'y'];",
+             "return [PHP_INT_MIN => 1, 0 => 2, PHP_INT_MAX - 3 => 3];",
+             "return (function () { $a = [1, 2, 3]; unset($a[2]); return $a; })();",
+             "return (function () { $a = [1, 'x' => 2, 4]; unset($a[0]); return $a; })();",
+         }) {
+        for (bool front : {false, true}) {
+            SCOPED_TRACE(expression);
+            SCOPED_TRACE(front);
+            Array source(eval(expression));
+            Array actual(source);
+            Variant expected(source);
+            auto ref = expected.toReference();
+            auto *slot = actual.unwrap_ptr();
+            SEPARATE_ARRAY(slot);
+            Variant result = fn::detail::takeArrayValue(actual.array(), front);
+            Variant native = call(front ? "array_shift" : "array_pop", VarList{&ref});
+            ASSERT_TRUE(same(result, native));
+            Array after(expected.unwrap_ptr());
+            ASSERT_TRUE(same(actual, after));
+            EXPECT_TRUE(same(call("key", {actual}), call("key", {after})));
+            actual.append("next");
+            after.append("next");
+            EXPECT_TRUE(same(actual, after));
+            EXPECT_TRUE(same(source, eval(expression)));
+        }
+    }
+}
+
+TEST(std_array, builtin_array_reference_separates_only_real_owners) {
+    Array a{3, 1, 2};
+    auto *unique = a.array();
+    call("sort", VarList{BuiltinArrayRef(a).arg()});
+    ASSERT_FALSE(a.isReference());
+    EXPECT_EQ(unique, a.array());
+    Array b(a);
+    call("rsort", VarList{BuiltinArrayRef(a).arg()});
+    EXPECT_NE(b.array(), a.array());
+    EXPECT_TRUE(same(b, Array{1, 2, 3}));
+    auto alias = a.toReference();
+    call("sort", VarList{BuiltinArrayRef(a).arg()});
+    EXPECT_TRUE(a.isReference());
+    EXPECT_EQ(alias.reference(), a.reference());
+    EXPECT_TRUE(same(alias, b));
+}
+
+TEST(std_array, packed_edits_match_zend) {
+    auto *splice = getFunction(String("array_splice"));
+    auto *unshift = getFunction(String("array_unshift"));
+    for (const auto *expression : {"return [];", "return [1, null, false, 'text', [1], 6, 7, 8];",
+                                   "return [1, 3 => 2];", "return [1, 'k' => 2, 3];"}) {
+        Array source(eval(expression));
+        for (Int start : {ZEND_LONG_MIN, Int{-2}, Int{0}, Int{2}, ZEND_LONG_MAX}) {
+            for (Int count : {ZEND_LONG_MIN, Int{-1}, Int{0}, Int{2}, ZEND_LONG_MAX}) {
+                for (const auto *value : {"return null;", "return [4, 'x' => 5];", "return 's';"}) {
+                    SCOPED_TRACE(expression);
+                    SCOPED_TRACE(start);
+                    SCOPED_TRACE(count);
+                    SCOPED_TRACE(value);
+                    Variant replacement(eval(value));
+                    Array a(source);
+                    Variant expected(source);
+                    auto ref = expected.toReference();
+                    auto removed = fn::array_splice(splice, VarList{BuiltinArrayRef(a).arg(), start, count, replacement});
+                    auto native = call(splice, VarList{&ref, start, count, replacement});
+                    ASSERT_FALSE(a.isReference());
+                    ASSERT_TRUE(same(removed, native));
+                    Array after(expected.unwrap_ptr());
+                    ASSERT_TRUE(same(a, after));
+                    EXPECT_EQ(a.array()->nNextFreeElement, after.array()->nNextFreeElement);
+                    auto size = fn::array_unshift(unshift, VarList{BuiltinArrayRef(a).arg(), a, replacement});
+                    EXPECT_EQ(size, call(unshift, VarList{&ref, after, replacement}).toInt());
+                    ASSERT_TRUE(same(a, Array(expected.unwrap_ptr())));
+                }
+            }
+        }
+    }
 }
 
 TEST(std_array, array_push) {
