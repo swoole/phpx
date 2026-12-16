@@ -144,6 +144,19 @@ static inline bool refWrapIdentical(const Variant &left, const Variant &right) n
         const_cast<zval *>(right.unwrap_ptr()));
 }
 
+// Called only after verifying that the current slot still holds the
+// corresponding scalar. Property-backed references need Zend's type checks.
+template <typename T>
+static inline void commitRefWrapNumber(Reference &reference, T value) {
+    static_assert(std::is_same_v<T, Int> || std::is_same_v<T, Float>);
+    if (reference.hasTypedReference()) {
+        reference = Variant(value);
+    } else {
+        php::move(value, reference.unwrap_ptr());
+        throwErrorIfOccurred();
+    }
+}
+
 static inline String copyRefWrapString(const Reference &reference) {
     if (UNEXPECTED(!reference.isString())) {
         refWrapTypeError("string", reference);
@@ -191,7 +204,7 @@ class RefWrap<Int> final {
             const bool proxy_changed = proxy_ != initial_;
             if (proxy_changed && (!source_changed || current == proxy_)) {
                 PHPX_TRY {
-                    reference_ = Variant(proxy_);
+                    detail::commitRefWrapNumber(reference_, proxy_);
                 } PHPX_CATCH_ALL {
                 }
             }
@@ -204,7 +217,7 @@ class RefWrap<Int> final {
         reference_ = Variant(value);
     }
 
-    explicit RefWrap(const Reference &reference) : reference_(reference) {
+    explicit RefWrap(Reference reference) : reference_(std::move(reference)) {
         if (UNEXPECTED(!reference_.isInt())) {
             detail::refWrapTypeError("int", reference_);
         }
@@ -247,7 +260,7 @@ class RefWrap<Int> final {
                 detail::refWrapConflictError("int");
             }
             if (proxy_changed) {
-                reference_ = Variant(proxy_);
+                detail::commitRefWrapNumber(reference_, proxy_);
             }
         }
         committed_ = true;
@@ -277,7 +290,7 @@ class RefWrap<Float> final {
             const bool proxy_changed = proxy_ != initial_;
             if (proxy_changed && (!source_changed || current == proxy_)) {
                 PHPX_TRY {
-                    reference_ = Variant(proxy_);
+                    detail::commitRefWrapNumber(reference_, proxy_);
                 } PHPX_CATCH_ALL {
                 }
             }
@@ -290,7 +303,7 @@ class RefWrap<Float> final {
         reference_ = Variant(value);
     }
 
-    explicit RefWrap(const Reference &reference) : reference_(reference) {
+    explicit RefWrap(Reference reference) : reference_(std::move(reference)) {
         if (UNEXPECTED(!reference_.isFloat())) {
             detail::refWrapTypeError("float", reference_);
         }
@@ -333,7 +346,7 @@ class RefWrap<Float> final {
                 detail::refWrapConflictError("float");
             }
             if (proxy_changed) {
-                reference_ = Variant(proxy_);
+                detail::commitRefWrapNumber(reference_, proxy_);
             }
         }
         committed_ = true;
@@ -373,11 +386,11 @@ class RefWrap<Bool> final {
         reference_ = Variant(value);
     }
 
-    explicit RefWrap(const Reference &reference) : reference_(reference) {
-        if (UNEXPECTED(!reference.isBool())) {
-            detail::refWrapTypeError("bool", reference);
+    explicit RefWrap(Reference reference) : reference_(std::move(reference)) {
+        if (UNEXPECTED(!reference_.isBool())) {
+            detail::refWrapTypeError("bool", reference_);
         }
-        proxy_ = initial_ = reference.toBool();
+        proxy_ = initial_ = reference_.toBool();
         typed_ = &proxy_;
     }
 
