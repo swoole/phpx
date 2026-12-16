@@ -41,6 +41,7 @@
             ],
             "sources": [
                 "src/core/array.cc",
+                "src/core/array_call.cc",
                 "src/core/base.cc",
                 "src/core/big_float_nano.cc",
                 "src/core/big_int_nano.cc",
