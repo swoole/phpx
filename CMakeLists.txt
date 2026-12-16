@@ -427,8 +427,9 @@ file(GLOB_RECURSE HEADER_FILES include/*.h)
 add_library(phpx SHARED ${SRC_FILES})
 
 if (IS_WINDOWS)
+    # PHPX consumes php8[ts].dll. PHP_EXPORTS would also mark PHP's
+    # data symbols for export instead of importing them through php8[ts].lib.
     target_compile_definitions(phpx PUBLIC
-        PHP_EXPORTS
         ZEND_WIN32
         PHP_WIN32
         ENABLE_INTSAFE_SIGNED_FUNCTIONS

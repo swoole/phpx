@@ -66,7 +66,12 @@ extern "C" {
 /**
  * All API names must be in lowercase camel case.
  */
+// CMake defines phpx_EXPORTS only while building the PHPX shared library.
+#if defined(PHP_WIN32) && defined(phpx_EXPORTS)
+#define PHPX_API __declspec(dllexport)
+#else
 #define PHPX_API PHPAPI
+#endif
 #define PHPX_UNSAFE
 
 #include "phpx_native_gc.h"

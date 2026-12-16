@@ -1393,8 +1393,8 @@ Variant unserializeValue(const Variant &value, const Array *options) {
     const unsigned char *end = data + length;
     if (configured && !EG(exception)) {
         // var_tmp_var() is PHPAPI. Its Zend-owned storage keeps nested results
-        // alive in the reference table shared with native PHP callers, without
-        // accessing basic_globals_id, which Windows PHP does not export.
+        // alive in the reference table shared with native PHP callers without
+        // depending on the layout of the standard extension globals.
         zval *target = var_tmp_var(&context.data);
         parsed = php_var_unserialize(target, &data, end, &context.data);
         if (parsed) {
