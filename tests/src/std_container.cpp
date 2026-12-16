@@ -388,3 +388,58 @@ TEST(std_container_box, different_container_types) {
     map.offsetSet(1, 42);
     ASSERT_EQ(map.size(), 1u);
 }
+
+TEST(std_container_init, box_copy_is_independent_and_checks_type_and_kind) {
+    using Vector = StdVector<Int>;
+    Array data;
+    data.append(10);
+    Var source = makeStdContainer<Vector, Int>(41, data);
+    Var copy = copyStdBox<Vector>(41, source);
+    auto &original = toStdContainer<Vector>(source, 41);
+    auto &result = toStdContainer<Vector>(copy, 41);
+    result[0] = 20;
+    original.push_back(30);
+    EXPECT_EQ(original[0], 10);
+    EXPECT_EQ(result.size(), 1u);
+    try_call([&]() { copyStdBox<Vector>(42, source); }, "type mismatch");
+    try_call([&]() { copyStdBox<StdArray<Int, 1>>(41, source); }, "type mismatch");
+}
+
+TEST(std_container_init, sequence_requires_list_and_checks_every_row) {
+    using Matrix = StdArray<StdArray<Int, 2>, 2>;
+    Array input;
+    input.append(Array{1, 2});
+    input.append(Array{3, 4});
+    Var grid = makeStdContainer<Matrix, Int>(43, input);
+    EXPECT_EQ(toStdContainer<Matrix>(grid, 43)[1][1], 4);
+    input.set(1, Array{3});
+    try_call([&]() { makeStdContainer<Matrix, Int>(43, input); }, "expects 2 elements");
+    Array sparse;
+    sparse.set(2, 9);
+    try_call([&]() { makeStdContainer<StdVector<Int>, Int>(44, sparse); }, "expects a list");
+}
+
+TEST(std_container_init, maps_preserve_keys_and_check_mixed_input) {
+    using HashMap = StdMap<Int, Int>;
+    using SortedMap = StdOrderedMap<String, Int>;
+    Array input;
+    input.set(-5, 18);
+    Var result = makeStdContainer<HashMap, Int>(45, input);
+    EXPECT_EQ(toStdContainer<HashMap>(result, 45).offsetGet(-5), 18);
+    input.set("k", 19);
+    try_call([&]() { makeStdContainer<HashMap, Int>(45, input); }, "must be int");
+    try_call([&]() { makeStdContainer<SortedMap, Int>(46, input); }, "must be string");
+    try_call([]() { makeStdContainer<SortedMap, Int>(46, Array{}); }, "int keys");
+}
+
+TEST(std_container_init, bool_vector_preserves_values_when_copied) {
+    using Flags = StdVector<Bool>;
+    Array input{true, false};
+    Var result = makeStdContainer<Flags, Bool>(47, input);
+    auto &flags = toStdContainer<Flags>(result, 47);
+    const Flags copy(flags);
+    flags[0] = false;
+    EXPECT_TRUE(copy.offsetGet(0));
+    EXPECT_FALSE(copy[1]);
+    EXPECT_FALSE(flags.offsetGet(0));
+}

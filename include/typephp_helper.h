@@ -8,6 +8,7 @@
 #include <typephp_array_probe.h>
 #include <typephp_array_write.h>
 #include <typephp_mixed_string.h>
+#include <typephp_std_container.h>
 #include <std/math.h>
 
 #include <zend_attributes.h>
@@ -1019,23 +1020,6 @@ class PHPX_API UserCodeScopeGuard final {
     zend_function *function_ = nullptr;
     zend_class_entry *previous_scope_ = nullptr;
 };
-[[noreturn]] static inline void throwStdContainerTypeMismatch() {
-    throwException(zend_ce_type_error, "std container type mismatch");
-    std::abort();
-}
-template <typename T>
-static inline T &toStdContainer(Var &var, uint32_t type_id) {
-    auto *base_box = var.toBox<Box>();
-    if (UNEXPECTED(base_box->getTypeInfo() != type_id)) {
-        throwStdContainerTypeMismatch();
-    }
-    auto *box = dynamic_cast<StdContainerBox<T> *>(base_box);
-    if (UNEXPECTED(box == nullptr)) {
-        throwStdContainerTypeMismatch();
-    }
-    return box->container;
-}
-
 static inline Variant aotExit() {
     std::exit(0);
     return null;

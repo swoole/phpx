@@ -694,6 +694,10 @@ class StdVector : public StdContainerIterationState {
         data_ = std::move(other.data_);
         return *this;
     }
+    void reserve(std::size_t count) {
+        assertStructureMutable();
+        data_.reserve(count);
+    }
     void push_back(const T &value) {
         assertStructureMutable();
         data_.push_back(value);
@@ -708,10 +712,10 @@ class StdVector : public StdContainerIterationState {
     void offsetSet(Int index, T &&value) {
         data_[safeIndex(index, data_.size())] = std::move(value);
     }
-    const T &offsetGet(Int index) const {
+    typename std::vector<T>::const_reference offsetGet(Int index) const {
         return data_[safeIndex(index, data_.size())];
     }
-    T &offsetGet(Int index) {
+    typename std::vector<T>::reference offsetGet(Int index) {
         return data_[safeIndex(index, data_.size())];
     }
     void offsetUnset(Int index) {
@@ -723,10 +727,10 @@ class StdVector : public StdContainerIterationState {
     std::size_t size() const noexcept {
         return data_.size();
     }
-    T &operator[](Int index) {
+    typename std::vector<T>::reference operator[](Int index) {
         return offsetGet(index);
     }
-    const T &operator[](Int index) const {
+    typename std::vector<T>::const_reference operator[](Int index) const {
         return offsetGet(index);
     }
     void fill(const T &value) {
@@ -765,6 +769,8 @@ class StdOrderedMap : public StdContainerIterationState {
     std::map<K, T, Compare> data_;
 
   public:
+    using key_type = K;
+
     StdOrderedMap() = default;
     StdOrderedMap(const StdOrderedMap &other) : data_(other.data_) {}
     StdOrderedMap(StdOrderedMap &&other) {
@@ -872,6 +878,8 @@ class StdMap : public StdContainerIterationState {
     std::unordered_map<K, T, Hash, Equal> data_;
 
   public:
+    using key_type = K;
+
     StdMap() = default;
     StdMap(const StdMap &other) : data_(other.data_) {}
     StdMap(StdMap &&other) {
@@ -888,6 +896,10 @@ class StdMap : public StdContainerIterationState {
         other.assertStructureMutable();
         data_ = std::move(other.data_);
         return *this;
+    }
+    void reserve(std::size_t count) {
+        assertStructureMutable();
+        data_.reserve(count);
     }
     void offsetSet(const K &key, const T &value) {
         auto iterator = data_.find(key);
