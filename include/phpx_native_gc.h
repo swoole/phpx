@@ -246,6 +246,10 @@ class PHPX_API NativeContainerRootFrameBase {
     NativeContainerRootFrameBase(const NativeContainerRootFrameBase &) = delete;
     NativeContainerRootFrameBase &operator=(const NativeContainerRootFrameBase &) = delete;
 
+    // Shutdown detaches all frames before running any Native finalizers,
+    // including frames owned by another module in the same request.
+    bool isActive() const noexcept;
+
     NativeContainerRootFrameBase *previous() const noexcept {
         return previous_;
     }
@@ -276,9 +280,21 @@ static inline void markNativeContainerEntry(const Entry &entry, NativeMarker &ma
     }
 }
 
+template <typename T, std::size_t N>
+class StdArray;
+
+template <typename T, std::size_t N>
+static inline void markNativeContainerEntry(const StdArray<T, N> &array, NativeMarker &marker) noexcept {
+    for (const auto &entry : array) {
+        markNativeContainerEntry(entry, marker);
+    }
+}
+
 template <typename Container>
 class NativeContainerRootFrame final : private NativeContainerRootFrameBase {
   public:
+    using NativeContainerRootFrameBase::isActive;
+
     explicit NativeContainerRootFrame(const Container &container) noexcept
         : NativeContainerRootFrameBase(&container, traceContainer) {}
 

@@ -211,8 +211,12 @@ NativeContainerRootFrameBase::NativeContainerRootFrameBase(const void *container
     native_container_root_top = this;
 }
 
+bool NativeContainerRootFrameBase::isActive() const noexcept {
+    return requestEpoch_ == native_root_request_epoch;
+}
+
 NativeContainerRootFrameBase::~NativeContainerRootFrameBase() noexcept {
-    if (requestEpoch_ != native_root_request_epoch) {
+    if (!isActive()) {
         return;
     }
     if (newer_ != nullptr) {

@@ -1,4 +1,5 @@
 #include "phpx_test.h"
+#include "typephp_native_static.h"
 
 #include <stdexcept>
 
@@ -309,6 +310,51 @@ TEST(native_gc, request_root_keeps_global_slot_alive) {
     EXPECT_EQ(0u, php::nativeGcStats().objectCount);
     EXPECT_EQ(1, counters.finalized);
     EXPECT_EQ(1, counters.destroyed);
+}
+
+TEST(native_gc, static_containers_reuse_storage_but_not_request_contents) {
+    using Node = NativeGcNode *;
+    php::NativeStaticContainer<php::StdMap<php::Str, Node>> map;
+    php::NativeStaticContainer<php::StdVector<Node>> vector;
+    php::NativeStaticContainer<php::StdOrderedMap<php::Int, Node>> ordered;
+    php::NativeStaticContainer<php::StdArray<php::StdArray<Node, 3>, 2>> grid;
+    NativeGcCounters counters;
+    Node *buffer = nullptr;
+    for (int request = 0; request < 2; ++request) {
+        map.requestInit();
+        vector.requestInit();
+        ordered.requestInit();
+        grid.requestInit();
+        EXPECT_EQ(0u, map.get().size());
+        EXPECT_EQ(0u, vector.get().size());
+        EXPECT_EQ(0u, ordered.get().size());
+        EXPECT_EQ(nullptr, grid.get()[1][2]);
+        auto makeNode = [&]() {
+            auto *node = php::nativeNew<NativeGcNode>(nativeNodeType);
+            node->counters = &counters;
+            return node;
+        };
+        map.get().offsetSet(php::Str("key"), makeNode());
+        vector.get().push_back(makeNode());
+        ordered.get().offsetSet(7, makeNode());
+        grid.get()[1][2] = makeNode();
+        if (request == 0) {
+            buffer = &vector.get().offsetGet(0);
+        } else {
+            EXPECT_EQ(buffer, &vector.get().offsetGet(0));
+        }
+        php::nativeGcCollect();
+        EXPECT_EQ(4 * request, counters.destroyed);
+        php::request_shutdown();
+        EXPECT_EQ(4 * (request + 1), counters.destroyed);
+        // Another module can shut the heap down before this module cleans up.
+        try_call([&]() { map.get(); }, "outside an active request");
+        map.requestShutdown();
+        vector.requestShutdown();
+        ordered.requestShutdown();
+        grid.requestShutdown();
+        php::request_init();
+    }
 }
 
 TEST(native_gc, container_root_frames_follow_sequence_and_map_elements) {

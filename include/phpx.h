@@ -717,6 +717,9 @@ class StdVector : public StdContainerIterationState {
     void offsetUnset(Int index) {
         data_[safeIndex(index, data_.size())] = T{};
     }
+    void clearForRequestShutdown() noexcept {
+        data_.clear();
+    }
     std::size_t size() const noexcept {
         return data_.size();
     }
@@ -835,6 +838,9 @@ class StdOrderedMap : public StdContainerIterationState {
             data_.erase(iterator);
         }
     }
+    void clearForRequestShutdown() noexcept {
+        data_.clear();
+    }
     std::size_t size() const noexcept {
         return data_.size();
     }
@@ -938,6 +944,9 @@ class StdMap : public StdContainerIterationState {
             assertStructureMutable();
             data_.erase(iterator);
         }
+    }
+    void clearForRequestShutdown() noexcept {
+        data_.clear();
     }
     std::size_t size() const noexcept {
         return data_.size();
