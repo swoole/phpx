@@ -376,3 +376,52 @@ TEST(compiled_closure, trailing_captures_preserve_ownership_clone_and_late_gc_ed
     ASSERT_TRUE(weak_closure.call("get").isNull());
     ASSERT_TRUE(weak_object.call("get").isNull());
 }
+
+TEST(compiled_closure, recovery_matches_types_not_captures_or_parameter_names) {
+    static const CompiledClosureSignature typed{
+        [](INTERNAL_FUNCTION_PARAMETERS) { RETVAL_LONG(7); },
+        {{"x", false, false, true, MAY_BE_STRING}, {"n", true, false, true, MAY_BE_LONG}},
+        ClosureStrictTypes::Enabled, false, MAY_BE_LONG};
+    auto fn = newCompiledClosure(typed);
+    ClosureSignature signature(MAY_BE_LONG, {{MAY_BE_STRING, false}, {MAY_BE_LONG, true}});
+    ASSERT_EQ(signature.check(fn).object(), fn.object());
+    auto reflection = newObject("ReflectionFunction", {fn});
+    ASSERT_EQ(reflection.call("getReturnType").toObject().call("getName").toString(), "int");
+    auto params = reflection.call("getParameters").toArray();
+    ASSERT_EQ(params.get(0).toObject().call("getType").toObject().call("getName").toString(), "string");
+    ClosureSignature wrong_ref(MAY_BE_LONG, {{MAY_BE_STRING, false}, {MAY_BE_LONG, false}});
+    ClosureSignature wrong_type(MAY_BE_LONG, {{MAY_BE_LONG, false}, {MAY_BE_LONG, true}});
+    ClosureSignature wrong_result(MAY_BE_BOOL, {{MAY_BE_STRING, false}, {MAY_BE_LONG, true}});
+    try_call([&]() { wrong_ref.check(fn); }, "matching std::func");
+    try_call([&]() { wrong_type.check(fn); }, "matching std::func");
+    try_call([&]() { wrong_result.check(fn); }, "matching std::func");
+    try_call([&]() { signature.check(newCompiledClosure(sumSignature(), {1})); }, "matching std::func");
+}
+
+TEST(compiled_closure, recovery_verifies_php_closures_and_rejects_erased_declarations) {
+    ClosureSignature signature(MAY_BE_LONG, {{MAY_BE_STRING, false}});
+    auto php_fn = eval("return fn(string $text): int => strlen($text);");
+    ASSERT_EQ(signature.check(php_fn)({"hello"}).toInt(), 5);
+    for (const auto *source : {
+             "return fn($s): int => 1;", "return fn(string $s) => 1;",
+             "return fn(?string $s): int => 1;", "return fn(string &$s): int => 1;",
+             "return fn(string $s = ''): int => 1;", "return fn(string ...$s): int => 1;",
+             "return strlen(...);", "return 'strlen';", "return new stdClass;"}) {
+        auto value = eval(source);
+        try_call([&]() { signature.check(value); }, "matching std::func");
+    }
+    auto mixed = eval("return fn(mixed $x): mixed => $x;");
+    ClosureSignature any(MAY_BE_ANY, {{MAY_BE_ANY, false}});
+    ASSERT_EQ(any.check(mixed).object(), mixed.toObject().object());
+    try_call([&]() { any.check(eval("return fn($x): mixed => $x;")); }, "matching std::func");
+}
+
+TEST(compiled_closure, recovery_preserves_zero_argument_legacy_closures) {
+    ClosureFn callback = [](INTERNAL_FUNCTION_PARAMETERS, Object &, Args &) -> Variant { return 42; };
+    auto fn = newClosureWithParameters(callback, {}, {}, nullptr, {}, ClosureStrictTypes::Enabled, MAY_BE_LONG);
+    ClosureSignature signature(MAY_BE_LONG, {});
+    auto copy = signature.check(fn);
+    fn.unset();
+    ASSERT_EQ(copy().toInt(), 42);
+    try_call([&]() { signature.check(newClosure(callback)); }, "matching std::func");
+}

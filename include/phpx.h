@@ -3369,6 +3369,25 @@ struct ClosureParameter {
     bool by_ref;
     bool variadic;
     bool required;
+    uint32_t type_mask = 0; // Zero means undeclared, distinct from MAY_BE_ANY.
+};
+
+struct ClosureParameterType {
+    uint32_t type_mask;
+    bool by_ref;
+};
+
+class ClosureSignature {
+    uint64_t type_id_;
+    uint32_t result_mask_;
+    std::vector<ClosureParameterType> parameters_;
+
+  public:
+    PHPX_API ClosureSignature(uint32_t result_mask, std::initializer_list<ClosureParameterType> parameters);
+    PHPX_API Object check(const Variant &value) const;
+
+  private:
+    bool matches(const zend_function *function) const;
 };
 
 enum class ClosureStrictTypes : uint8_t {
@@ -3391,7 +3410,8 @@ extern Object newClosureWithParameters(const ClosureFn &fn,
                                        const Object &_this,
                                        zend_class_entry *scope,
                                        std::initializer_list<ClosureParameter> parameters,
-                                       ClosureStrictTypes strict_types);
+                                       ClosureStrictTypes strict_types,
+                                       uint32_t result_mask = 0);
 // A compiled signature has static lifetime. Its immutable Zend arg_info and
 // names are shared across instances and requests; captures remain per object.
 class CompiledClosureSignature {
@@ -3407,7 +3427,8 @@ class CompiledClosureSignature {
     PHPX_API CompiledClosureSignature(zif_handler handler,
                                       std::initializer_list<ClosureParameter> parameters,
                                       ClosureStrictTypes strict_types = ClosureStrictTypes::Disabled,
-                                      bool context_required = true);
+                                      bool context_required = true,
+                                      uint32_t result_mask = 0);
     CompiledClosureSignature(const CompiledClosureSignature &) = delete;
     CompiledClosureSignature &operator=(const CompiledClosureSignature &) = delete;
 };

@@ -23,6 +23,10 @@
 
 namespace php {
 
+// For typed PHPX closures, reserve two slots before arg_info[0]. Zend owns
+// the layout of [-1] (return type). The private prefix [-2] holds the ID.
+static constexpr size_t signature_prefix = 2;
+
 static void freeClosureFunction(zend_function *function) {
     if (function == nullptr) {
         return;
@@ -34,7 +38,7 @@ static void freeClosureFunction(zend_function *function) {
         for (uint32_t i = 0; i < parameter_count; i++) {
             zend_string_release(arg_info[i].name);
         }
-        efree(arg_info);
+        efree(arg_info - ((function->common.fn_flags & ZEND_ACC_HAS_RETURN_TYPE) ? signature_prefix : 0));
     }
     efree(function);
 }
@@ -159,13 +163,119 @@ static zend_object *newClosureCarrier(const ClosureFn &fn,
     return &carrier->std;
 }
 
+// Zend also uses fake closures to wrap named functions. This private,
+// persistent name is shared by our anonymous entries, even without a carrier.
+static zend_string *anonymousClosureName() {
+    static const String name(ZEND_STRL("{closure}"), true);
+    return name.str();
+}
+
+static zend_arg_info closureParameterInfo(zend_string *name, const ClosureParameter &parameter) {
+    zend_arg_info info{};
+    info.name = name;
+    info.type = ZEND_TYPE_INIT_MASK(parameter.type_mask |
+        static_cast<uint32_t>(_ZEND_ARG_INFO_FLAGS(parameter.by_ref, parameter.variadic, 0)));
+    return info;
+}
+
+// A nonzero nibble for the result followed by one per parameter. Bit 3
+// distinguishes references. Longer or unsupported signatures use exact checks.
+static uint64_t closureTypeCode(uint32_t mask) {
+    switch (mask) {
+    case MAY_BE_LONG: return 1;
+    case MAY_BE_DOUBLE: return 2;
+    case MAY_BE_BOOL: return 3;
+    case MAY_BE_STRING: return 4;
+    case MAY_BE_ARRAY: return 5;
+    case MAY_BE_OBJECT: return 6;
+    case MAY_BE_ANY: return 7;
+    case MAY_BE_VOID: return 8;
+    default: return 0;
+    }
+}
+
+template <typename Parameter>
+static uint64_t closureTypeId(uint32_t result, const Parameter *parameters, size_t count) {
+    uint64_t id = closureTypeCode(result);
+    if (!id || count > 15) {
+        return 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto code = closureTypeCode(parameters[i].type_mask);
+        if (!code || code >= 8) {
+            return 0;
+        }
+        id = (id << 4) | code | (parameters[i].by_ref ? 8 : 0);
+    }
+    return id;
+}
+
+static void storeClosureTypeId(zend_arg_info *prefix, uint64_t id) {
+    static_assert(sizeof(*prefix) >= sizeof(id));
+    memcpy(prefix, &id, sizeof(id));
+}
+
+ClosureSignature::ClosureSignature(uint32_t result_mask, std::initializer_list<ClosureParameterType> parameters)
+    : type_id_(closureTypeId(result_mask, parameters.begin(), parameters.size())),
+      result_mask_(result_mask), parameters_(parameters) {}
+
+bool ClosureSignature::matches(const zend_function *function) const {
+    const auto &fn = function->common;
+    if (fn.type == ZEND_INTERNAL_FUNCTION) {
+        if (fn.function_name != anonymousClosureName() || !(fn.fn_flags & ZEND_ACC_USER_ARG_INFO)) {
+            return false;
+        }
+    } else if (fn.type != ZEND_USER_FUNCTION || (fn.fn_flags & ZEND_ACC_FAKE_CLOSURE)) {
+        return false;
+    }
+    if (!(fn.fn_flags & ZEND_ACC_CLOSURE) || !(fn.fn_flags & ZEND_ACC_HAS_RETURN_TYPE) ||
+        (fn.fn_flags & (ZEND_ACC_VARIADIC | ZEND_ACC_RETURN_REFERENCE | ZEND_ACC_GENERATOR)) ||
+        fn.num_args != parameters_.size() || fn.required_num_args != fn.num_args || !fn.arg_info) {
+        return false;
+    }
+    const auto *arg = fn.arg_info;
+    if (fn.type == ZEND_INTERNAL_FUNCTION && type_id_) {
+        uint64_t id;
+        memcpy(&id, arg - signature_prefix, sizeof(id));
+        return id == type_id_;
+    }
+    if (!ZEND_TYPE_IS_ONLY_MASK(arg[-1].type) || ZEND_TYPE_PURE_MASK(arg[-1].type) != result_mask_) {
+        return false;
+    }
+    for (const auto &expected : parameters_) {
+        if (!ZEND_TYPE_IS_ONLY_MASK(arg->type) || ZEND_TYPE_PURE_MASK(arg->type) != expected.type_mask ||
+            ZEND_ARG_SEND_MODE(arg) != (expected.by_ref ? ZEND_SEND_BY_REF : ZEND_SEND_BY_VAL)) {
+            return false;
+        }
+        ++arg;
+    }
+    return true;
+}
+
+Object ClosureSignature::check(const Variant &value) const {
+    const auto *object = value.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(object) != IS_OBJECT || Z_OBJCE_P(object) != zend_ce_closure ||
+                   !matches(zend_get_closure_method_def(Z_OBJ_P(object))))) {
+        throwExceptionEx(zend_ce_type_error, 0, "Expected an anonymous Closure with a matching std::func signature");
+        ZEND_UNREACHABLE();
+    }
+    return Object(Z_OBJ_P(object));
+}
+
 CompiledClosureSignature::CompiledClosureSignature(zif_handler handler,
                                                    std::initializer_list<ClosureParameter> parameters,
                                                    ClosureStrictTypes strict_types,
-                                                   bool context_required)
+                                                   bool context_required,
+                                                   uint32_t result_mask)
     : handler_(handler), context_required_(context_required) {
-    parameters_.reserve(parameters.size());
+    parameters_.reserve(parameters.size() + (result_mask ? signature_prefix : 0));
     flags_ = ZEND_ACC_USER_ARG_INFO;
+    if (result_mask) {
+        parameters_.resize(signature_prefix);
+        storeClosureTypeId(parameters_.data(), closureTypeId(result_mask, parameters.begin(), parameters.size()));
+        parameters_.back().type = ZEND_TYPE_INIT_MASK(result_mask);
+        flags_ |= ZEND_ACC_HAS_RETURN_TYPE;
+    }
     if (strict_types == ClosureStrictTypes::Enabled) {
         flags_ |= ZEND_ACC_STRICT_TYPES;
     }
@@ -174,11 +284,10 @@ CompiledClosureSignature::CompiledClosureSignature(zif_handler handler,
         // string without using Zend's request or intern-pool state. Reflection
         // and concurrent ZTS requests can therefore share these names safely.
         String name(parameter.name, strlen(parameter.name), true);
-        zend_arg_info info{};
-        info.name = name.str();
-        info.type = ZEND_TYPE_INIT_NONE(static_cast<uint32_t>(
-            _ZEND_ARG_INFO_FLAGS(parameter.by_ref ? 1 : 0, parameter.variadic ? 1 : 0, 0)));
-        parameters_.push_back(info);
+        parameters_.push_back(closureParameterInfo(name.str(), parameter));
+        if (parameter.type_mask) {
+            flags_ |= ZEND_ACC_HAS_TYPE_HINTS;
+        }
         required_count_ += parameter.required;
         if (parameter.variadic) {
             flags_ |= ZEND_ACC_VARIADIC;
@@ -207,16 +316,16 @@ Object newCompiledClosure(const CompiledClosureSignature &signature,
     // zend_create_fake_closure copies the function header. Only the immutable
     // arg_info must outlive this stack descriptor, not the descriptor itself.
     zend_internal_function function{};
-    static const String function_name(ZEND_STRL("{closure}"), true);
+    const auto prefix = (signature.flags_ & ZEND_ACC_HAS_RETURN_TYPE) ? signature_prefix : 0;
     function.type = ZEND_INTERNAL_FUNCTION;
     function.handler = signature.handler_;
-    function.function_name = function_name.str();
+    function.function_name = anonymousClosureName();
     function.fn_flags = signature.flags_;
     // Nano declares this field as zend_arg_info*, while standard PHP uses
     // zend_internal_arg_info*. ZEND_ACC_USER_ARG_INFO selects our shared layout.
     function.arg_info = reinterpret_cast<decltype(function.arg_info)>(
-        const_cast<zend_arg_info *>(signature.parameters_.data()));
-    function.num_args = static_cast<uint32_t>(signature.parameters_.size())
+        const_cast<zend_arg_info *>(signature.parameters_.data()) + prefix);
+    function.num_args = static_cast<uint32_t>(signature.parameters_.size() - prefix)
         - ((signature.flags_ & ZEND_ACC_VARIADIC) != 0);
     function.required_num_args = signature.required_count_;
     // A carrier needs an object scope for its binding. Without a carrier a
@@ -268,11 +377,11 @@ static Object newClosureImpl(const ClosureFn &fn,
                              zend_class_entry *scope,
                              const ClosureParameter *parameters,
                              uint32_t parameter_count,
-                             bool strict_types = false) {
+                             bool strict_types = false,
+                             uint32_t result_mask = 0) {
     auto func = (zend_function *) emalloc(sizeof(zend_internal_function));
     memset(func, 0, sizeof(zend_internal_function));
 
-    String fnName("{closure}");
     func->type = ZEND_INTERNAL_FUNCTION;
     func->internal_function.handler = [](INTERNAL_FUNCTION_PARAMETERS) {
         try {
@@ -295,17 +404,26 @@ static Object newClosureImpl(const ClosureFn &fn,
             // PHPX call boundary converts it back to a C++ exception.
         }
     };
-    func->internal_function.function_name = fnName.str();
+    func->internal_function.function_name = anonymousClosureName();
     if (strict_types) {
         func->common.fn_flags |= ZEND_ACC_STRICT_TYPES;
     }
-    if (parameter_count != 0) {
-        auto *arg_info = static_cast<zend_arg_info *>(ecalloc(parameter_count, sizeof(zend_arg_info)));
+    if (parameter_count != 0 || result_mask) {
+        const auto slots = parameter_count + (result_mask ? signature_prefix : 0);
+        auto *arg_info = static_cast<zend_arg_info *>(ecalloc(slots, sizeof(zend_arg_info)));
+        if (result_mask) {
+            storeClosureTypeId(arg_info, closureTypeId(result_mask, parameters, parameter_count));
+            arg_info += signature_prefix;
+            arg_info[-1].type = ZEND_TYPE_INIT_MASK(result_mask);
+            func->common.fn_flags |= ZEND_ACC_HAS_RETURN_TYPE;
+        }
         for (uint32_t index = 0; index < parameter_count; index++) {
             const auto &parameter = parameters[index];
-            arg_info[index].name = zend_string_init(parameter.name, strlen(parameter.name), false);
-            arg_info[index].type = ZEND_TYPE_INIT_NONE(static_cast<uint32_t>(
-                _ZEND_ARG_INFO_FLAGS(parameter.by_ref ? 1 : 0, parameter.variadic ? 1 : 0, 0)));
+            auto *name = zend_string_init(parameter.name, strlen(parameter.name), false);
+            arg_info[index] = closureParameterInfo(name, parameter);
+            if (parameter.type_mask) {
+                func->common.fn_flags |= ZEND_ACC_HAS_TYPE_HINTS;
+            }
             if (parameter.required) {
                 func->common.required_num_args++;
             }
@@ -365,7 +483,8 @@ Object newClosureWithParameters(const ClosureFn &fn,
                                 const Object &_this,
                                 zend_class_entry *scope,
                                 std::initializer_list<ClosureParameter> parameters,
-                                ClosureStrictTypes strict_types) {
+                                ClosureStrictTypes strict_types,
+                                uint32_t result_mask) {
     return newClosureImpl(
         fn,
         uses,
@@ -373,7 +492,8 @@ Object newClosureWithParameters(const ClosureFn &fn,
         scope,
         parameters.begin(),
         static_cast<uint32_t>(parameters.size()),
-        strict_types == ClosureStrictTypes::Enabled);
+        strict_types == ClosureStrictTypes::Enabled,
+        result_mask);
 }
 
 static bool isRelativeCallableClass(const zval *callable) {
