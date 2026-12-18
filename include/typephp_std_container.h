@@ -40,6 +40,9 @@ inline auto readStdElement(zval *value, zend_class_entry *ce, const char *kind, 
         if (EXPECTED(Z_TYPE_P(value) == IS_DOUBLE)) {
             return Z_DVAL_P(value);
         }
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return static_cast<Float>(Z_LVAL_P(value));
+        }
         expected = "float";
     } else if constexpr (std::is_same_v<Element, Bool>) {
         if (EXPECTED(Z_TYPE_P(value) == IS_TRUE || Z_TYPE_P(value) == IS_FALSE)) {

@@ -821,6 +821,10 @@ class StdOrderedMap : public StdContainerIterationState {
         assertStructureMutable();
         data_.emplace(key, std::move(value));
     }
+    const T *findValue(const K &key) const {
+        auto iterator = data_.find(key);
+        return iterator == data_.end() ? nullptr : &iterator->second;
+    }
     const T &offsetGet(const K &key) const {
         auto iterator = data_.find(key);
         if (UNEXPECTED(iterator == data_.end())) {
@@ -936,6 +940,10 @@ class StdMap : public StdContainerIterationState {
         }
         assertStructureMutable();
         data_.emplace(key, std::move(value));
+    }
+    const T *findValue(const K &key) const {
+        auto iterator = data_.find(key);
+        return iterator == data_.end() ? nullptr : &iterator->second;
     }
     const T &offsetGet(const K &key) const {
         auto iterator = data_.find(key);
@@ -3391,20 +3399,25 @@ struct ClosureParameter {
     bool variadic;
     bool required;
     uint32_t type_mask = 0; // Zero means undeclared, distinct from MAY_BE_ANY.
+    const char *class_name = nullptr;
 };
 
 struct ClosureParameterType {
     uint32_t type_mask;
     bool by_ref;
+    const char *class_name = nullptr; // Static signature literal, qualified without a leading backslash.
 };
 
 class ClosureSignature {
     uint64_t type_id_;
     uint32_t result_mask_;
+    const char *result_class_;
     std::vector<ClosureParameterType> parameters_;
 
   public:
-    PHPX_API ClosureSignature(uint32_t result_mask, std::initializer_list<ClosureParameterType> parameters);
+    PHPX_API ClosureSignature(uint32_t result_mask,
+                              std::initializer_list<ClosureParameterType> parameters,
+                              const char *result_class = nullptr);
     PHPX_API bool accepts(const zval *value) const;
     PHPX_API Object check(const Variant &value) const;
 
@@ -3450,7 +3463,8 @@ class CompiledClosureSignature {
                                       std::initializer_list<ClosureParameter> parameters,
                                       ClosureStrictTypes strict_types = ClosureStrictTypes::Disabled,
                                       bool context_required = true,
-                                      uint32_t result_mask = 0);
+                                      uint32_t result_mask = 0,
+                                      const char *result_class = nullptr);
     CompiledClosureSignature(const CompiledClosureSignature &) = delete;
     CompiledClosureSignature &operator=(const CompiledClosureSignature &) = delete;
 };

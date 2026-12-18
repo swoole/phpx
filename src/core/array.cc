@@ -51,9 +51,10 @@ Array toTypedArray(const Array &values,
                    bool string_keys,
                    TypedArrayValueType value_type,
                    zend_class_entry *value_class) {
-    bool has_references = false;
+    bool needs_copy = false;
     for (auto entry : values) {
-        has_references |= entry.value.isReference();
+        const bool widen = value_type == TypedArrayValueType::Float && entry.value.isInt();
+        needs_copy |= entry.value.isReference() || widen;
         if (string_keys ? !entry.key.isString() : !entry.key.isInt()) {
             throwExceptionEx(zend_ce_type_error, 0,
                              "Typed array key must be %s, %s given",
@@ -62,7 +63,7 @@ Array toTypedArray(const Array &values,
         const bool valid = [&]() {
             switch (value_type) {
                 case TypedArrayValueType::Int: return entry.value.isInt();
-                case TypedArrayValueType::Float: return entry.value.isFloat();
+                case TypedArrayValueType::Float: return entry.value.isFloat() || widen;
                 case TypedArrayValueType::Bool: return entry.value.isBool();
                 case TypedArrayValueType::String: return entry.value.isString();
                 case TypedArrayValueType::Array: return entry.value.isArray();
@@ -78,7 +79,7 @@ Array toTypedArray(const Array &values,
                              "Typed array value has incompatible type %s", entry.value.typeStr());
         }
     }
-    if (!has_references) {
+    if (!needs_copy) {
         return values;
     }
     // Ordinary Zend array duplication preserves shared references. Snapshot
@@ -92,6 +93,10 @@ Array toTypedArray(const Array &values,
             ZVAL_COPY_VALUE(&previous, slot);
             ZVAL_COPY_DEREF(slot, &previous);
             zval_ptr_dtor(&previous);
+        }
+        if (value_type == TypedArrayValueType::Float && Z_TYPE_P(slot) == IS_LONG) {
+            const auto number = static_cast<double>(Z_LVAL_P(slot));
+            ZVAL_DOUBLE(slot, number);
         }
     }
     ZEND_HASH_FOREACH_END();
