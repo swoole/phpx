@@ -6,17 +6,29 @@
 #include <string>
 #include <unordered_map>
 
+namespace {
+bool is_callback_property(const zend_property_info *info);
+}
+
 void typephp_unset_typed_property(zend_object *object, zend_string *member, void **cache_slot) {
     zend_class_entry *ce = object->ce;
     zend_property_info *property_info = zend_get_property_info(ce, member, 1);
 
-    if (property_info != nullptr && ZEND_TYPE_IS_SET(property_info->type)) {
+    if (property_info != nullptr && property_info != ZEND_WRONG_PROPERTY_INFO && ZEND_TYPE_IS_SET(property_info->type)) {
         if (property_info->flags & ZEND_ACC_STATIC) {
             goto std_unset;
         }
 
         zend_uchar pure_mask = ZEND_TYPE_PURE_MASK(property_info->type);
         if (ZEND_TYPE_HAS_NAME(property_info->type)) {
+            if (!(property_info->flags & ZEND_ACC_READONLY) && is_callback_property(property_info)) {
+                // Reset through the normal write path, preserving visibility,
+                // reference handling and destruction order. Never leave UNDEF.
+                zval empty;
+                ZVAL_NULL(&empty);
+                object->handlers->write_property(object, member, &empty, nullptr);
+                return;
+            }
             goto std_unset;
         }
 
@@ -68,11 +80,20 @@ struct CallbackProperty {
 std::shared_mutex callback_mutex;
 std::unordered_map<const zend_property_info *, CallbackProperty> callback_properties;
 
+bool is_callback_property(const zend_property_info *info) {
+    std::shared_lock lock{callback_mutex};
+    return callback_properties.find(info) != callback_properties.end();
+}
+
 bool accepts_callback(const zend_property_info *info, zval *value) {
     if (!info || info == ZEND_WRONG_PROPERTY_INFO || !ZEND_TYPE_HAS_NAME(info->type)) {
         return true;
     }
     ZVAL_DEREF(value);
+    if (Z_TYPE_P(value) == IS_NULL) {
+        // Zend enforces nullability. Only a bound callback has a signature.
+        return true;
+    }
     std::shared_lock lock{callback_mutex};
     const auto it = callback_properties.find(info);
     return it == callback_properties.end() || it->second.signature.accepts(value);

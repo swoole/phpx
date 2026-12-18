@@ -1416,10 +1416,20 @@ PHPX_API php::Variant typephp_write_dynamic_static_property(const php::String &c
                                                            php::Variant value,
                                                            zend_class_entry *scope);
 
+// Empty callback properties are nullable Closure slots. Keep check() strict
+// for explicit toStdFunc conversions and other non-property boundaries.
+static inline php::Object typephp_check_callback_property(const php::Variant &value,
+                                                         const php::ClosureSignature &signature) {
+    return value.isNull() ? php::Object{} : signature.check(value);
+}
+
 // Ordinary instance writes have already verified the signature. An external
 // alias can update a referenced slot without invoking the object handler.
 static inline php::Object typephp_read_callback_property(const php::Variant &slot,
                                                         const php::ClosureSignature &signature) {
+    if (UNEXPECTED(slot.isNull())) {
+        return {};
+    }
     return UNEXPECTED(slot.isReference()) ? signature.check(slot) : php::toObjectExact(slot, zend_ce_closure);
 }
 
