@@ -1402,6 +1402,27 @@ PHPX_API void typephp_unset_typed_property(zend_object *object, zend_string *mem
  */
 PHPX_API void typephp_install_property_handlers(zend_class_entry *class_entry, zend_object_handlers *handlers);
 
+PHPX_API void typephp_register_callback_property(int module_number,
+                                                 zend_class_entry *ce,
+                                                 std::string_view name,
+                                                 php::ClosureSignature signature);
+PHPX_API void typephp_unregister_callback_properties(int module_number);
+PHPX_API void typephp_write_checked_callback(const php::Variant &object,
+                                            const php::String &member,
+                                            const php::Variant &value,
+                                            zend_class_entry *scope);
+PHPX_API php::Variant typephp_write_dynamic_static_property(const php::String &class_name,
+                                                           const php::String &member,
+                                                           php::Variant value,
+                                                           zend_class_entry *scope);
+
+// Ordinary instance writes have already verified the signature. An external
+// alias can update a referenced slot without invoking the object handler.
+static inline php::Object typephp_read_callback_property(const php::Variant &slot,
+                                                        const php::ClosureSignature &signature) {
+    return UNEXPECTED(slot.isReference()) ? signature.check(slot) : php::toObjectExact(slot, zend_ce_closure);
+}
+
 /**
  * Create an AOT object and initialize its runtime property defaults. A class
  * delegates to the saved allocator when an ancestor owns runtime

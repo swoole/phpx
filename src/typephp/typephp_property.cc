@@ -1,7 +1,10 @@
 #include <typephp_helper.h>
 
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
 
 void typephp_unset_typed_property(zend_object *object, zend_string *member, void **cache_slot) {
     zend_class_entry *ce = object->ce;
@@ -54,6 +57,36 @@ std_unset:
 }
 
 namespace {
+
+// Index the actual declaration, including inherited and private slots. Only
+// dynamically resolved writes need this lookup. Never retain a request zval.
+struct CallbackProperty {
+    int module_number;
+    php::ClosureSignature signature;
+};
+
+std::shared_mutex callback_mutex;
+std::unordered_map<const zend_property_info *, CallbackProperty> callback_properties;
+
+bool accepts_callback(const zend_property_info *info, zval *value) {
+    if (!info || info == ZEND_WRONG_PROPERTY_INFO || !ZEND_TYPE_HAS_NAME(info->type)) {
+        return true;
+    }
+    ZVAL_DEREF(value);
+    std::shared_lock lock{callback_mutex};
+    const auto it = callback_properties.find(info);
+    return it == callback_properties.end() || it->second.signature.accepts(value);
+}
+
+bool validate_callback(const zend_property_info *info, zval *value) {
+    if (EXPECTED(accepts_callback(info, value))) {
+        return true;
+    }
+    zend_type_error("Property %s::$%s requires a matching std::func signature",
+                    ZSTR_VAL(info->ce->name),
+                    zend_get_unmangled_property_name(info->name));
+    return false;
+}
 
 zend_function *create_property_hook(zend_class_entry *class_entry,
                                     zend_property_info *property_info,
@@ -257,6 +290,9 @@ zval *write_clone_property(zend_object *object, zend_string *member, zval *value
         return zend_std_write_property(object, member, value, nullptr);
     }
 
+    if (!validate_callback(property_info, value)) {
+        return &EG(error_zval);
+    }
     php::FakeScopeGuard scope_guard{property_info->ce};
     static const char setter_prefix[] = "__typephp_property_set_";
     static const char getter_prefix[] = "__typephp_property_get_";
@@ -342,6 +378,10 @@ zval *write_hook_property(zend_object *object, zend_string *member, zval *value,
         if (find_property_helper(object, member, getter_prefix, sizeof(getter_prefix) - 1) != nullptr) {
             zend_throw_error(nullptr, "Property %s::$%s is read-only", ZSTR_VAL(object->ce->name), ZSTR_VAL(member));
             return &EG(uninitialized_zval);
+        }
+        auto *info = zend_get_property_info(object->ce, member, true);
+        if (UNEXPECTED(!validate_callback(info, value))) {
+            return &EG(error_zval);
         }
         return zend_std_write_property(object, member, value, cache_slot);
     }
@@ -550,6 +590,64 @@ zend_function *typephp_get_parent_property_hook(zend_class_entry *parent_class_e
     // Zend borrows the property name for the lifetime of the trampoline call.
     // Generated TypePHP code passes a persistent literal string here.
     return zend_get_property_hook_trampoline(property_info, kind, property.str());
+}
+
+void typephp_register_callback_property(int module_number,
+                                        zend_class_entry *ce,
+                                        std::string_view name,
+                                        php::ClosureSignature signature) {
+    const auto *info = static_cast<zend_property_info *>(
+        zend_hash_str_find_ptr(&ce->properties_info, name.data(), name.size()));
+    if (UNEXPECTED(!info)) {
+        zend_error_noreturn(E_CORE_ERROR, "Missing callback property on %s", ZSTR_VAL(ce->name));
+    }
+    std::unique_lock lock{callback_mutex};
+    callback_properties.insert_or_assign(info, CallbackProperty{module_number, std::move(signature)});
+}
+
+void typephp_unregister_callback_properties(int module_number) {
+    std::unique_lock lock{callback_mutex};
+    for (auto it = callback_properties.begin(); it != callback_properties.end();) {
+        if (it->second.module_number == module_number) {
+            it = callback_properties.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void typephp_write_checked_callback(const php::Variant &object,
+                                    const php::String &member,
+                                    const php::Variant &value,
+                                    zend_class_entry *scope) {
+    // Only bypass our own dispatch for an accessible, non-hooked declaration.
+    // Zend still enforces property type, visibility and readonly initialization.
+    if (!object.isObject() || object.object()->handlers->write_property != write_hook_property ||
+        (scope && (scope->ce_flags & ZEND_ACC_TRAIT))) {
+        typephp_write_property_scoped(object, member, value, scope);
+        return;
+    }
+    {
+        php::FakeScopeGuard guard{scope};
+        auto *input = const_cast<zval *>(value.unwrap_ptr());
+        zend_std_write_property(object.object(), member.str(), input, nullptr);
+    }
+    php::throwErrorIfOccurred();
+}
+
+php::Variant typephp_write_dynamic_static_property(const php::String &class_name,
+                                                   const php::String &member,
+                                                   php::Variant value,
+                                                   zend_class_entry *scope) {
+    auto *ce = php::getClassEntrySafe(class_name);
+    auto *info = static_cast<zend_property_info *>(zend_hash_find_ptr(&ce->properties_info, member.str()));
+    auto *input = const_cast<zval *>(value.unwrap_ptr());
+    if (validate_callback(info, input)) {
+        php::FakeScopeGuard guard{scope};
+        zend_update_static_property_ex(ce, member.str(), input);
+    }
+    php::throwErrorIfOccurred();
+    return value;
 }
 
 void typephp_install_property_handlers(zend_class_entry *class_entry, zend_object_handlers *handlers) {

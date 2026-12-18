@@ -3405,6 +3405,7 @@ class ClosureSignature {
 
   public:
     PHPX_API ClosureSignature(uint32_t result_mask, std::initializer_list<ClosureParameterType> parameters);
+    PHPX_API bool accepts(const zval *value) const;
     PHPX_API Object check(const Variant &value) const;
 
   private:

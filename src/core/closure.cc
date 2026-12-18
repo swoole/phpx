@@ -252,10 +252,14 @@ bool ClosureSignature::matches(const zend_function *function) const {
     return true;
 }
 
+bool ClosureSignature::accepts(const zval *value) const {
+    return Z_TYPE_P(value) == IS_OBJECT && Z_OBJCE_P(value) == zend_ce_closure &&
+           matches(zend_get_closure_method_def(Z_OBJ_P(value)));
+}
+
 Object ClosureSignature::check(const Variant &value) const {
     const auto *object = value.unwrap_ptr();
-    if (UNEXPECTED(Z_TYPE_P(object) != IS_OBJECT || Z_OBJCE_P(object) != zend_ce_closure ||
-                   !matches(zend_get_closure_method_def(Z_OBJ_P(object))))) {
+    if (UNEXPECTED(!accepts(object))) {
         throwExceptionEx(zend_ce_type_error, 0, "Expected an anonymous Closure with a matching std::func signature");
         ZEND_UNREACHABLE();
     }
