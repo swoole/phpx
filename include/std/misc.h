@@ -133,6 +133,11 @@ inline String serialize(const Variant &value) {
     php_serialize_data_t data = php_var_serialize_init();
     php_var_serialize(&buf, const_cast<zval *>(value.unwrap_ptr()), &data);
     php_var_serialize_destroy(data);
+    if (UNEXPECTED(EG(exception) != nullptr)) {
+        smart_str_free(&buf);
+        throwErrorIfOccurred();
+        return {};
+    }
     if (!buf.s) {
         return String();
     }

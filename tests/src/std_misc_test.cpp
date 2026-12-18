@@ -276,6 +276,14 @@ TEST(std_misc, json_exceptions_and_options) {
 // Serialize
 // ========================
 
+TEST(std_misc, serialize_propagates_hook_exception) {
+    auto input = eval("class PhpxRejectedSerialization { public function __serialize(): array { "
+                      "throw new LogicException('serialization rejected'); } } "
+                      "return [1, new PhpxRejectedSerialization()];");
+    try_call([&]() { fn::serialize(input); }, "serialization rejected");
+    ASSERT_EQ(fn::serialize(42), "i:42;");
+}
+
 TEST(std_misc, serialize_unserialize) {
     auto serialized = fn::serialize(42);
     ASSERT_GT(serialized.length(), 0);
