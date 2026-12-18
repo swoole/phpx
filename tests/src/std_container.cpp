@@ -262,6 +262,31 @@ TEST(std_container_box, stdmap_lazy_default_only_runs_for_missing_key) {
     ASSERT_EQ(factory_calls, 1);
 }
 
+TEST(std_container_box, clear_preserves_binding_and_obeys_iteration_guards) {
+    StdVector<Var> vector;
+    vector.push_back(Var(1));
+    StdMap<Int, Int> map;
+    StdOrderedMap<Int, String> ordered;
+    map.offsetSet(1, 2);
+    ordered.offsetSet(1, String("first"));
+    {
+        auto guard = vector.iterationGuard();
+        auto map_guard = map.iterationGuard();
+        auto ordered_guard = ordered.iterationGuard();
+        try_call([&]() { vector.clear(); }, "structurally modify");
+        try_call([&]() { map.clear(); }, "structurally modify");
+        try_call([&]() { ordered.clear(); }, "structurally modify");
+    }
+    vector.clear();
+    map.clear();
+    ordered.clear();
+    ASSERT_EQ(vector.size(), 0u);
+    ASSERT_EQ(map.size(), 0u);
+    ASSERT_EQ(ordered.size(), 0u);
+    vector.push_back(Var(3));
+    ASSERT_EQ(vector.offsetGet(0).toInt(), 3);
+}
+
 TEST(std_container_box, stdvector_iteration_guard) {
     StdVector<Int> vector{1, 2, 3};
     auto guard = vector.iterationGuard();

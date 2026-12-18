@@ -126,6 +126,20 @@ TEST(array_converter, empty_array) {
     ASSERT_TRUE(parr.empty());
 }
 
+TEST(array_converter, typed_array_snapshots_references_and_preserves_sparse_keys) {
+    auto source = php::eval("$n = 7; return [3 => &$n, 6 => &$n];").toArray();
+    auto result = toTypedArray(source, false, TypedArrayValueType::Int);
+    ASSERT_NE(source.array(), result.array());
+    ASSERT_TRUE(Z_ISREF_P(zend_hash_index_find(source.array(), 3)));
+    ASSERT_FALSE(Z_ISREF_P(zend_hash_index_find(result.array(), 3)));
+    ASSERT_FALSE(Z_ISREF_P(zend_hash_index_find(result.array(), 6)));
+    result.appendValue(9);
+    ASSERT_EQ(result.get(7).toInt(), 9);
+    ASSERT_EQ(result.get(6).toInt(), 7);
+    ASSERT_EQ(source.count(), 2);
+    ASSERT_EQ(toTypedArray(result, false, TypedArrayValueType::Int).array(), result.array());
+}
+
 TEST(array_converter, typed_array_accepts_supported_key_and_value_types) {
     Array integer_values{1, 2};
     ASSERT_TRUE(toTypedArray(integer_values, false, TypedArrayValueType::Int).equals(integer_values, true));

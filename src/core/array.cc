@@ -51,7 +51,9 @@ Array toTypedArray(const Array &values,
                    bool string_keys,
                    TypedArrayValueType value_type,
                    zend_class_entry *value_class) {
+    bool has_references = false;
     for (auto entry : values) {
+        has_references |= entry.value.isReference();
         if (string_keys ? !entry.key.isString() : !entry.key.isInt()) {
             throwExceptionEx(zend_ce_type_error, 0,
                              "Typed array key must be %s, %s given",
@@ -76,7 +78,24 @@ Array toTypedArray(const Array &values,
                              "Typed array value has incompatible type %s", entry.value.typeStr());
         }
     }
-    return values;
+    if (!has_references) {
+        return values;
+    }
+    // Ordinary Zend array duplication preserves shared references. Snapshot
+    // each referenced element so an external write cannot invalidate the
+    // checked type. Preserve sparse keys, insertion order and next index.
+    auto result = Array::adoptArray(zend_array_dup(values.array()));
+    zval *slot;
+    ZEND_HASH_FOREACH_VAL(result.array(), slot) {
+        if (Z_ISREF_P(slot)) {
+            zval previous;
+            ZVAL_COPY_VALUE(&previous, slot);
+            ZVAL_COPY_DEREF(slot, &previous);
+            zval_ptr_dtor(&previous);
+        }
+    }
+    ZEND_HASH_FOREACH_END();
+    return result;
 }
 
 void Array::sort(bool renumber) {

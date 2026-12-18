@@ -647,6 +647,18 @@ class StdContainerIterationState {
     mutable std::size_t active_iterators_ = 0;
 
   protected:
+    template <typename T, typename Storage>
+    void clearContents(Storage &data) {
+        assertStructureMutable();
+        // A Zend destructor can call back into this same container. Detach
+        // its contents before releasing values that can run user code.
+        if constexpr (std::is_trivially_destructible_v<T> || std::is_same_v<T, String>) {
+            data.clear();
+        } else {
+            Storage retired;
+            data.swap(retired);
+        }
+    }
     void assertStructureMutable() const {
         if (UNEXPECTED(active_iterators_ != 0)) {
             throwError("Cannot structurally modify std container during foreach");
@@ -720,6 +732,9 @@ class StdVector : public StdContainerIterationState {
     }
     void offsetUnset(Int index) {
         data_[safeIndex(index, data_.size())] = T{};
+    }
+    void clear() {
+        clearContents<T>(data_);
     }
     void clearForRequestShutdown() noexcept {
         data_.clear();
@@ -844,6 +859,9 @@ class StdOrderedMap : public StdContainerIterationState {
             data_.erase(iterator);
         }
     }
+    void clear() {
+        clearContents<T>(data_);
+    }
     void clearForRequestShutdown() noexcept {
         data_.clear();
     }
@@ -956,6 +974,9 @@ class StdMap : public StdContainerIterationState {
             assertStructureMutable();
             data_.erase(iterator);
         }
+    }
+    void clear() {
+        clearContents<T>(data_);
     }
     void clearForRequestShutdown() noexcept {
         data_.clear();
