@@ -13,6 +13,7 @@
 
 #include <zend_attributes.h>
 #include <zend_closures.h>
+#include <zend_observer.h>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -1300,6 +1301,74 @@ static zend_always_inline bool typephp_keyword_to_bool(const php::Variant &v) {
     return php::toBool(v);
 }
 
+namespace typephp_detail {
+
+template <typename T>
+static inline bool promotionMatches(const zval *value) noexcept {
+    if constexpr (std::is_same_v<T, php::Int>) {
+        return Z_TYPE_P(value) == IS_LONG;
+    } else if constexpr (std::is_same_v<T, php::Float>) {
+        return Z_TYPE_P(value) == IS_DOUBLE;
+    } else if constexpr (std::is_same_v<T, php::Bool>) {
+        return Z_TYPE_P(value) == IS_TRUE || Z_TYPE_P(value) == IS_FALSE;
+    } else {
+        static_assert(std::is_same_v<T, php::Str>);
+        return Z_TYPE_P(value) == IS_STRING;
+    }
+}
+
+template <typename T>
+static inline T promotionValue(const zval *value) {
+    if constexpr (std::is_same_v<T, php::Int>) {
+        return Z_LVAL_P(value);
+    } else if constexpr (std::is_same_v<T, php::Float>) {
+        return Z_DVAL_P(value);
+    } else if constexpr (std::is_same_v<T, php::Bool>) {
+        return Z_TYPE_P(value) == IS_TRUE;
+    } else {
+        return php::Str(value);
+    }
+}
+
+template <typename... T, size_t... I>
+static inline php::Object newPromotedObject(zend_class_entry *ce,
+                                             void (*construct)(php::Object &, T...),
+                                             php::FixedArgs args,
+                                             std::index_sequence<I...>) {
+    const auto *ctor = ce->constructor;
+    // Let Zend perform conversions, dispatch observers and handle custom
+    // creation. Arguments already own their values and are never re-evaluated.
+    if (UNEXPECTED(!ctor || ctor->type != ZEND_INTERNAL_FUNCTION || ctor->common.scope != ce ||
+                   (ctor->common.fn_flags & ZEND_ACC_DEPRECATED) || ce->create_object ||
+                   !ce->default_object_handlers || ce->default_object_handlers->write_property != zend_std_write_property ||
+                   zend_execute_internal || ZEND_OBSERVER_ENABLED || EG(exception) ||
+                   !(promotionMatches<T>(args.ptr() + I) && ...))) {
+        return php::newObject(ce, args);
+    }
+    php::Object result;
+    if (UNEXPECTED(object_init_ex(result.ptr(), ce) != SUCCESS)) {
+        php::throwErrorIfOccurred();
+        return result;
+    }
+    PHPX_TRY {
+        construct(result, promotionValue<T>(args.ptr() + I)...);
+        php::throwErrorIfOccurred();
+    } PHPX_CATCH_ALL {
+        zend_object_store_ctor_failed(result.object());
+        PHPX_RETHROW();
+    }
+    return result;
+}
+
+}  // namespace typephp_detail
+
+template <typename... T>
+static inline php::Object typephp_new_promoted_object(zend_class_entry *ce,
+                                                      void (*construct)(php::Object &, T...),
+                                                      php::VarList<sizeof...(T)> &&args) {
+    return typephp_detail::newPromotedObject(ce, construct, args, std::index_sequence_for<T...>{});
+}
+
 /** Known Closure::__invoke call: no method-name lookup or request-local cache. */
 PHPX_API php::Variant typephp_call_closure(const php::Variant &closure,
                                           uint32_t param_count = 0,
@@ -1578,7 +1647,7 @@ static zend_never_inline auto readPropertySlow(zend_object *object, const php::S
 
 // BP_VAR_IS performs the complete ?? lookup, including __isset and __get.
 // Never retain a borrowed property address across assignment or conversion.
-template <int Mode, typename Consume>
+template <int Mode, bool Borrowed = false, typename Consume>
 static zend_always_inline auto probeProperty(const php::Variant &receiver, const php::String &name,
                                              zend_class_entry *scope, php::PropertyCacheSlot &cache, Consume consume) {
     const auto *value = receiver.unwrap_ptr();
@@ -1624,9 +1693,24 @@ static zend_always_inline auto probeProperty(const php::Variant &receiver, const
             }
         }
     }
+    if constexpr (Borrowed) {
+        // A getter can erase the receiver or resize its owning container.
+        // Pin it before any user code runs, through the final value copy.
+        php::Object owner(object);
+        return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
+    }
     return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
 }
 } // namespace typephp_detail
+
+static zend_always_inline php::Variant typephp_copy_element_property(const php::Object &receiver,
+                                                                    const php::String &name,
+                                                                    php::PropertyCacheSlot &cache) {
+    auto *scope = receiver.isObject() ? receiver.ce() : nullptr;
+    return typephp_detail::probeProperty<BP_VAR_R, true>(receiver, name, scope, cache, [](const zval *value) {
+        return php::copyValue(*value);
+    });
+}
 
 static zend_always_inline php::Variant typephp_copy_property(const php::Variant &receiver, const php::String &name,
                                                             zend_class_entry *scope, php::PropertyCacheSlot &cache) {

@@ -49,7 +49,6 @@ extern "C" {
 #error "PHPX requires PHP 8.4 or later."
 #endif
 
-#include <unordered_map>
 #include <string>
 #include <vector>
 #include <functional>
@@ -75,6 +74,15 @@ extern "C" {
 #define PHPX_UNSAFE
 
 #include "phpx_native_gc.h"
+// All translation units sharing a StdMap must use the same storage layout.
+#ifndef PHPX_USE_SWISS_MAP
+#define PHPX_USE_SWISS_MAP 1
+#endif
+#if PHPX_USE_SWISS_MAP
+#include "phpx_swiss_map.h"
+#else
+#include <unordered_map>
+#endif
 #include "phpx_exception_policy.h"
 #include "phpx_cast_policy.h"
 
@@ -647,6 +655,15 @@ class StdContainerIterationState {
     mutable std::size_t active_iterators_ = 0;
 
   protected:
+    template <typename Storage>
+    void reserveStorage(Storage &data, Int count) {
+        if (UNEXPECTED(count < 0 || static_cast<uint64_t>(count) > data.max_size())) {
+            throwExceptionEx(zend_ce_value_error, 0, "Invalid std container capacity");
+        }
+        assertStructureMutable();
+        data.reserve(static_cast<std::size_t>(count));
+    }
+
     template <typename T, typename Storage>
     void clearContents(Storage &data) {
         assertStructureMutable();
@@ -659,8 +676,11 @@ class StdContainerIterationState {
             data.swap(retired);
         }
     }
+    bool isIterating() const noexcept {
+        return active_iterators_ != 0;
+    }
     void assertStructureMutable() const {
-        if (UNEXPECTED(active_iterators_ != 0)) {
+        if (UNEXPECTED(isIterating())) {
             throwError("Cannot structurally modify std container during foreach");
             std::abort();
         }
@@ -706,9 +726,8 @@ class StdVector : public StdContainerIterationState {
         data_ = std::move(other.data_);
         return *this;
     }
-    void reserve(std::size_t count) {
-        assertStructureMutable();
-        data_.reserve(count);
+    void reserve(Int count) {
+        reserveStorage(data_, count);
     }
     void push_back(const T &value) {
         assertStructureMutable();
@@ -892,12 +911,30 @@ class StdOrderedMap : public StdContainerIterationState {
     }
 };
 
+namespace detail {
+#if PHPX_USE_SWISS_MAP
+template <typename K, typename T, typename Hash, typename Equal>
+using MapStorage = SwissMap<K, T, Hash, Equal, std::is_same_v<T, Object>>;
+#else
+template <typename K, typename T, typename Hash, typename Equal>
+using MapStorage = std::unordered_map<K, T, Hash, Equal>;
+#endif
+}  // namespace detail
+
 template <typename K, typename T>
 class StdMap : public StdContainerIterationState {
   private:
     using Hash = typename std::conditional<std::is_same<K, String>::value, StdStringHash, std::hash<K>>::type;
     using Equal = typename std::conditional<std::is_same<K, String>::value, StdStringEqual, std::equal_to<K>>::type;
-    std::unordered_map<K, T, Hash, Equal> data_;
+    detail::MapStorage<K, T, Hash, Equal> data_;
+
+    // Existing values remain writable during foreach. Keep the extra lookup
+    // off the common path and reject a new key before modifying the table.
+    void checkWrite(const K &key) const {
+        if (UNEXPECTED(isIterating()) && data_.find(key) == data_.end()) {
+            assertStructureMutable();
+        }
+    }
 
   public:
     using key_type = K;
@@ -919,69 +956,74 @@ class StdMap : public StdContainerIterationState {
         data_ = std::move(other.data_);
         return *this;
     }
-    void reserve(std::size_t count) {
-        assertStructureMutable();
-        data_.reserve(count);
+    void reserve(Int count) {
+        reserveStorage(data_, count);
+    }
+    void reserveHint(Int count) {
+        if (count > 0 && count <= (1L << 20)) {
+            reserve(count);
+        }
     }
     void offsetSet(const K &key, const T &value) {
-        auto iterator = data_.find(key);
-        if (iterator != data_.end()) {
-            iterator->second = value;
-            return;
-        }
-        assertStructureMutable();
-        data_.emplace(key, value);
+        checkWrite(key);
+        data_.insert_or_assign(key, value);
     }
     void offsetSet(const K &key, T &&value) {
-        auto iterator = data_.find(key);
-        if (iterator != data_.end()) {
-            iterator->second = std::move(value);
-            return;
-        }
-        assertStructureMutable();
-        data_.emplace(key, std::move(value));
+        checkWrite(key);
+        data_.insert_or_assign(key, std::move(value));
+    }
+    void offsetSet(K &&key, T &&value) {
+        checkWrite(key);
+        data_.insert_or_assign(std::move(key), std::move(value));
     }
     const T *findValue(const K &key) const {
-        auto iterator = data_.find(key);
-        return iterator == data_.end() ? nullptr : &iterator->second;
+        auto it = data_.find(key);
+        return it == data_.end() ? nullptr : &it->second;
     }
     const T &offsetGet(const K &key) const {
-        auto iterator = data_.find(key);
-        if (UNEXPECTED(iterator == data_.end())) {
+        auto *value = findValue(key);
+        if (UNEXPECTED(!value)) {
             throwError("Undefined std container key");
             std::abort();
         }
-        return iterator->second;
+        return *value;
     }
     T &offsetGet(const K &key) {
         return const_cast<T &>(static_cast<const StdMap &>(*this).offsetGet(key));
+    }
+    T readValue(const K &key) const {
+        return offsetGet(key);
     }
     T &offsetGetForUpdate(const K &key) {
         return offsetGetForUpdate(key, T{});
     }
     T &offsetGetForUpdate(const K &key, const T &default_value) {
-        auto iterator = data_.find(key);
-        if (iterator != data_.end()) {
-            return iterator->second;
-        }
-        assertStructureMutable();
-        return data_.emplace(key, default_value).first->second;
+        checkWrite(key);
+        return data_.try_emplace(key, default_value).first->second;
     }
     template <typename Factory>
     T &offsetGetForUpdateLazy(const K &key, Factory &&factory) {
-        auto iterator = data_.find(key);
-        if (iterator != data_.end()) {
-            return iterator->second;
+        auto it = data_.find(key);
+        if (it != data_.end()) {
+            return it->second;
         }
         assertStructureMutable();
-        return data_.emplace(key, std::forward<Factory>(factory)()).first->second;
+        K snapshot(key);
+        T initial = std::forward<Factory>(factory)();
+        checkWrite(snapshot);
+        return data_.try_emplace(snapshot, std::move(initial)).first->second;
     }
     void offsetUnset(const K &key) {
-        auto iterator = data_.find(key);
-        if (iterator != data_.end()) {
+        if (UNEXPECTED(isIterating()) && data_.find(key) != data_.end()) {
             assertStructureMutable();
-            data_.erase(iterator);
         }
+#if PHPX_USE_SWISS_MAP
+        data_.erase(key);
+#else
+        // A Zend destructor can query or mutate this map. Finish removing
+        // the node, including its contribution to size(), before releasing it.
+        [[maybe_unused]] auto retired = data_.extract(key);
+#endif
     }
     void clear() {
         clearContents<T>(data_);
@@ -1340,7 +1382,7 @@ class Variant {
         Z_TYPE_EXTRA(val) |= IS_STR_OFFSET_SET;
         Z_FE_POS(val) = static_cast<uint32_t>(offset);
     }
-    Variant(const Variant &v) : Variant(v.unwrap_ptr()) {}
+    Variant(const Variant &v) noexcept : Variant(v.unwrap_ptr()) {}
     Variant(Variant &&v) noexcept {
         if (v.isIndirect()) {
             memcpy(&val, v.zv(), sizeof(zval));
@@ -3132,9 +3174,13 @@ static zend_always_inline bool nextPackedValue(Cursor &cursor,
                                                zend_ulong &position,
                                                zend_ulong &index,
                                                zval *&value,
-                                               Variant &target) {
-    if (UNEXPECTED(!HT_IS_PACKED(table) || Z_TYPE_P(target.ptr()) >= IS_REFERENCE)) {
-        return cursor.nextValue(target);
+                                               Variant &target,
+                                               Variant *key = nullptr) {
+    // Overwriting a refcounted key could run a destructor before the
+    // value is fetched. Leave that ordering to the ordinary cursor.
+    if (UNEXPECTED(!HT_IS_PACKED(table) || Z_TYPE_P(target.ptr()) >= IS_REFERENCE ||
+                   (key && Z_TYPE_P(key->ptr()) > IS_LONG))) {
+        return key ? cursor.nextKeyValue(*key, target) : cursor.nextValue(target);
     }
     if (position >= table->nNumUsed) {
         value = nullptr;
@@ -3142,11 +3188,20 @@ static zend_always_inline bool nextPackedValue(Cursor &cursor,
     }
     auto *slot = &table->arPacked[position];
     if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE)) {
-        return cursor.nextValue(target);
+        return key ? cursor.nextKeyValue(*key, target) : cursor.nextValue(target);
     }
     index = position++;
     value = slot;
-    tryAssignPlainValue(target.ptr(), slot);
+    if (key) {
+        ZVAL_LONG(key->ptr(), static_cast<zend_long>(index));
+    }
+    if (EXPECTED(Z_TYPE_P(slot) == IS_STRING && Z_TYPE_P(target.ptr()) == IS_STRING && !EG(exception))) {
+        auto *previous = Z_STR_P(target.ptr());
+        ZVAL_STR(target.ptr(), zend_string_copy(Z_STR_P(slot)));
+        zend_string_release(previous);
+    } else {
+        tryAssignPlainValue(target.ptr(), slot);
+    }
     return true;
 }
 }  // namespace detail
@@ -3263,6 +3318,12 @@ class ArraySnapshotIterator {
             return nextValue(target);
         }
         return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target);
+    }
+    bool nextPackedKeyValue(Variant &key, Variant &target) {
+        if (UNEXPECTED(fallback_ != nullptr)) {
+            return nextKeyValue(key, target);
+        }
+        return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target, &key);
     }
     bool nextKey(Variant &key);
     void assignCurrentValue(Variant &target) const {

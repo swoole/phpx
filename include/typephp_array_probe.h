@@ -76,6 +76,17 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
 
 } // namespace php::detail
 
+// Check a borrowed array slot before acquiring the object's one owning
+// reference. Nonstandard keys, missing values and type errors keep item().
+template <typename Key>
+static inline php::Object typephp_read_object_dim(php::Array &source, const Key &key, zend_class_entry *expected) {
+    auto *value = php::detail::probeDim(source.unwrap_ptr(), key);
+    if (EXPECTED(value && Z_TYPE_P(value) == IS_OBJECT && Z_OBJCE_P(value) == expected)) {
+        return php::Object(Z_OBJ_P(value));
+    }
+    return php::toObject(source.item(key, false), expected);
+}
+
 // Aggregate initialization sequences the reads. Temporary field snapshots
 // remain alive until the call returns, while pure locals need no copy.
 struct TypePhpMergeOperands {

@@ -3,6 +3,7 @@
 #include "typephp_helper.h"
 
 #include <cstring>
+#include <unordered_map>
 
 using namespace php;
 
@@ -467,4 +468,135 @@ TEST(std_container_init, bool_vector_preserves_values_when_copied) {
     EXPECT_TRUE(copy.offsetGet(0));
     EXPECT_FALSE(copy[1]);
     EXPECT_FALSE(flags.offsetGet(0));
+}
+
+TEST(std_container_map, collisions_deletion_and_copy) {
+    struct ConstantHash {
+        std::size_t operator()(Int) const noexcept {
+            return 19;
+        }
+    };
+    php::detail::MapStorage<Int, std::string, ConstantHash, std::equal_to<Int>> table;
+    for (Int i = 0; i < 512; ++i) {
+        table.insert_or_assign(i, std::to_string(i));
+    }
+    for (Int i = 0; i < 512; i += 2) {
+        table.erase(i);
+    }
+    for (Int i = 1; i < 512; i += 2) {
+        ASSERT_NE(table.find(i), table.end());
+        EXPECT_EQ(table.try_emplace(i, "duplicate").first->second, std::to_string(i));
+    }
+    EXPECT_EQ(table.size(), 256u);
+    auto copy = table;
+    table.clear();
+    copy.reserve(1024);
+    size_t count = 0;
+    for (const auto &entry : copy) {
+        EXPECT_EQ(entry.first % 2, 1);
+        EXPECT_EQ(entry.second, std::to_string(entry.first));
+        ++count;
+    }
+    EXPECT_EQ(count, 256u);
+}
+
+TEST(std_container_map, updates_and_churn_match_reference) {
+    StdMap<Int, Int> table;
+    std::unordered_map<Int, Int> reference;
+    uint32_t state = 42;
+    for (Int i = 0; i < 50000; ++i) {
+        state = state * 1664525u + 1013904223u;
+        Int key = (state >> 8) % 257;
+        if (state & 1) {
+            table.offsetUnset(key);
+            reference.erase(key);
+        } else {
+            table.offsetGetForUpdate(key) += i;
+            reference[key] += i;
+        }
+        if (i % 100 == 0) {
+            ASSERT_EQ(reference.size(), table.size());
+            size_t visited = 0;
+            for (const auto &entry : table) {
+                ASSERT_EQ(reference.at(entry.first), entry.second);
+                ++visited;
+            }
+            ASSERT_EQ(visited, reference.size());
+        }
+    }
+}
+
+TEST(std_container_map, aliased_value_survives_growth) {
+    StdMap<Int, String> table;
+    table.offsetSet(0, String("payload"));
+    for (Int i = 1; i < 1024; ++i) {
+        table.offsetSet(i, table.offsetGet(i - 1));
+    }
+    table.reserve(4096);
+    EXPECT_STREQ(table.offsetGet(1023).data(), "payload");
+    EXPECT_EQ(table.size(), 1024u);
+    try_call([&table]() { table.reserve(-1); }, "capacity");
+    auto guard = table.iterationGuard();
+    try_call([&table]() { table.reserve(8192); }, "during foreach");
+}
+
+TEST(std_container_map, object_index_survives_collisions_and_tail_relocation) {
+    struct ConstantHash {
+        std::size_t operator()(Int) const noexcept {
+            return 123;
+        }
+    };
+    using Table = php::detail::MapStorage<Int, Object, ConstantHash, std::equal_to<Int>>;
+    Table table;
+    std::vector<Object> objects;
+    for (Int i = 0; i < 256; ++i) {
+        objects.emplace_back(newObject("stdClass"));
+        table.insert_or_assign(i, objects.back());
+    }
+    for (Int i = 0; i < 256; i += 3) {
+        auto it = table.find(i);
+        ASSERT_NE(it, table.end());
+        EXPECT_EQ(table.erase(it->first), 1u);
+        EXPECT_EQ(table.erase(i), 0u);
+    }
+    auto copy = table;
+    table.clear();
+    copy.reserve(512);
+    for (Int i = 0; i < 256; ++i) {
+        const auto result = copy.try_emplace(i, objects[i]);
+        EXPECT_EQ(result.second, i % 3 == 0);
+        ASSERT_EQ(result.first->second.object(), objects[i].object());
+    }
+    const Table &view = copy;
+    ASSERT_EQ(view.size(), objects.size());
+    for (const auto &entry : view) {
+        ASSERT_NE(view.find(entry.first), view.end());
+        EXPECT_EQ(view.find(entry.first)->second.object(), objects[entry.first].object());
+    }
+}
+
+TEST(std_container_map, object_churn_matches_reference) {
+    StdMap<Str, Object> table;
+    Object odd = newObject("stdClass");
+    Object even = newObject("stdClass");
+    std::unordered_map<std::string, zend_object *> reference;
+    uint32_t state = 19;
+    for (Int i = 0; i < 12000; ++i) {
+        state = state * 1664525u + 1013904223u;
+        auto key = std::to_string((state >> 10) % 127);
+        if (state & 1) {
+            table.offsetUnset(Str(key));
+            reference.erase(key);
+        } else {
+            auto &value = (state & 2) ? odd : even;
+            table.offsetSet(Str(key), Object(value));
+            reference[key] = value.object();
+        }
+        if (i % 100 == 0) {
+            ASSERT_EQ(table.size(), reference.size());
+            for (const auto &item : reference) {
+                ASSERT_EQ(table.offsetGet(Str(item.first)).object(), item.second);
+            }
+        }
+    }
 }

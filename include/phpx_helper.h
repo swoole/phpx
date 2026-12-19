@@ -351,6 +351,10 @@ static inline String toString(T value) {
 }
 
 static inline String toString(const Variant &v) {
+    const auto *value = v.const_ptr();
+    if (EXPECTED(Z_TYPE_P(value) == IS_STRING && !EG(exception))) {
+        return String(Z_STR_P(value));
+    }
     return v.toString();
 }
 
