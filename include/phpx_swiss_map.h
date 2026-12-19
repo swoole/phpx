@@ -123,6 +123,8 @@ class SwissMap {
     Index mask_ = 0;
     Index size_ = 0;
     Index growth_left_ = 0;
+    // A forecast is only consulted when the table actually needs to grow.
+    Index growth_hint_ = 0;
 
     // Store entries, controls (including sentinel and clones), and an
     // optional slot-to-entry index together. Dense iteration and destruction
@@ -179,7 +181,8 @@ class SwissMap {
 
     // Zend caches the string hash. Mix the cached word (or integer key)
     // before splitting it into H1 for probing and H2 for SIMD filtering.
-    static uint64_t hashKey(const K &key) {
+    template <typename Key>
+    static uint64_t hashKey(const Key &key) {
         uint64_t x = Hash{}(key);
         x ^= x >> 30;
         x *= UINT64_C(0xbf58476d1ce4e5b9);
@@ -322,7 +325,25 @@ class SwissMap {
             if (mask_ > max_size()) {
                 PHPX_THROW(std::length_error("Swiss table capacity overflow"));
             }
-            rehash(mask_ ? mask_ * 2 + 1 : 3);
+            Index next = mask_ ? mask_ * 2 + 1 : 3;
+            const auto hint = growth_hint_;
+            if (!mask_) {
+                // Allocate only on the first insertion. A filtered loop may
+                // never write, and the number of input rows can overcount keys.
+                constexpr Index initialEstimate = 1024;
+                while (limit(next) < hint && limit(next) < initialEstimate) {
+                    next = next * 2 + 1;
+                }
+            } else {
+                // Skip at most two intermediate sizes per actual growth.
+                for (unsigned step = 0; step < 2 && limit(next) < hint; ++step) {
+                    next = next * 2 + 1;
+                }
+            }
+            rehash(next);
+            if (limit(next) < hint) {
+                growth_hint_ = hint;
+            }
         }
     }
 
@@ -366,13 +387,20 @@ class SwissMap {
         std::swap(mask_, other.mask_);
         std::swap(size_, other.size_);
         std::swap(growth_left_, other.growth_left_);
+        std::swap(growth_hint_, other.growth_hint_);
     }
     static constexpr Index max_size() noexcept {
         constexpr Index bytes = sizeof(Entry) + 1 + (Dense ? sizeof(uint32_t) : 0);
         constexpr auto bound = (std::numeric_limits<std::ptrdiff_t>::max)() / bytes / 4;
         return Dense && bound > limit(UINT32_MAX) ? limit(UINT32_MAX) : bound;
     }
+    void reserveEstimate(Index count) noexcept {
+        if (!mask_ && count <= max_size()) {
+            growth_hint_ = count;
+        }
+    }
     void reserve(Index count) {
+        growth_hint_ = 0;
         if (count <= size_ + growth_left_) {
             return;
         }
@@ -389,6 +417,7 @@ class SwissMap {
         return size_;
     }
     void clear() noexcept {
+        growth_hint_ = 0;
         if (size_) {
             destroyEntries();
             resetControls();
@@ -505,6 +534,16 @@ class SwissMap {
     std::pair<iterator, bool> try_emplace(const K &key, U &&value) {
         return insertValue(key, std::forward<U>(value));
     }
+    // Only for an empty, pre-sized table built from a source with unique
+    // keys. Construct the key in place after locating its destination.
+    template <typename Key, typename U>
+    void emplaceUnique(Key key, U &&value) {
+        if (!growth_left_) {
+            PHPX_THROW(std::length_error("Swiss table import exceeds reserved capacity"));
+        }
+        const auto hash = hashKey(key);
+        place(firstFree(hash), hash, key, std::forward<U>(value));
+    }
     Index erase(const K &key) {
         Index i = size_ ? probe<false>(key, hashKey(key)) : mask_;
         if (i == mask_) {
@@ -560,8 +599,16 @@ class SwissMap {
 
     void destroyEntries() noexcept {
         if constexpr (!std::is_trivially_destructible_v<Entry>) {
-            for (auto &entry : *this) {
-                entry.~Entry();
+            if constexpr (Dense) {
+                std::destroy_n(slots_, size_);
+            } else {
+                // The sentinel (and padding for small tables) never sets a
+                // live bit. Visit each control group only once.
+                for (Index base = 0; base < mask_; base += Group::width) {
+                    for (unsigned live = Group(ctrl_ + base).full(); live; live &= live - 1) {
+                        slots_[base + Group::first(live)].~Entry();
+                    }
+                }
             }
         }
     }

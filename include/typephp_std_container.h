@@ -144,6 +144,15 @@ inline void fillStdMap(Container &out, zend_array *values, zend_class_entry *ce)
     if constexpr (!ordered) {
         out.reserve(zend_hash_num_elements(values));
     }
+    // Construction starts with a fresh table. PHP arrays already enforce
+    // unique keys and the key type check below forbids conversions.
+    const auto insert = [&](auto key, auto &&item) {
+        if constexpr (ordered || !PHPX_USE_SWISS_MAP) {
+            out.offsetSet(typename Container::key_type(key), std::move(item));
+        } else {
+            out.data_.emplaceUnique(key, std::move(item));
+        }
+    };
     zend_ulong index;
     zend_string *key;
     zval *value;
@@ -161,9 +170,9 @@ inline void fillStdMap(Container &out, zend_array *values, zend_class_entry *ce)
         ZVAL_DEREF(value);
         auto item = readStdElement<Element>(value, ce, kind, position);
         if constexpr (strings) {
-            out.offsetSet(Str(key), std::move(item));
+            insert(key, std::move(item));
         } else {
-            out.offsetSet(static_cast<Int>(index), std::move(item));
+            insert(static_cast<Int>(index), std::move(item));
         }
         ++position;
     }
@@ -183,6 +192,13 @@ inline Var copyStdBox(uint32_t type_id, Var source) {
         throwStdContainerTypeMismatch();
     }
     return copyStdContainer(type_id, toStdContainer<Container>(source, type_id));
+}
+
+template <typename Key, typename Element>
+inline StdMap<Key, Element> makeLocalStdMap(const Array &source) {
+    StdMap<Key, Element> map;
+    detail::fillStdMap<Element>(map, Z_ARRVAL_P(source.unwrap_ptr()), nullptr);
+    return map;
 }
 
 template <typename Container, typename Element>

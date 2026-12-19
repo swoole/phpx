@@ -600,3 +600,58 @@ TEST(std_container_map, object_churn_matches_reference) {
         }
     }
 }
+
+TEST(std_container_map, estimates_follow_moves_and_preserve_mixed_values) {
+    StdMap<Int, Var> initial;
+    initial.reserveEstimate(65536);
+    EXPECT_EQ(initial.size(), 0u);
+    StdMap<Int, Var> table(std::move(initial));
+    for (Int i = 0; i < 32768; ++i) {
+        table.offsetSet(i, i % 2 ? Var(i) : Var(std::to_string(i)));
+    }
+    for (Int i = 0; i < 32768; i += 3) {
+        table.offsetUnset(i);
+    }
+    auto copy = table;
+    table.clear();
+    copy.reserve(65536);
+    for (const auto &entry : copy) {
+        ASSERT_NE(entry.first % 3, 0);
+        ASSERT_EQ(entry.second.toInt(), entry.first);
+        ASSERT_EQ(copy.offsetGet(entry.first).isString(), entry.first % 2 == 0);
+    }
+    EXPECT_EQ(copy.size(), 21845u);
+    table.reserveEstimate(1000000);
+    table.reserve(4);
+    table.offsetSet(2, Var(42));
+    EXPECT_EQ(table.offsetGet(2).toInt(), 42);
+    auto guard = table.iterationGuard();
+    try_call([&table]() { table.reserveEstimate(65536); }, "during foreach");
+}
+
+TEST(std_container_init, array_import_owns_keys_and_dereferences_values) {
+    using Map = StdMap<Str, Int>;
+    for (int n : {1, 3, 7, 15, 16, 28, 29, 56, 57, 224, 225, 1024}) {
+        Array source;
+        for (int i = 0; i < n; ++i) {
+            source.set(("k" + std::to_string(i)).c_str(), i);
+        }
+        auto *first = zend_hash_str_find(Z_ARRVAL_P(source.ptr()), ZEND_STRL("k0"));
+        ASSERT_NE(first, nullptr);
+        ZVAL_MAKE_REF(first);
+        auto local = makeLocalStdMap<Str, Int>(source);
+        Var boxed = makeStdContainer<Map, Int>(49, source);
+        ZVAL_LONG(Z_REFVAL_P(first), -1);
+        source = Array{};
+        auto &shared = toStdContainer<Map>(boxed, 49);
+        ASSERT_EQ(local.size(), static_cast<size_t>(n));
+        ASSERT_EQ(shared.size(), local.size());
+        for (int i = 0; i < n; ++i) {
+            Str key("k" + std::to_string(i));
+            ASSERT_EQ(local.offsetGet(key), i);
+            ASSERT_EQ(shared.offsetGet(key), i);
+            local.offsetUnset(key);
+        }
+        ASSERT_EQ(local.size(), 0u);
+    }
+}

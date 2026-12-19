@@ -789,6 +789,9 @@ struct StdStringLess {
 };
 
 struct StdStringHash {
+    std::size_t operator()(zend_string *key) const {
+        return zend_string_hash_val(key);
+    }
     std::size_t operator()(const String &key) const;
 };
 
@@ -912,9 +915,12 @@ class StdOrderedMap : public StdContainerIterationState {
 };
 
 namespace detail {
+template <typename Element, typename Container>
+inline void fillStdMap(Container &out, zend_array *values, zend_class_entry *ce);
+
 #if PHPX_USE_SWISS_MAP
 template <typename K, typename T, typename Hash, typename Equal>
-using MapStorage = SwissMap<K, T, Hash, Equal, std::is_same_v<T, Object>>;
+using MapStorage = SwissMap<K, T, Hash, Equal, std::is_same_v<T, Object> || std::is_same_v<T, Variant>>;
 #else
 template <typename K, typename T, typename Hash, typename Equal>
 using MapStorage = std::unordered_map<K, T, Hash, Equal>;
@@ -927,6 +933,9 @@ class StdMap : public StdContainerIterationState {
     using Hash = typename std::conditional<std::is_same<K, String>::value, StdStringHash, std::hash<K>>::type;
     using Equal = typename std::conditional<std::is_same<K, String>::value, StdStringEqual, std::equal_to<K>>::type;
     detail::MapStorage<K, T, Hash, Equal> data_;
+
+    template <typename Element, typename Container>
+    friend void detail::fillStdMap(Container &, zend_array *, zend_class_entry *);
 
     // Existing values remain writable during foreach. Keep the extra lookup
     // off the common path and reject a new key before modifying the table.
@@ -958,6 +967,17 @@ class StdMap : public StdContainerIterationState {
     }
     void reserve(Int count) {
         reserveStorage(data_, count);
+    }
+    void reserveEstimate(Int count) {
+        if (count <= 0 || count > (1L << 20)) {
+            return;
+        }
+#if PHPX_USE_SWISS_MAP
+        assertStructureMutable();
+        data_.reserveEstimate(static_cast<std::size_t>(count));
+#else
+        reserve(count > 1024 ? 1024 : count);
+#endif
     }
     void reserveHint(Int count) {
         if (count > 0 && count <= (1L << 20)) {
@@ -2098,6 +2118,24 @@ class String : public Variant {
   public:
     String() {
         ZVAL_EMPTY_STRING(&val);
+    }
+    // An owned string can transfer its reference without the general zval
+    // assignment path. References and indirect slots still write through.
+    String(const String &) = default;
+    String(String &&) noexcept = default;
+    String &operator=(const String &) = default;
+    String &operator=(String &&other) {
+        if (EXPECTED(Z_TYPE(val) == IS_STRING && Z_TYPE(other.val) == IS_STRING && !EG(exception))) {
+            if (this != &other) {
+                auto *old = Z_STR(val);
+                ZVAL_COPY_VALUE(&val, &other.val);
+                ZVAL_UNDEF(&other.val);
+                zend_string_release(old);
+            }
+        } else {
+            Variant::operator=(std::move(other));
+        }
+        return *this;
     }
     // Fixed String storage preserves its type across unset().
     void unset() {

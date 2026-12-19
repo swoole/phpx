@@ -344,3 +344,25 @@ TEST(string, variant_lvalue_preserves_conversion_and_writable_views) {
     source = "replaced";
     EXPECT_EQ(target.toStdString(), "text");
 }
+
+TEST(string, move_assignment_keeps_writable_views_and_shared_buffers) {
+    String value("shared");
+    String alias(value);
+    auto *old = value.str();
+    value = std::move(alias);
+    EXPECT_EQ(value.str(), old);
+    EXPECT_TRUE(alias.isUndef());
+    auto &same = value;
+    value = std::move(same);
+    EXPECT_EQ(value.toStdString(), "shared");
+
+    String view(value.ptr(), Ctor::Indirect);
+    view = String("updated");
+    EXPECT_TRUE(view.isIndirect());
+    EXPECT_EQ(value.toStdString(), "updated");
+    String copied;
+    copied = std::move(view);
+    EXPECT_TRUE(view.isIndirect());
+    value.append("!");
+    EXPECT_EQ(copied.toStdString(), "updated");
+}
