@@ -258,7 +258,11 @@ template <typename Key>
 static zend_always_inline void typephp_read_dim_into(php::Variant &target, php::Variant &base, const Key &key) {
     const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
     if (UNEXPECTED(!value || Z_ISUNDEF_P(value) || Z_TYPE_P(target.ptr()) >= IS_REFERENCE)) {
-        target = typephp_read_dim(base, key);
+        if constexpr (std::is_same_v<Key, php::Variant>) {
+            target = base.item(key, false);
+        } else {
+            target = typephp_read_dim(base, key);
+        }
         return;
     }
     if constexpr (php::is_integral_non_bool_v<Key>) {

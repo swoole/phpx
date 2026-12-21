@@ -330,3 +330,33 @@ TEST(array_hotpaths, compound_concat_preserves_typed_reference_constraints) {
     }
     EXPECT_EQ(values.get("number").toInt(), 42);
 }
+
+TEST(array_hotpaths, mixed_offsets_snapshot_before_overwriting_the_key_or_source) {
+    Variant original("before");
+    auto ref = original.toReference();
+    Array values;
+    values.set(String("01"), ref);
+    Variant key("01");
+    typephp_read_dim_into(key, values, key);
+    ref = Variant("after");
+    EXPECT_EQ(key.toStdString(), "before");
+
+    Variant root(Array(ArrayList{String("zero"), String("one")}));
+    typephp_read_dim_into(root, root, Variant("1"));
+    EXPECT_EQ(root.toStdString(), "one");
+}
+
+TEST(array_hotpaths, mixed_offsets_keep_destination_views_and_normalize_fallback_keys) {
+    Array values(ArrayList{String("zero"), String("one")});
+    Variant target;
+    auto ref = target.toReference();
+    typephp_read_dim_into(ref, values, Variant(0));
+    EXPECT_EQ(target.toStdString(), "zero");
+    Array slots(ArrayList{0});
+    Variant view = slots.item(0L, true);
+    typephp_read_dim_into(view, values, Variant(true));
+    EXPECT_EQ(slots.get(0UL).toStdString(), "one");
+    Variant result;
+    typephp_read_dim_into(result, values, Variant(true));
+    EXPECT_EQ(result.toStdString(), "one");
+}
