@@ -9,9 +9,43 @@
 #pragma once
 
 #include "phpx.h"
+#include <algorithm>
 #include <optional>
 
 namespace php::detail {
+// The caller has checked allocation size and the pattern is non-empty.
+// Doubling the written prefix avoids one memcpy per repetition.
+static inline void fillPattern(char *out, size_t length, const char *pattern, size_t size) {
+    if (size == 1) {
+        memset(out, *pattern, length);
+        return;
+    }
+    size_t written = (std::min)(length, size);
+    memcpy(out, pattern, written);
+    while (written < length) {
+        const auto chunk = (std::min)(written, length - written);
+        memcpy(out + written, out, chunk);
+        written += chunk;
+    }
+}
+
+// width exceeds the input length and the caller validated side and pattern.
+inline String padString(zend_string *input, size_t width, const char *pattern, size_t size, Int side) {
+    const size_t extra = width - ZSTR_LEN(input);
+    const size_t left = side == PHP_STR_PAD_LEFT ? extra : (side == PHP_STR_PAD_BOTH ? extra / 2 : 0);
+    auto *result = zend_string_safe_alloc(1, width, 0, false);
+    char *out = ZSTR_VAL(result);
+    if (left) {
+        fillPattern(out, left, pattern, size);
+    }
+    memcpy(out + left, ZSTR_VAL(input), ZSTR_LEN(input));
+    if (extra > left) {
+        fillPattern(out + left + ZSTR_LEN(input), extra - left, pattern, size);
+    }
+    out[width] = '\0';
+    return String(result, Ctor::Move);
+}
+
 // The caller validates a non-empty needle and an expanding replacement respectively.
 PHPX_API Int countSubstring(const zend_string *source, const String &needle);
 PHPX_API String expandByte(zend_string *source, char byte, const String &replacement);
@@ -192,13 +226,10 @@ inline String str_repeat(const String &s, Int times) {
     if (times == 0 || s.empty()) {
         return String();
     }
-    size_t slen = s.length();
-    zend_string *result = zend_string_safe_alloc((size_t) times, slen, 0, 0);
-    char *p = ZSTR_VAL(result);
-    for (Int i = 0; i < times; i++) {
-        memcpy(p + (size_t) i * slen, s.data(), slen);
-    }
-    ZSTR_VAL(result)[(size_t) times * slen] = '\0';
+    auto *result = zend_string_safe_alloc(s.length(), static_cast<size_t>(times), 0, false);
+    ZSTR_COPY_CONCAT_PROPERTIES(result, s.str());
+    php::detail::fillPattern(ZSTR_VAL(result), ZSTR_LEN(result), s.data(), s.length());
+    ZSTR_VAL(result)[ZSTR_LEN(result)] = '\0';
     return String(result, Ctor::Move);
 }
 

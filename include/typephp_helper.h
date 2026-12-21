@@ -3,6 +3,7 @@
 #include <phpx.h>
 #include <phpx_helper.h>
 #include <typephp_resolved_call.h>
+#include <typephp_builtin_call.h>
 #include <typephp_value_capture.h>
 #include <typephp_array_literal.h>
 #include <typephp_array_probe.h>

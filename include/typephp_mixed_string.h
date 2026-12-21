@@ -113,6 +113,103 @@ static inline php::Int typephp_dim_strlen(TypePhpBuiltinResolver resolve, php::V
     return typephp_mixed_strlen(resolve, php::copyValue(typephp_read_dim(base, key)));
 }
 
+// Preserve the original argument count and let Zend handle coercions,
+// diagnostics and calls into user code on the slow path.
+template <typename... Args>
+static inline php::String typephp_string_fallback(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                                  const Args &...args) {
+    return php::call(resolve(), php::VarList{source, args...}).toString();
+}
+
+static inline php::String typephp_mixed_str_repeat(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                                   php::Int times) {
+    if (UNEXPECTED(!source.isString() || times < 0)) {
+        return typephp_string_fallback(resolve, source, times);
+    }
+    return php::fn::str_repeat(php::String(Z_STR_P(source.unwrap_ptr())), times);
+}
+
+static inline php::String typephp_mixed_str_repeat(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                                   const php::Variant &times) {
+    if (UNEXPECTED(!times.isInt())) {
+        return typephp_string_fallback(resolve, source, times);
+    }
+    return typephp_mixed_str_repeat(resolve, source, Z_LVAL_P(times.unwrap_ptr()));
+}
+
+static inline php::String typephp_mixed_strtr(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                              const php::String &from, const php::String &to) {
+    if (UNEXPECTED(!source.isString())) {
+        return typephp_string_fallback(resolve, source, from, to);
+    }
+    const auto count = (std::min)(from.length(), to.length());
+    auto *input = Z_STR_P(source.unwrap_ptr());
+    if (!count || !ZSTR_LEN(input)) {
+        return php::String(input);
+    }
+    // php_strtr mutates its buffer. Never write through a borrowed string.
+    auto *result = zend_string_init(ZSTR_VAL(input), ZSTR_LEN(input), false);
+    php_strtr(ZSTR_VAL(result), ZSTR_LEN(result), from.data(), to.data(), count);
+    return php::String(result, php::Ctor::Move);
+}
+
+template <typename... Options>
+static inline php::String typephp_mixed_str_pad(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                                php::Int width, const Options &...options) {
+    if (UNEXPECTED(!source.isString())) {
+        return typephp_string_fallback(resolve, source, width, options...);
+    }
+    auto *input = Z_STR_P(source.unwrap_ptr());
+    if (width <= 0 || static_cast<size_t>(width) <= ZSTR_LEN(input)) {
+        return php::String(input);
+    }
+    if constexpr (sizeof...(Options) == 0) {
+        return php::detail::padString(input, width, " ", 1, PHP_STR_PAD_RIGHT);
+    } else {
+        auto pad = [&](const php::String &pattern, php::Int side = PHP_STR_PAD_RIGHT) {
+            if (UNEXPECTED(pattern.empty() || side < PHP_STR_PAD_LEFT || side > PHP_STR_PAD_BOTH)) {
+                return typephp_string_fallback(resolve, source, width, options...);
+            }
+            return php::detail::padString(input, width, pattern.data(), pattern.length(), side);
+        };
+        return pad(options...);
+    }
+}
+
+template <typename... Options>
+static inline php::String typephp_mixed_htmlspecialchars(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                                         const Options &...options) {
+    auto encode = [&](php::Int flags = ENT_QUOTES | ENT_SUBSTITUTE,
+                      const php::String &encoding = php::empty_string, bool double_encode = true) {
+        // Unknown charsets warn in the builtin's frame. Check the effective
+        // charset on each call since user code can change the INI settings.
+        const char *charset = encoding.empty() ? php_get_internal_encoding() : encoding.data();
+        if (UNEXPECTED(!source.isString() || strcmp(charset, "UTF-8") != 0)) {
+            return typephp_string_fallback(resolve, source, options...);
+        }
+        auto *input = Z_STR_P(source.unwrap_ptr());
+        if (ZSTR_LEN(input) == 0) {
+            return php::String();
+        }
+        auto *result = php_escape_html_entities_ex(reinterpret_cast<const unsigned char *>(ZSTR_VAL(input)),
+                                                  ZSTR_LEN(input), 0, static_cast<int>(flags), charset,
+                                                  double_encode, false);
+        return php::String(result, php::Ctor::Move);
+    };
+    return encode(options...);
+}
+
+template <typename... Length>
+static inline php::String typephp_mixed_substr_trim(TypePhpBuiltinResolver resolve, const php::Variant &source,
+                                                    int mode, const php::fn::TrimMask *mask, php::Int offset,
+                                                    Length... length) {
+    if (EXPECTED(source.isString())) {
+        return php::fn::substrTrim(php::String(Z_STR_P(source.unwrap_ptr())), offset, std::optional<php::Int>{length...}, mode, mask);
+    }
+    auto slice = typephp_string_fallback(resolve, source, offset, length...);
+    return php::fn::substrTrim(slice, 0, std::nullopt, mode, mask);
+}
+
 // Keep the original arity on the slow path. The compiler has proved that
 // optional length/limit operands are native integers without side effects.
 template <typename... Length>

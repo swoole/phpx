@@ -1,0 +1,132 @@
+#pragma once
+
+#include "phpx_helper.h"
+
+#include <cstddef>
+
+#ifndef PHPX_NANO
+namespace php {
+
+// A zif_handler reads its positional zvals immediately after the ABI header.
+// Keep the owning VarList in place, including during callbacks and unwinding.
+// Aggregate initialization preserves the order of argument evaluation.
+struct alignas(sizeof(zval)) BuiltinHeader {
+    zend_execute_data data;
+
+    // Fill every field together just before dispatch. Value-initializing the
+    // entire header here would clear it before evaluating the arguments.
+    BuiltinHeader() noexcept {}
+};
+
+template <size_t N>
+struct BuiltinArgs final {
+    BuiltinHeader header;
+    VarList<N> args;
+};
+
+template <size_t N>
+BuiltinArgs(BuiltinHeader, VarList<N>) -> BuiltinArgs<N>;
+
+namespace detail {
+
+template <size_t N>
+inline bool canInvokeBuiltin(zend_function *fn, BuiltinArgs<N> &input) noexcept {
+    static_assert(N <= MAX_ARG_FLAG_NUM);
+    constexpr uint32_t excluded = ZEND_ACC_DEPRECATED | ZEND_ACC_CALL_VIA_TRAMPOLINE |
+        ZEND_ACC_CLOSURE | ZEND_ACC_RETURN_REFERENCE | ZEND_ACC_USER_ARG_INFO;
+    if (UNEXPECTED(fn->type != ZEND_INTERNAL_FUNCTION || fn->common.scope ||
+                   (fn->common.fn_flags & excluded) || zend_execute_internal ||
+                   !EG(active) || EG(exception) || EG(fake_scope))) {
+        return false;
+    }
+    // The target PHP installation may have different arginfo from the compiler.
+    for (size_t i = 0; i < N; ++i) {
+        const auto type = Z_TYPE_P(input.args.values_[i].ptr());
+        if (UNEXPECTED(QUICK_ARG_SHOULD_BE_SENT_BY_REF(fn, i + 1) ||
+                       type == IS_UNDEF || type >= IS_REFERENCE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <size_t N>
+inline void invokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zval *result) {
+    static_assert(offsetof(BuiltinArgs<N>, args) == ZEND_CALL_FRAME_SLOT * sizeof(zval));
+    if (UNEXPECTED(!canInvokeBuiltin(fn, input))) {
+        zend_call_known_function(fn, nullptr, fn->common.scope, result, N, FixedArgs(input.args).ptr(), nullptr);
+        throwErrorIfOccurred();
+        return;
+    }
+
+    auto &call = input.header.data;
+    ZVAL_NULL(result);
+    call.opline = nullptr;
+    call.call = nullptr;
+    call.return_value = result;
+    call.func = fn;
+    Z_PTR(call.This) = nullptr;
+    ZEND_CALL_INFO(&call) = ZEND_CALL_TOP_FUNCTION | ZEND_CALL_DYNAMIC;
+    ZEND_CALL_NUM_ARGS(&call) = N;
+    call.prev_execute_data = EG(current_execute_data);
+    call.symbol_table = nullptr;
+    call.run_time_cache = nullptr;
+    call.extra_named_params = nullptr;
+
+    // Parameter errors, strictness and nested PHP callbacks need the active
+    // function. Restore the caller before propagating any exception.
+    {
+        auto restore = make_scope_guard([caller = call.prev_execute_data]() noexcept {
+            EG(current_execute_data) = caller;
+        });
+        EG(current_execute_data) = &call;
+        fn->internal_function.handler(&call, result);
+    }
+    if (UNEXPECTED(zend_atomic_bool_load_ex(&EG(vm_interrupt))) &&
+        zend_atomic_bool_exchange_ex(&EG(vm_interrupt), false)) {
+        if (zend_atomic_bool_load_ex(&EG(timed_out))) {
+            zend_timeout();
+        } else if (zend_interrupt_function) {
+            zend_interrupt_function(EG(current_execute_data));
+        }
+    }
+    if (UNEXPECTED(EG(exception))) {
+        auto *caller = EG(current_execute_data);
+        if (caller && caller->func && ZEND_USER_CODE(caller->func->type) && caller->opline) {
+            zend_rethrow_exception(caller);
+        }
+        throwErrorIfOccurred();
+    }
+}
+
+}  // namespace detail
+
+template <size_t N>
+inline Variant call(zend_function *fn, BuiltinArgs<N> &&input) {
+    Variant result;
+    detail::invokeBuiltin(fn, input, result.ptr());
+    return result;
+}
+
+template <size_t N>
+inline String callString(zend_function *fn, BuiltinArgs<N> &&input) {
+    String result;
+    detail::invokeBuiltin(fn, input, result.ptr());
+    if (UNEXPECTED(Z_TYPE_P(result.ptr()) != IS_STRING)) {
+        return toString(static_cast<const Variant &>(result));
+    }
+    return result;
+}
+
+template <size_t N>
+inline Array callArray(zend_function *fn, BuiltinArgs<N> &&input) {
+    auto result = Array::emptyValue();
+    detail::invokeBuiltin(fn, input, result.ptr());
+    if (UNEXPECTED(Z_TYPE_P(result.ptr()) != IS_ARRAY)) {
+        return toArray(static_cast<const Variant &>(result));
+    }
+    return result;
+}
+
+}  // namespace php
+#endif
