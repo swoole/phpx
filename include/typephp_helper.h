@@ -1671,6 +1671,54 @@ static zend_never_inline auto readPropertySlow(zend_object *object, const php::S
     return consume(slot);
 }
 
+// The caller has checked the handler and lazy state. A cache belongs
+// to one literal name, scope and access mode, never to an object.
+static zend_always_inline zval *cachedProperty(zend_object *object, const php::String &name,
+                                               php::PropertyCacheSlot &cache) {
+    if (UNEXPECTED(object->ce != cache.data()[0])) {
+        return nullptr;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(cache.data()[1]);
+    if (IS_VALID_PROPERTY_OFFSET(offset)) {
+        auto *slot = OBJ_PROP(object, offset);
+        return Z_ISUNDEF_P(slot) ? nullptr : slot;
+    }
+    // A dynamic offset is a hint. Check the current table and its key,
+    // including after another object of the same class populated the cache.
+    auto *table = object->properties;
+    if (object->ce == zend_standard_class_def && table && !HT_IS_PACKED(table)
+        && IS_DYNAMIC_PROPERTY_OFFSET(offset) && !IS_UNKNOWN_DYNAMIC_PROPERTY_OFFSET(offset)) {
+        const auto index = ZEND_DECODE_DYN_PROP_OFFSET(offset) / sizeof(Bucket);
+        if (index < table->nNumUsed) {
+            auto &bucket = table->arData[index];
+            if (bucket.key && zend_string_equals(bucket.key, name.str())
+                && Z_TYPE(bucket.val) != IS_INDIRECT && !Z_ISUNDEF(bucket.val)) {
+                return &bucket.val;
+            }
+        }
+    }
+    return nullptr;
+}
+
+template <int Mode, bool Borrowed, typename Consume>
+static zend_always_inline auto probeObjectProperty(zend_object *object, const php::String &name,
+                                                   zend_class_entry *scope, php::PropertyCacheSlot &cache, Consume consume) {
+    const bool standard = object->handlers->read_property == zend_std_read_property
+        && !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY));
+    auto *slot = standard ? cachedProperty(object, name, cache) : nullptr;
+    if (EXPECTED(slot)) {
+        ZVAL_DEREF(slot);
+        return consume(slot);
+    }
+    if constexpr (Borrowed) {
+        // A getter can erase the receiver or resize its owning container.
+        // Pin it before any user code runs, through the final value copy.
+        php::Object owner(object);
+        return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
+    }
+    return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
+}
+
 // BP_VAR_IS performs the complete ?? lookup, including __isset and __get.
 // Never retain a borrowed property address across assignment or conversion.
 template <int Mode, bool Borrowed = false, typename Consume>
@@ -1685,47 +1733,7 @@ static zend_always_inline auto probeProperty(const php::Variant &receiver, const
         return consume(php::undef());
     }
     auto *object = Z_OBJ_P(value);
-    // As in FETCH_OBJ_R, the cache is local to one name, scope and
-    // operation. Only Zend's ordinary initialized slots can be borrowed.
-    const bool standard = object->handlers->read_property == zend_std_read_property
-        && !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY));
-    if (standard) {
-        if (object->ce == cache.data()[0]) {
-            const auto offset = reinterpret_cast<uintptr_t>(cache.data()[1]);
-            if (IS_VALID_PROPERTY_OFFSET(offset)) {
-                auto *property = OBJ_PROP(object, offset);
-                if (EXPECTED(!Z_ISUNDEF_P(property))) {
-                    ZVAL_DEREF(property);
-                    return consume(property);
-                }
-            }
-        }
-        // Dynamic offsets are only hints. As in FETCH_OBJ_R, validate the
-        // bounds and actual key against this object's current property table.
-        if (object->ce == zend_standard_class_def && object->ce == cache.data()[0]
-            && object->properties && !HT_IS_PACKED(object->properties)) {
-            const auto offset = reinterpret_cast<uintptr_t>(cache.data()[1]);
-            if (IS_DYNAMIC_PROPERTY_OFFSET(offset) && !IS_UNKNOWN_DYNAMIC_PROPERTY_OFFSET(offset)) {
-                const auto index = ZEND_DECODE_DYN_PROP_OFFSET(offset) / sizeof(Bucket);
-                if (index < object->properties->nNumUsed) {
-                    auto &bucket = object->properties->arData[index];
-                    if (bucket.key && zend_string_equals(bucket.key, name.str())
-                        && Z_TYPE(bucket.val) != IS_INDIRECT && !Z_ISUNDEF(bucket.val)) {
-                        auto *property = &bucket.val;
-                        ZVAL_DEREF(property);
-                        return consume(property);
-                    }
-                }
-            }
-        }
-    }
-    if constexpr (Borrowed) {
-        // A getter can erase the receiver or resize its owning container.
-        // Pin it before any user code runs, through the final value copy.
-        php::Object owner(object);
-        return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
-    }
-    return readPropertySlow<Mode>(object, name, scope, standard ? cache.data() : nullptr, consume);
+    return probeObjectProperty<Mode, Borrowed>(object, name, scope, cache, consume);
 }
 } // namespace typephp_detail
 
@@ -1844,6 +1852,44 @@ static zend_always_inline bool compareValues(const zval *left, const zval *right
 }
 
 } // namespace typephp_detail
+
+// Acquire the leaf before releasing the previous destination, which
+// can itself own the entire path. Reference writes still need validation.
+static zend_always_inline void typephp_assign_field(php::Variant &target, php::Variant value) {
+    if (EXPECTED(Z_TYPE_P(target.ptr()) < IS_REFERENCE && Z_TYPE_P(value.ptr()) < IS_REFERENCE)) {
+        php::detail::storeDim(target.ptr(), value);
+    } else {
+        target = std::move(value);
+    }
+}
+
+// An ordinary array bucket can be borrowed through the second lookup.
+// Snapshot a non-array before item() can call back into PHP.
+template <typename Key, typename... Args>
+static zend_always_inline php::Variant typephp_copy_nested_dim(const Key &key, Args &&...args) {
+    return typephp_detail::consumeValue([&](const zval *parent) {
+        const auto *value = php::detail::probeDim(parent, key);
+        if (EXPECTED(value)) {
+            return php::copyValue(*value);
+        }
+        auto owner = php::copyValue(*parent);
+        return php::copyValue(owner.item(key, false));
+    }, std::forward<Args>(args)...);
+}
+
+// The slow property path pins a borrowed receiver before running a getter.
+// The leaf always leaves the probe as an owned, dereferenced value.
+template <typename... Args>
+static zend_always_inline php::Variant typephp_copy_nested_property(const php::String &name, zend_class_entry *scope,
+                                                                    php::PropertyCacheSlot &cache, Args &&...args) {
+    return typephp_detail::consumeValue([&](const zval *parent) {
+        if (UNEXPECTED(Z_TYPE_P(parent) != IS_OBJECT)) {
+            return typephp_read_property_scoped(php::copyValue(*parent), name, scope, php::AttrMode::Get);
+        }
+        return typephp_detail::probeObjectProperty<BP_VAR_R, true>(Z_OBJ_P(parent), name, scope, cache,
+            [](const zval *value) { return php::copyValue(*value); });
+    }, std::forward<Args>(args)...);
+}
 
 // Only a string/string append may borrow the slot across the write.
 // Conversion can run PHP and invalidate the field, so own it first.
