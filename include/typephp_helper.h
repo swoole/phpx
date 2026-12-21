@@ -1784,18 +1784,6 @@ static inline bool typephp_compare_property(const php::String &literal, const ph
     });
 }
 
-static zend_always_inline void typephp_append_property(php::String &target, const php::Variant &receiver,
-                                                        const php::String &name, zend_class_entry *scope,
-                                                        php::PropertyCacheSlot &cache) {
-    typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [&](const zval *value) {
-        // A string append cannot call user code. On aliasing or conversion
-        // take a snapshot before concat_function can replace the destination.
-        if (Z_TYPE_P(value) != IS_STRING || !php::tryAppendParts(target, {Z_STR_P(value)})) {
-            target.append(php::copyValue(*value));
-        }
-    });
-}
-
 namespace typephp_detail {
 // A consumer may borrow the slot until it calls back into PHP. A failed
 // array probe has not invoked ArrayAccess yet, so read exactly once here.
@@ -1804,6 +1792,17 @@ static zend_always_inline auto consumeValue(Consume consume, php::Variant &base,
     const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
     if (EXPECTED(value)) {
         return consume(value);
+    }
+    if constexpr (Mode == BP_VAR_R && php::is_integral_non_bool_v<Key>) {
+        const auto *root = base.unwrap_ptr();
+        if (Z_TYPE_P(root) == IS_STRING) {
+            const auto index = php::String::normalizeOffset(key, Z_STRLEN_P(root));
+            if (index >= 0) {
+                zval byte;
+                ZVAL_STR(&byte, zend_one_char_string[static_cast<unsigned char>(Z_STRVAL_P(root)[index])]);
+                return consume(&byte);
+            }
+        }
     }
     if constexpr (Mode == BP_VAR_IS) {
         // Coalescing a missing offset must not call offsetGet().
@@ -1845,6 +1844,29 @@ static zend_always_inline bool compareValues(const zval *left, const zval *right
 }
 
 } // namespace typephp_detail
+
+// Only a string/string append may borrow the slot across the write.
+// Conversion can run PHP and invalidate the field, so own it first.
+template <typename Target, typename... Args>
+static zend_always_inline void typephp_append_field(Target &target, Args &&...args) {
+    typephp_detail::consumeValue([&](const zval *value) {
+        if (Z_TYPE_P(value) == IS_STRING && php::tryAppendParts(target, {Z_STR_P(value)})) {
+            return;
+        }
+        auto rhs = php::copyValue(*value);
+        if constexpr (std::is_same_v<Target, php::String>) {
+            target.append(rhs);
+        } else {
+            target = php::concat({php::toString(target), php::toString(rhs)});
+        }
+    }, std::forward<Args>(args)...);
+}
+
+static zend_always_inline void typephp_append_property(php::String &target, const php::Variant &receiver,
+                                                        const php::String &name, zend_class_entry *scope,
+                                                        php::PropertyCacheSlot &cache) {
+    typephp_append_field(target, receiver, name, scope, cache);
+}
 
 // Bind the other local by reference. A property getter or offsetGet may
 // update it before the comparison opcode would read its value.

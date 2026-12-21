@@ -1,5 +1,6 @@
 #include "phpx_test.h"
 #include "phpx_helper.h"
+#include "typephp_helper.h"
 #include <limits>
 using namespace php;
 
@@ -221,4 +222,23 @@ TEST(concat_fast, append_mixed_local_preserves_copies_and_rejects_unsafe_targets
     auto reference = target.toReference();
     EXPECT_FALSE(tryAppendParts(reference, {&suffix}));
     EXPECT_STREQ(reference.toCString(), "startend-42");
+}
+
+TEST(concat_fast, field_append_keeps_aliases_and_reads_string_offsets_as_bytes) {
+    Variant target("pre");
+    Variant values(Array(ArrayList{target, 42}));
+    typephp_append_field(target, values, Int(0));
+    typephp_append_field(target, values, Int(1));
+    EXPECT_STREQ(target.toCString(), "prepre42");
+    EXPECT_STREQ(values.item(Int(0), false).toCString(), "pre");
+
+    Variant bytes(String("a\0\xff", 3));
+    String out("x");
+    typephp_append_field(out, bytes, Int(-1));
+    typephp_append_field(out, bytes, Int(1));
+    ASSERT_EQ(out.length(), 3u);
+    EXPECT_EQ(memcmp(out.data(), "x\xff\0", 3), 0);
+    typephp_append_field(bytes, bytes, Int(0));
+    ASSERT_EQ(Z_STRLEN_P(bytes.ptr()), 4u);
+    EXPECT_EQ(memcmp(bytes.toCString(), "a\0\xff" "a", 4), 0);
 }
