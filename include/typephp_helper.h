@@ -1252,6 +1252,30 @@ static zend_always_inline php::Float typephp_native_min(php::Float a, php::Float
     return b < a ? b : a;
 }
 
+// Read the accumulator only after evaluating the RHS. Numbers need no
+// boxing. Snapshot other values before coercion or an object handler runs.
+static zend_always_inline php::Float typephp_float_add(const php::Float &left, const php::Variant &right) {
+    const auto *value = right.unwrap_ptr();
+    if (Z_TYPE_P(value) == IS_DOUBLE) {
+        return left + Z_DVAL_P(value);
+    }
+    if (Z_TYPE_P(value) == IS_LONG) {
+        return left + static_cast<php::Float>(Z_LVAL_P(value));
+    }
+    if (Z_TYPE_P(value) == IS_STRING) {
+        // Strict parsing is side-effect free. Let Zend warn on trailing data.
+        zend_long integer;
+        double floating;
+        switch (is_numeric_string(Z_STRVAL_P(value), Z_STRLEN_P(value), &integer, &floating, false)) {
+        case IS_LONG:
+            return left + static_cast<php::Float>(integer);
+        case IS_DOUBLE:
+            return left + floating;
+        }
+    }
+    return php::toFloat(php::Variant(left) + php::copyValue(*value));
+}
+
 static zend_always_inline php::Float typephp_float_pow(php::Float base, php::Float exp) {
     return std::pow(base, exp);
 }
