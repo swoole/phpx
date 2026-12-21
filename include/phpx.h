@@ -3212,24 +3212,38 @@ static zend_always_inline bool nextPackedValue(Cursor &cursor,
                                                zval *&value,
                                                Variant &target,
                                                Variant *key = nullptr) {
-    // Overwriting a refcounted key could run a destructor before the
-    // value is fetched. Leave that ordering to the ordinary cursor.
-    if (UNEXPECTED(!HT_IS_PACKED(table) || Z_TYPE_P(target.ptr()) >= IS_REFERENCE ||
-                   (key && Z_TYPE_P(key->ptr()) > IS_LONG))) {
+    // Releasing a string cannot invoke user code. Other refcounted
+    // keys may run destructors before the value is fetched.
+    const bool packed = HT_IS_PACKED(table);
+    if (UNEXPECTED(Z_TYPE_P(target.ptr()) >= IS_REFERENCE ||
+                   (key && Z_TYPE_P(key->ptr()) > IS_STRING))) {
         return key ? cursor.nextKeyValue(*key, target) : cursor.nextValue(target);
     }
     if (position >= table->nNumUsed) {
         value = nullptr;
         return false;
     }
-    auto *slot = &table->arPacked[position];
+    auto *slot = packed ? &table->arPacked[position] : &table->arData[position].val;
     if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE)) {
         return key ? cursor.nextKeyValue(*key, target) : cursor.nextValue(target);
     }
     index = position++;
     value = slot;
     if (key) {
-        ZVAL_LONG(key->ptr(), static_cast<zend_long>(index));
+        auto *previous = Z_TYPE_P(key->ptr()) == IS_STRING ? Z_STR_P(key->ptr()) : nullptr;
+        if (packed) {
+            ZVAL_LONG(key->ptr(), static_cast<zend_long>(index));
+        } else {
+            const auto &bucket = table->arData[index];
+            if (bucket.key) {
+                ZVAL_STR_COPY(key->ptr(), bucket.key);
+            } else {
+                ZVAL_LONG(key->ptr(), static_cast<zend_long>(bucket.h));
+            }
+        }
+        if (previous) {
+            zend_string_release(previous);
+        }
     }
     if (EXPECTED(Z_TYPE_P(slot) == IS_STRING && Z_TYPE_P(target.ptr()) == IS_STRING && !EG(exception))) {
         auto *previous = Z_STR_P(target.ptr());

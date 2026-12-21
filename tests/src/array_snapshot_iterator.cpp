@@ -176,3 +176,36 @@ TEST(array_snapshot_iterator, mixed_cursor_accepts_temporary_views_and_owned_arr
     EXPECT_EQ(value.toInt(), 3);
     EXPECT_FALSE(owned.nextKey(key));
 }
+
+TEST(array_snapshot_iterator, inline_cursor_preserves_mixed_keys_holes_and_references) {
+    auto source = eval("$GLOBALS['inline_cell']=5;"
+                       "$a=['first'=>1,'removed'=>2,-7=>'x','01'=>3,'last'=>&$GLOBALS['inline_cell']];"
+                       "unset($a['removed']);return $a;");
+    auto expected = collect<ForeachIterator>(source);
+    ArraySnapshotIterator pairs(source);
+    auto values = ForeachIterator::byValue(source);
+    source.unset();
+    Var key("previous"), value, item;
+    Array result;
+    while (pairs.nextPackedKeyValue(key, value)) {
+        ASSERT_TRUE(values.nextPackedValue(item));
+        EXPECT_EQ(encode(values.key()), encode(key));
+        EXPECT_EQ(encode(item), encode(value));
+        result.append(Array{copyValue(key), copyValue(value)});
+    }
+    EXPECT_FALSE(values.nextPackedValue(item));
+    EXPECT_EQ(encode(result), encode(expected));
+    eval("unset($GLOBALS['inline_cell']);");
+}
+
+TEST(array_snapshot_iterator, inline_cursor_keeps_reentrant_key_assignment_before_reference_read) {
+    eval("$GLOBALS['inline_ref']='old';class InlineKeyDrop{function __destruct(){$GLOBALS['inline_ref']='new';}}");
+    Var source = eval("return ['field'=>&$GLOBALS['inline_ref']];");
+    Var key = eval("return new InlineKeyDrop;");
+    Var value;
+    ArraySnapshotIterator pairs(source);
+    ASSERT_TRUE(pairs.nextPackedKeyValue(key, value));
+    EXPECT_EQ(key.toStdString(), "field");
+    EXPECT_EQ(value.toStdString(), "new");
+    eval("unset($GLOBALS['inline_ref']);");
+}
