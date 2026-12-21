@@ -200,3 +200,25 @@ TEST(concat_fast, borrowed_parts_preserve_decimal_boundaries_and_binary_bytes) {
     try_call([&]() { concatParts({&prefix, 42, &suffix}); }, "pending concat parts");
     EXPECT_EQ(EG(exception), nullptr);
 }
+
+TEST(concat_fast, append_mixed_local_preserves_copies_and_rejects_unsafe_targets) {
+    Variant target("start");
+    Variant copy(target);
+    Variant suffix("end");
+    EXPECT_FALSE(tryAppendParts(target, {&copy}));
+    EXPECT_FALSE(tryAppendParts(target, {&target}));
+    ASSERT_TRUE(tryAppendParts(target, {&suffix, -42}));
+    EXPECT_STREQ(target.toCString(), "startend-42");
+    EXPECT_STREQ(copy.toCString(), "start");
+
+    Variant number(42);
+    Variant decimal(1.25);
+    EXPECT_FALSE(tryAppendParts(number, {&suffix}));
+    EXPECT_TRUE(number.isInt());
+    EXPECT_FALSE(tryAppendParts(target, {&suffix, &decimal}));
+    Variant view(target.ptr(), Ctor::Indirect);
+    EXPECT_FALSE(tryAppendParts(view, {&suffix}));
+    auto reference = target.toReference();
+    EXPECT_FALSE(tryAppendParts(reference, {&suffix}));
+    EXPECT_STREQ(reference.toCString(), "startend-42");
+}

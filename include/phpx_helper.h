@@ -105,11 +105,11 @@ struct LocalConcatPart : ConcatPart {
 
 // All operands are pure local reads. A failed guard leaves the target
 // untouched so the caller can evaluate PHP's original concatenation.
-static zend_always_inline bool tryAppendParts(String &target, std::initializer_list<detail::LocalConcatPart> parts) {
+static zend_always_inline bool tryAppendParts(Variant &target, std::initializer_list<detail::LocalConcatPart> parts) {
     if (UNEXPECTED(Z_TYPE_P(target.ptr()) != IS_STRING)) {
         return false;
     }
-    auto *out = target.str();
+    auto *out = Z_STR_P(target.ptr());
     if (UNEXPECTED((GC_FLAGS(out) & IS_STR_PERSISTENT) && !ZSTR_IS_INTERNED(out))) {
         return false;
     }
