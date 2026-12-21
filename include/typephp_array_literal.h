@@ -18,4 +18,18 @@ struct StringKeyValueCapture {
 // Consumes captured values; the caller continues to hold the keys alive.
 PHPX_API Array arrayFromStringEntries(StringKeyValueCapture *entries, size_t count);
 
+// Only distinct literal keys that cannot normalize to integers reach
+// this builder. Entries own their values before the first insertion.
+template <size_t Count>
+inline Array arrayFromUniqueStringEntries(StringKeyValueCapture (&entries)[Count]) {
+    Array result(Count);
+    auto *table = result.array();
+    for (auto &entry : entries) {
+        auto *value = entry.value.value.ptr();
+        zend_hash_add_new(table, entry.key, value);
+        ZVAL_UNDEF(value);
+    }
+    return result;
+}
+
 }  // namespace php::detail
