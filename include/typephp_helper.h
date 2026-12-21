@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <exception>
 #include <type_traits>
+#include <utility>
 #include <string_view>
 #ifdef ZTS
 #include <atomic>
@@ -1768,6 +1769,65 @@ static zend_always_inline void typephp_append_property(php::String &target, cons
             target.append(php::copyValue(*value));
         }
     });
+}
+
+namespace typephp_detail {
+// A consumer may borrow the slot until it calls back into PHP. A failed
+// array probe has not invoked ArrayAccess yet, so read exactly once here.
+template <typename Consume>
+static zend_always_inline auto consumeValue(Consume consume, php::Variant &base, const php::String &key) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
+    return value ? consume(value) : consume(typephp_copy_dim(base, key).unwrap_ptr());
+}
+
+template <typename Consume>
+static zend_always_inline auto consumeValue(Consume consume, const php::Variant &receiver, const php::String &name,
+                                            zend_class_entry *scope, php::PropertyCacheSlot &cache) {
+    return probeProperty<BP_VAR_R>(receiver, name, scope, cache, consume);
+}
+
+template <typename Consume>
+static zend_always_inline auto consumeValue(Consume consume, const php::Variant &value) {
+    return consume(value.unwrap_ptr());
+}
+} // namespace typephp_detail
+
+template <auto Predicate, typename... Args>
+static inline bool typephp_field_is(Args &&...args) {
+    return typephp_detail::consumeValue([](const zval *value) {
+        if constexpr (std::is_integral_v<decltype(Predicate)>) {
+            return (Predicate & (1U << Z_TYPE_P(value))) != 0;
+        } else {
+            return Predicate(value);
+        }
+    }, std::forward<Args>(args)...);
+}
+
+template <typename Transform, typename... Args>
+static inline php::String typephp_apply_string(TypePhpBuiltinResolver resolve, Transform transform, Args &&...args) {
+    return typephp_detail::consumeValue([=](const zval *value) {
+        if (EXPECTED(Z_TYPE_P(value) == IS_STRING)) {
+            return transform(php::String(Z_STR_P(value)));
+        }
+        return php::call(resolve(), php::VarList{php::copyValue(*value)}).toString();
+    }, std::forward<Args>(args)...);
+}
+
+// Only equal types with a compiler-proven exact comparison reach match.
+// Snapshot the operand before a loose comparison can invoke __toString.
+template <int Type, typename Match, typename ArrayFactory, typename... Args>
+static inline bool typephp_literal_contains(Match match, ArrayFactory make, Args &&...args) {
+    return typephp_detail::consumeValue([&](const zval *value) {
+        if (UNEXPECTED(Z_TYPE_P(value) != Type)) {
+            return php::fn::in_array(php::copyValue(*value), make());
+        }
+        if constexpr (Type == IS_STRING) {
+            return match(Z_STR_P(value));
+        } else {
+            static_assert(Type == IS_LONG);
+            return match(Z_LVAL_P(value));
+        }
+    }, std::forward<Args>(args)...);
 }
 
 static inline bool typephp_property_is_string(const php::Variant &receiver, const php::String &name,

@@ -186,19 +186,21 @@ inline Bool is_iterable(const Variant &value) {
     return zend_is_iterable(NO_CONST_V(value));
 }
 
-inline Bool is_numeric(const Variant &value) {
-    int type = Z_TYPE_P(value.unwrap_ptr());
-    switch (type) {
+inline Bool is_numeric_value(const zval *zv) {
+    switch (Z_TYPE_P(zv)) {
     case IS_LONG:
     case IS_DOUBLE:
         return true;
     case IS_STRING: {
-        const zval *zv = value.unwrap_ptr();
         return is_numeric_string(Z_STRVAL_P(zv), Z_STRLEN_P(zv), nullptr, nullptr, 0) != 0;
     }
     default:
         return false;
     }
+}
+
+inline Bool is_numeric(const Variant &value) {
+    return is_numeric_value(value.unwrap_ptr());
 }
 
 // ========================
