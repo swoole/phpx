@@ -164,7 +164,7 @@ namespace detail {
 
 // BP_VAR_RW must warn before inserting a missing key. Zend also protects
 // the table and key if the error handler replaces the array or throws.
-static zend_always_inline zval *counterSlot(HashTable *table, zend_ulong index) {
+static zend_always_inline zval *compoundDimSlot(HashTable *table, zend_ulong index) {
     zval *slot;
     ZEND_HASH_INDEX_FIND(table, index, slot, missing);
     return slot;
@@ -172,10 +172,10 @@ missing:
     return zend_undefined_offset_write(table, static_cast<zend_long>(index));
 }
 
-static zend_always_inline zval *counterSlot(HashTable *table, zend_string *key) {
+static zend_always_inline zval *compoundDimSlot(HashTable *table, zend_string *key) {
     zend_ulong index;
     if (ZEND_HANDLE_NUMERIC(key, index)) {
-        return counterSlot(table, index);
+        return compoundDimSlot(table, index);
     }
     auto *slot = zend_hash_find(table, key);
     return EXPECTED(slot) ? slot : zend_undefined_index_write(table, key);
@@ -183,7 +183,7 @@ static zend_always_inline zval *counterSlot(HashTable *table, zend_string *key) 
 
 // Non-integer offsets may run user code. Pin the separated table during
 // conversion, as Zend does for BP_VAR_RW, then release it before insertion.
-static zend_never_inline zval *convertedCounterSlot(zval *root, const zval *offset) {
+static zend_never_inline zval *convertedCompoundDimSlot(zval *root, const zval *offset) {
     auto *table = Z_ARRVAL_P(root);
     zend_ulong index = 0;
     const bool empty = Z_TYPE_P(offset) <= IS_NULL;
@@ -216,22 +216,22 @@ static zend_never_inline zval *convertedCounterSlot(zval *root, const zval *offs
             return nullptr;
         }
     }
-    return empty ? counterSlot(table, ZSTR_EMPTY_ALLOC()) : counterSlot(table, index);
+    return empty ? compoundDimSlot(table, ZSTR_EMPTY_ALLOC()) : compoundDimSlot(table, index);
 }
 
-static zend_always_inline zval *counterSlot(zval *root, const Variant &key) {
+static zend_always_inline zval *compoundDimSlot(zval *root, const Variant &key) {
     const auto *offset = key.unwrap_ptr();
     if (Z_TYPE_P(offset) == IS_LONG) {
-        return counterSlot(Z_ARRVAL_P(root), static_cast<zend_ulong>(Z_LVAL_P(offset)));
+        return compoundDimSlot(Z_ARRVAL_P(root), static_cast<zend_ulong>(Z_LVAL_P(offset)));
     }
     if (Z_TYPE_P(offset) == IS_STRING) {
-        return counterSlot(Z_ARRVAL_P(root), Z_STR_P(offset));
+        return compoundDimSlot(Z_ARRVAL_P(root), Z_STR_P(offset));
     }
-    return convertedCounterSlot(root, offset);
+    return convertedCompoundDimSlot(root, offset);
 }
 
-static zend_always_inline zval *counterSlot(zval *root, Int key) {
-    return counterSlot(Z_ARRVAL_P(root), static_cast<zend_ulong>(key));
+static zend_always_inline zval *compoundDimSlot(zval *root, Int key) {
+    return compoundDimSlot(Z_ARRVAL_P(root), static_cast<zend_ulong>(key));
 }
 
 template <DimUpdate Op>
@@ -250,6 +250,40 @@ static zend_never_inline void updateCounterSlow(Variant slot, Int step) {
 }  // namespace detail
 }  // namespace php
 
+// Key and RHS are independent snapshots. Only string/string concatenation
+// can safely keep a writable bucket across the operation.
+template <bool ExactString = false>
+static zend_always_inline void typephp_concat_dim(php::Array &base, const php::Variant &key, php::Variant &rhs) {
+    auto *root = base.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(root) == IS_ARRAY && (ExactString || key.isInt() || key.isString()))) {
+        SEPARATE_ARRAY(root);
+        zval *slot;
+        if constexpr (ExactString) {
+            auto *name = Z_STR_P(key.const_ptr());
+            slot = php::detail::findDim(Z_ARRVAL_P(root), name);
+            if (UNEXPECTED(!slot)) {
+                slot = zend_undefined_index_write(Z_ARRVAL_P(root), name);
+            }
+        } else {
+            slot = php::detail::compoundDimSlot(root, key);
+        }
+        if (UNEXPECTED(!slot)) {
+            php::throwErrorIfOccurred();
+            return;
+        }
+        if (EXPECTED(Z_TYPE_P(slot) == IS_STRING && rhs.isString())) {
+            concat_function(slot, slot, rhs.ptr());
+            php::throwErrorIfOccurred();
+            return;
+        }
+    }
+    // Conversion may reenter PHP and replace the table. Read by value,
+    // then resolve the destination again for reference-aware assignment.
+    auto current = php::copyValue(base.item(key, false));
+    auto result = php::concat(current, rhs);
+    base.item(key, true) = result;
+}
+
 // Statement-only updates. The key is a simple local or literal and the
 // native integer step is captured by value before any diagnostic can run.
 template <php::DimUpdate Op, typename Key>
@@ -259,7 +293,7 @@ static zend_always_inline void typephp_update_dim(php::Variant &base, const Key 
         return php::detail::updateCounterSlow<Op>(base.item(key, true), step);
     }
     SEPARATE_ARRAY(root);
-    auto *slot = php::detail::counterSlot(root, key);
+    auto *slot = php::detail::compoundDimSlot(root, key);
     if (UNEXPECTED(!slot)) {
         php::throwErrorIfOccurred();
         return;

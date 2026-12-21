@@ -298,3 +298,35 @@ TEST(array_hotpaths, direct_writes_install_before_throwing_destructor_reentry) {
     EXPECT_EQ(global("dim_store_seen").toStdString(), "installed");
     EXPECT_TRUE(Array(values).get("replaced").toBool());
 }
+
+TEST(array_hotpaths, compound_concat_separates_arrays_and_handles_a_shared_suffix) {
+    String key("body");
+    Array values;
+    values.set(key, String("text"));
+    Array copy(values);
+    auto suffix = copyValue(values.item(key, false));
+    typephp_concat_dim<true>(values, key, suffix);
+    EXPECT_EQ(values.get(key).toStdString(), "texttext");
+    EXPECT_EQ(copy.get(key).toStdString(), "text");
+    EXPECT_EQ(suffix.toStdString(), "text");
+    typephp_concat_dim(values, key, suffix);
+    EXPECT_EQ(values.get(key).toStdString(), "texttexttext");
+}
+
+TEST(array_hotpaths, compound_concat_preserves_typed_reference_constraints) {
+    Array values(eval(R"PHP(
+        $holder = new class { public int $number = 42; public string $label = 'start'; };
+        return ['number' => &$holder->number, 'label' => &$holder->label, 'owner' => $holder];
+    )PHP"));
+    Array copy(values);
+    String suffix("!");
+    typephp_concat_dim<true>(values, String("label"), suffix);
+    EXPECT_EQ(copy.get("label").toStdString(), "start!");
+    try {
+        typephp_concat_dim<true>(values, String("number"), suffix);
+        FAIL() << "expected typed reference validation";
+    } catch (zend_object *) {
+        EXPECT_TRUE(catchException().instanceOf("TypeError"));
+    }
+    EXPECT_EQ(values.get("number").toInt(), 42);
+}
