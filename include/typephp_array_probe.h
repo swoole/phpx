@@ -215,19 +215,6 @@ static inline bool typephp_fetch_dim(php::Variant &result, const php::Variant &b
     return true;
 }
 
-static inline php::Variant typephp_field_or(const php::String &fallback, const php::Variant &base,
-                                            const php::String &key) {
-    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
-    if (EXPECTED(value)) {
-        return Z_TYPE_P(value) <= IS_NULL ? php::copyValue(fallback) : php::copyValue(*value);
-    }
-    php::Variant result;
-    if (php::exists(base, {{php::ArrayDimFetch, key}}, result)) {
-        return result;
-    }
-    return php::copyValue(fallback);
-}
-
 // Array::get owns the read value, unlike a mixed receiver's item() view.
 static inline php::Variant typephp_read_array_string(const php::Array &base, zend_string *key) {
     return {php::detail::findDim(Z_ARRVAL_P(base.unwrap_ptr()), key), php::Ctor::CopyRef};

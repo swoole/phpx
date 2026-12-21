@@ -1,10 +1,10 @@
 #include "std/string.h"
-#include "string_span.h"
+#include "std/string_span.h"
 
 namespace php::fn {
 String substrReplace(
     const String &search, const String &replacement, const String &source, Int offset, std::optional<Int> length) {
-    const auto span = detail::substringSpan(source, offset, length);
+    const auto span = detail::substringSpan(source.str(), offset, length);
     if (search.empty()) {
         if (span.length == source.length()) {
             return source;

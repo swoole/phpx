@@ -65,27 +65,39 @@ struct ConcatPart {
   protected:
     ConcatPart() : bytes(nullptr), length(SIZE_MAX) {}
 
+    void setInteger(Int value) {
+        auto *end = digits + sizeof(digits) - 1;
+        length = static_cast<size_t>(end - zend_print_long_to_buf(end, value));
+    }
+
   public:
     ConcatPart(const zend_string *value) : bytes(ZSTR_VAL(value)), length(ZSTR_LEN(value)) {}
     ConcatPart(const String *value) : bytes(value->data()), length(value->length()) {}
     template <typename T, enable_if_integral_non_bool<T> = 0>
     ConcatPart(T value) : bytes(nullptr) {
-        auto *end = digits + sizeof(digits) - 1;
-        length = static_cast<size_t>(end - zend_print_long_to_buf(end, static_cast<Int>(value)));
+        setInteger(static_cast<Int>(value));
     }
 
     const char *data() const { return bytes ? bytes : digits + sizeof(digits) - 1 - length; }
 };
 
-// A mixed local can be borrowed only when it already holds a string.
-// Signal a miss without converting anything or running user code.
-struct AppendPart : ConcatPart {
+// Only borrow or format values that cannot invoke user code. Other types
+// keep the SIZE_MAX sentinel until the caller takes the original path.
+struct LocalConcatPart : ConcatPart {
     using ConcatPart::ConcatPart;
-    AppendPart(const Variant *value) {
+    LocalConcatPart(const Variant *value) {
         const auto *slot = value->unwrap_ptr();
-        if (Z_TYPE_P(slot) == IS_STRING) {
+        if (EXPECTED(Z_TYPE_P(slot) == IS_STRING)) {
             bytes = Z_STRVAL_P(slot);
             length = Z_STRLEN_P(slot);
+        } else if (Z_TYPE_P(slot) == IS_LONG) {
+            setInteger(Z_LVAL_P(slot));
+        } else if (Z_TYPE_P(slot) == IS_TRUE) {
+            bytes = "1";
+            length = 1;
+        } else if (Z_TYPE_P(slot) == IS_FALSE || Z_TYPE_P(slot) == IS_NULL) {
+            bytes = "";
+            length = 0;
         }
     }
 };
@@ -93,7 +105,7 @@ struct AppendPart : ConcatPart {
 
 // All operands are pure local reads. A failed guard leaves the target
 // untouched so the caller can evaluate PHP's original concatenation.
-static zend_always_inline bool tryAppendParts(String &target, std::initializer_list<detail::AppendPart> parts) {
+static zend_always_inline bool tryAppendParts(String &target, std::initializer_list<detail::LocalConcatPart> parts) {
     if (UNEXPECTED(Z_TYPE_P(target.ptr()) != IS_STRING)) {
         return false;
     }
@@ -127,12 +139,13 @@ static zend_always_inline bool tryAppendParts(String &target, std::initializer_l
     return true;
 }
 
-static inline String concatParts(std::initializer_list<detail::ConcatPart> parts) {
+namespace detail {
+template <typename Part, typename Fallback>
+static inline String joinParts(std::initializer_list<Part> parts, Fallback fallback) {
     size_t total = 0;
     for (const auto &part : parts) {
         if (UNEXPECTED(part.length > ZSTR_MAX_LEN - total)) {
-            throwError("String size overflow");
-            return {};
+            return fallback();
         }
         total += part.length;
     }
@@ -145,6 +158,47 @@ static inline String concatParts(std::initializer_list<detail::ConcatPart> parts
     }
     *position = '\0';
     return String(result, Ctor::Move);
+}
+} // namespace detail
+
+static inline String concatParts(std::initializer_list<detail::ConcatPart> parts) {
+    return detail::joinParts(parts, []() -> String {
+        throwError("String size overflow");
+        return {};
+    });
+}
+
+template <typename Fallback>
+static inline String concatLocalParts(std::initializer_list<detail::LocalConcatPart> parts, Fallback fallback) {
+    return detail::joinParts(parts, fallback);
+}
+
+// Literal edges survive arbitrary callbacks during the one conversion.
+// Deduct only the final terminator. Embedded NUL bytes belong to the string.
+template <size_t N, size_t M>
+static inline String concatAffixes(const char (&prefix)[N], const Variant &value, const char (&suffix)[M]) {
+    constexpr size_t edges = (N - 1) + (M - 1);
+    static_assert(edges <= ZSTR_MAX_LEN);
+    auto join = [&](const char *data, size_t length) -> String {
+        if (UNEXPECTED(length > ZSTR_MAX_LEN - edges)) {
+            throwError("String size overflow");
+            return {};
+        }
+        auto *result = zend_string_alloc(edges + length, false);
+        auto *out = ZSTR_VAL(result);
+        memcpy(out, prefix, N - 1);
+        memcpy(out + (N - 1), data, length);
+        memcpy(out + (N - 1) + length, suffix, M - 1);
+        out[edges + length] = '\0';
+        return String(result, Ctor::Move);
+    };
+    throwErrorIfOccurred();
+    const detail::LocalConcatPart part(&value);
+    if (EXPECTED(part.length != SIZE_MAX)) {
+        return join(part.data(), part.length);
+    }
+    const auto text = copyValue(value).toString();
+    return join(text.data(), text.length());
 }
 
 // Both inputs are evaluated String values. Reuse only an exclusive buffer

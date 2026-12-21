@@ -1775,29 +1775,83 @@ static zend_always_inline void typephp_append_property(php::String &target, cons
 namespace typephp_detail {
 // A consumer may borrow the slot until it calls back into PHP. A failed
 // array probe has not invoked ArrayAccess yet, so read exactly once here.
-template <typename Consume>
-static zend_always_inline auto consumeValue(Consume consume, php::Variant &base, const php::String &key) {
+template <int Mode = BP_VAR_R, typename Consume, typename Key>
+static zend_always_inline auto consumeValue(Consume consume, php::Variant &base, const Key &key) {
     const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
-    return value ? consume(value) : consume(typephp_copy_dim(base, key).unwrap_ptr());
+    if (EXPECTED(value)) {
+        return consume(value);
+    }
+    if constexpr (Mode == BP_VAR_IS) {
+        // Coalescing a missing offset must not call offsetGet().
+        php::Variant result;
+        const bool found = php::exists(base, {{php::ArrayDimFetch, php::Variant(key)}}, result);
+        return consume(found ? result.unwrap_ptr() : php::undef());
+    } else {
+        return consume(php::copyValue(base.item(key, false)).unwrap_ptr());
+    }
 }
 
-template <typename Consume>
+template <int Mode = BP_VAR_R, typename Consume>
 static zend_always_inline auto consumeValue(Consume consume, const php::Variant &receiver, const php::String &name,
                                             zend_class_entry *scope, php::PropertyCacheSlot &cache) {
-    return probeProperty<BP_VAR_R>(receiver, name, scope, cache, consume);
+    return probeProperty<Mode>(receiver, name, scope, cache, consume);
 }
 
-template <typename Consume>
+template <int Mode = BP_VAR_R, typename Consume>
 static zend_always_inline auto consumeValue(Consume consume, const php::Variant &value) {
     return consume(value.unwrap_ptr());
 }
+
+// Only scalar comparisons can safely borrow a field. Object comparison
+// handlers may mutate either operand, and arrays can contain objects.
+template <bool Strict>
+static zend_always_inline bool compareValues(const zval *left, const zval *right) {
+    if (Z_TYPE_P(left) == IS_STRING && Z_TYPE_P(right) == IS_STRING) {
+        return Strict ? zend_string_equals(Z_STR_P(left), Z_STR_P(right))
+                      : zend_fast_equal_strings(Z_STR_P(left), Z_STR_P(right));
+    }
+    if constexpr (Strict) {
+        return fast_is_identical_function(NO_CONST_Z(left), NO_CONST_Z(right));
+    }
+    if (UNEXPECTED(Z_TYPE_P(left) >= IS_ARRAY || Z_TYPE_P(right) >= IS_ARRAY ||
+                   Z_ISUNDEF_P(left) || Z_ISUNDEF_P(right))) {
+        return php::equals(php::copyValue(*left), php::copyValue(*right));
+    }
+    return fast_equal_check_function(NO_CONST_Z(left), NO_CONST_Z(right));
+}
+
 } // namespace typephp_detail
 
-template <auto Predicate, typename... Args>
+// Bind the other local by reference. A property getter or offsetGet may
+// update it before the comparison opcode would read its value.
+template <bool Strict, bool Reverse, typename Expected, typename... Args>
+static zend_always_inline bool typephp_compare_value(const Expected &expected, Args &&...args) {
+    return typephp_detail::consumeValue([&](const zval *value) {
+        zval number;
+        const zval *other;
+        if constexpr (std::is_integral_v<Expected>) {
+            if constexpr (Strict) {
+                return Z_TYPE_P(value) == IS_LONG && Z_LVAL_P(value) == expected;
+            }
+            ZVAL_LONG(&number, expected);
+            other = &number;
+        } else {
+            other = expected.unwrap_ptr();
+        }
+        if constexpr (Reverse) {
+            return typephp_detail::compareValues<Strict>(other, value);
+        }
+        return typephp_detail::compareValues<Strict>(value, other);
+    }, std::forward<Args>(args)...);
+}
+
+template <auto Predicate, int Mode = BP_VAR_R, typename... Args>
 static inline bool typephp_field_is(Args &&...args) {
-    return typephp_detail::consumeValue([](const zval *value) {
+    return typephp_detail::consumeValue<Mode>([](const zval *value) {
         if constexpr (std::is_integral_v<decltype(Predicate)>) {
-            return (Predicate & (1U << Z_TYPE_P(value))) != 0;
+            // A missing key in (field ?? null) tests as null.
+            const auto type = Mode == BP_VAR_IS && Z_ISUNDEF_P(value) ? IS_NULL : Z_TYPE_P(value);
+            return (Predicate & (1U << type)) != 0;
         } else {
             return Predicate(value);
         }
@@ -1868,21 +1922,61 @@ static inline php::Int typephp_property_strlen(zend_function *fn, const php::Var
     });
 }
 
+namespace typephp_detail {
+// Read scalars in place. Take ownership before any conversion that can
+// invoke user code (object handlers, or a warning on array-to-string).
+template <typename Result>
+static zend_always_inline Result castFieldValue(const zval *value) {
+    if constexpr (std::is_same_v<Result, php::Bool>) {
+        if (Z_TYPE_P(value) <= IS_TRUE) {
+            return Z_TYPE_P(value) == IS_TRUE;
+        }
+        // NaN coercion can invoke an error handler on PHP 8.5.
+        if (EXPECTED(Z_TYPE_P(value) != IS_DOUBLE && Z_TYPE_P(value) != IS_OBJECT)) {
+            return i_zend_is_true(value);
+        }
+        const bool result = php::copyValue(*value).toBool();
+        php::throwErrorIfOccurred();
+        return result;
+    } else if constexpr (std::is_same_v<Result, php::Int>) {
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return Z_LVAL_P(value);
+        }
+        return Z_TYPE_P(value) == IS_STRING ? php::toInt(NO_CONST_Z(value)) : php::copyValue(*value).toInt();
+    } else if constexpr (std::is_same_v<Result, php::Float>) {
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return static_cast<php::Float>(Z_LVAL_P(value));
+        }
+        if (Z_TYPE_P(value) == IS_DOUBLE) {
+            return Z_DVAL_P(value);
+        }
+        return Z_TYPE_P(value) == IS_STRING ? php::toFloat(NO_CONST_Z(value)) : php::copyValue(*value).toFloat();
+    } else {
+        static_assert(std::is_same_v<Result, php::String>);
+        if (Z_TYPE_P(value) == IS_STRING) {
+            return php::String(Z_STR_P(value));
+        }
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return php::toString(Z_LVAL_P(value));
+        }
+        return php::copyValue(*value).toString();
+    }
+}
+} // namespace typephp_detail
+
+template <typename Result, typename... Args>
+static zend_always_inline Result typephp_cast_field(Args &&...args) {
+    return typephp_detail::consumeValue(typephp_detail::castFieldValue<Result>, std::forward<Args>(args)...);
+}
+
 static inline php::Int typephp_property_int(const php::Variant &receiver, const php::String &name,
                                             zend_class_entry *scope, php::PropertyCacheSlot &cache) {
-    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [](const zval *value) -> php::Int {
-        return Z_TYPE_P(value) == IS_LONG ? Z_LVAL_P(value) : php::Variant(value).toInt();
-    });
+    return typephp_cast_field<php::Int>(receiver, name, scope, cache);
 }
 
 static inline bool typephp_property_bool(const php::Variant &receiver, const php::String &name,
                                          zend_class_entry *scope, php::PropertyCacheSlot &cache) {
-    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [](const zval *value) {
-        if (Z_TYPE_P(value) <= IS_TRUE) {
-            return Z_TYPE_P(value) == IS_TRUE;
-        }
-        return Z_TYPE_P(value) == IS_OBJECT ? php::Variant(value).toBool() : static_cast<bool>(zend_is_true(value));
-    });
+    return typephp_cast_field<php::Bool>(receiver, name, scope, cache);
 }
 
 static inline bool typephp_fetch_property(php::Variant &target, const php::Variant &receiver, const php::String &name,
@@ -1897,14 +1991,20 @@ static inline bool typephp_fetch_property(php::Variant &target, const php::Varia
     });
 }
 
-// A literal fallback is safe to evaluate eagerly. Preserve all non-null
-// types and take the value before an array append can invalidate the slot.
-static zend_always_inline php::Variant typephp_field_or(const php::String &fallback, const php::Variant &receiver,
-                                                          const php::String &name, zend_class_entry *scope,
-                                                          php::PropertyCacheSlot &cache) {
-    return typephp_detail::probeProperty<BP_VAR_IS>(receiver, name, scope, cache, [&](const zval *value) {
-        return Z_TYPE_P(value) <= IS_NULL ? php::copyValue(fallback) : php::copyValue(*value);
-    });
+// Only literal defaults can be passed eagerly. A value result must own
+// the selected slot before an assignment or append can invalidate it.
+template <typename Result = php::Variant, typename Fallback, typename... Args>
+static zend_always_inline Result typephp_field_or(const Fallback &fallback, Args &&...args) {
+    return typephp_detail::consumeValue<BP_VAR_IS>([&](const zval *value) -> Result {
+        if (Z_TYPE_P(value) <= IS_NULL) {
+            return Result(fallback);
+        }
+        if constexpr (std::is_same_v<Result, php::Variant>) {
+            return php::copyValue(*value);
+        } else {
+            return typephp_detail::castFieldValue<Result>(value);
+        }
+    }, std::forward<Args>(args)...);
 }
 
 static inline php::Int typephp_int_property_or(php::Int fallback, const php::Variant &receiver, const php::String &name,

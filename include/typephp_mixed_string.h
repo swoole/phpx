@@ -4,6 +4,7 @@
 #include <typephp_array_probe.h>
 #include <std/array.h>
 #include <std/string.h>
+#include <std/string_span.h>
 #include <memory>
 #include <string_view>
 
@@ -351,21 +352,70 @@ static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolv
     return typephp_transform_string<Op>(resolve, value.unwrap_ptr());
 }
 
-enum class TypePhpStringTest { StartsWith, EndsWith, Contains, PositionZero, PositionFalse };
+// The literal is compared bytewise. Keep the original builtin and its arity
+// for invalid operands so that strict parameter errors retain their context.
+template <typename... Args>
+static inline bool typephp_compare_string_fallback(TypePhpBuiltinResolver resolve, const php::Variant &value,
+                                                   std::string_view literal, Args... args) {
+    auto result = php::call(resolve(), php::VarList{value, args...}).toString();
+    return std::string_view(result.data(), result.length()) == literal;
+}
+
+template <typename... Length>
+static inline bool typephp_substr_equals(TypePhpBuiltinResolver resolve, const php::Variant &value,
+                                         std::string_view literal, php::Int offset, Length... length) {
+    const auto *slot = value.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
+        return typephp_compare_string_fallback(resolve, value, literal, offset, length...);
+    }
+    const auto span = php::detail::substringSpan(Z_STR_P(slot), offset, std::optional<php::Int>{length...});
+    return std::string_view(span.data, span.length) == literal;
+}
+
+static inline bool typephp_trim_equals(TypePhpBuiltinResolver resolve, const php::Variant &value, std::string_view literal) {
+    const auto *slot = value.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
+        return typephp_compare_string_fallback(resolve, value, literal);
+    }
+    const auto span = php::detail::trimSpan({Z_STRVAL_P(slot), Z_STRLEN_P(slot)}, 3, php::detail::defaultTrimByte);
+    return std::string_view(span.data, span.length) == literal;
+}
+
+// strtolower/strtoupper only change ASCII. The compiler has checked that
+// the literal is already in the requested case, including for binary strings.
+static inline bool typephp_case_equals(TypePhpBuiltinResolver resolve, const php::Variant &value, std::string_view literal) {
+    const auto *slot = value.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
+        return typephp_compare_string_fallback(resolve, value, literal);
+    }
+    return Z_STRLEN_P(slot) == literal.size() &&
+           zend_binary_strcasecmp(Z_STRVAL_P(slot), Z_STRLEN_P(slot), literal.data(), literal.size()) == 0;
+}
+
+enum class TypePhpStringTest {
+    StartsWith, EndsWith, Contains, PositionZero, PositionFalse, InsensitivePositionZero, InsensitivePositionFalse
+};
 
 template <TypePhpStringTest Test>
 static inline bool typephp_test_string(TypePhpBuiltinResolver resolve, const php::Variant &value, const php::String &needle) {
     const auto *slot = value.unwrap_ptr();
     if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
         auto result = php::call(resolve(), php::VarList{value, needle});
-        if constexpr (Test == TypePhpStringTest::PositionZero) {
+        if constexpr (Test == TypePhpStringTest::PositionZero || Test == TypePhpStringTest::InsensitivePositionZero) {
             return php::sameInteger(result, 0);
-        } else if constexpr (Test == TypePhpStringTest::PositionFalse) {
+        } else if constexpr (Test == TypePhpStringTest::PositionFalse || Test == TypePhpStringTest::InsensitivePositionFalse) {
             return result.isFalse();
         }
         return result.toBool();
     }
     auto *s = Z_STR_P(slot);
+    if constexpr (Test == TypePhpStringTest::InsensitivePositionZero) {
+        return ZSTR_LEN(s) >= needle.length() &&
+               zend_binary_strcasecmp(ZSTR_VAL(s), needle.length(), needle.data(), needle.length()) == 0;
+    }
+    if constexpr (Test == TypePhpStringTest::InsensitivePositionFalse) {
+        return php_memnistr(ZSTR_VAL(s), needle.data(), needle.length(), ZSTR_VAL(s) + ZSTR_LEN(s)) == nullptr;
+    }
     if constexpr (Test == TypePhpStringTest::StartsWith || Test == TypePhpStringTest::PositionZero) {
         return zend_string_starts_with(s, needle.str());
     }

@@ -1156,9 +1156,7 @@ static zend_always_inline bool tryAssignPlainValue(zval *target, const zval *sou
     // Acquire the source before releasing the previous value: source can be
     // target itself or a value inside the container currently held by target.
     zval_copy(target, source);
-    if (Z_REFCOUNTED(previous)) {
-        zval_ptr_dtor(&previous);
-    }
+    i_zval_ptr_dtor(&previous);
     throwErrorIfOccurred();
     return true;
 }

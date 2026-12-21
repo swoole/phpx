@@ -1,5 +1,5 @@
 #include "std/string.h"
-#include "string_span.h"
+#include "std/string_span.h"
 #include <algorithm>
 #include <iterator>
 
@@ -7,28 +7,9 @@ namespace php::fn {
 namespace {
 using TrimSpan = detail::StringSpan;
 
-bool defaultTrimByte(unsigned char byte) {
-    // PHP's default trim set excludes form feed and all non-ASCII bytes.
-    return byte <= ' ' && (byte == ' ' || byte == '\n' || byte == '\r' || byte == '\t' || byte == '\v' || byte == '\0');
-}
+using detail::defaultTrimByte;
+using detail::trimSpan;
 
-template <typename Contains>
-TrimSpan trimSpan(TrimSpan input, int mode, Contains contains) {
-    const char *start = input.data;
-    const char *end = start + input.length;
-    // Keep the consuming edge contiguous with the loop back edge.
-    if (mode & 1) {
-        while (start != end && EXPECTED(contains(static_cast<unsigned char>(*start)))) {
-            ++start;
-        }
-    }
-    if (mode & 2) {
-        while (start != end && EXPECTED(contains(static_cast<unsigned char>(end[-1])))) {
-            --end;
-        }
-    }
-    return {start, static_cast<size_t>(end - start)};
-}
 TrimSpan maskedTrimSpan(TrimSpan input, int mode, const TrimMask &mask) {
     const char *start = input.data;
     const char *end = start + input.length;
@@ -78,7 +59,7 @@ String trimCase(const String &source, int mode, bool upper, const TrimMask &mask
     return caseFromSpan(source, maskedTrimSpan({source.data(), source.length()}, mode, mask), upper);
 }
 String substrTrim(const String &source, Int offset, std::optional<Int> length, int mode, const TrimMask *mask) {
-    auto span = detail::substringSpan(source, offset, length);
+    auto span = detail::substringSpan(source.str(), offset, length);
     span = mask ? maskedTrimSpan(span, mode, *mask) : trimSpan(span, mode, defaultTrimByte);
     if (span.length == source.length()) {
         return source;
@@ -87,6 +68,6 @@ String substrTrim(const String &source, Int offset, std::optional<Int> length, i
 }
 
 String substrCase(const String &source, Int offset, std::optional<Int> length, bool upper) {
-    return caseFromSpan(source, detail::substringSpan(source, offset, length), upper);
+    return caseFromSpan(source, detail::substringSpan(source.str(), offset, length), upper);
 }
 }  // namespace php::fn
