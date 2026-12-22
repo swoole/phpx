@@ -1321,7 +1321,78 @@ static inline php::Int typephp_enum_value_length(const php::Object &value) {
 struct TypePhpClassNameCache {
     zend_class_entry *entries[2]{};
     unsigned next = 0;
+
+    zend_class_entry *find(zend_string *name) const noexcept {
+        for (auto *ce : entries) {
+            if (ce && zend_string_equals(ce->name, name)) {
+                return ce;
+            }
+        }
+        return nullptr;
+    }
+
+    void remember(zend_string *name, zend_class_entry *ce) noexcept {
+        if (ce && (ce->ce_flags & ZEND_ACC_LINKED) && zend_string_equals(ce->name, name)) {
+            entries[next++ & 1] = ce;
+        }
+    }
 };
+
+// Keep the name alive across autoload, including a callback that rebinds
+// the caller's variable. A miss must invoke the loader again on every call.
+static inline bool typephp_class_exists(TypePhpBuiltinResolver resolve, const php::Variant &name,
+                                        uint32_t required, uint32_t excluded, TypePhpClassNameCache *cache = nullptr) {
+    auto *value = name.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(value) != IS_STRING)) {
+        return php::toBool(php::call(resolve(), php::VarList{php::copyValue(name)}));
+    }
+    auto *key = Z_STR_P(value);
+    auto *ce = cache ? cache->find(key) : nullptr;
+    if (!ce) {
+        php::String keepAlive(key);
+        ce = zend_lookup_class(key);
+        php::throwErrorIfOccurred();
+        if (cache) {
+            cache->remember(key, ce);
+        }
+    }
+    return ce && (ce->ce_flags & required) == required && !(ce->ce_flags & excluded);
+}
+
+#ifndef PHPX_NANO
+// ext/reflection exports this PHPAPI but does not install php_reflection.h.
+extern "C" PHPAPI void zend_reflection_class_factory(zend_class_entry *ce, zval *object);
+
+static inline php::Object typephp_reflect_class(zend_class_entry *reflection, php::VarList<1> &&args,
+                                                TypePhpClassNameCache *cache = nullptr) {
+    const auto *value = args.values_[0].const_ptr();
+    if (EXPECTED(!EG(exception) && !zend_execute_internal && !EG(fake_scope) && EG(active)
+                 && reflection->type == ZEND_INTERNAL_CLASS && !ZEND_OBSERVER_ENABLED)) {
+        zend_class_entry *ce = nullptr;
+        if (Z_TYPE_P(value) == IS_OBJECT) {
+            ce = Z_OBJCE_P(value);
+        } else if (Z_TYPE_P(value) == IS_STRING) {
+            auto *key = Z_STR_P(value);
+            ce = cache ? cache->find(key) : nullptr;
+            if (!ce) {
+                ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+                if (cache) {
+                    cache->remember(key, ce);
+                }
+            }
+        }
+        // The factory would produce ReflectionEnum, unlike new ReflectionClass.
+        if (ce && !(ce->ce_flags & ZEND_ACC_ENUM)) {
+            php::Object result;
+            zend_reflection_class_factory(ce, result.ptr());
+            php::throwErrorIfOccurred();
+            return result;
+        }
+    }
+    // Let the constructor handle autoload, exceptions, and argument coercion once.
+    return php::newObject(reflection, args);
+}
+#endif
 
 static inline bool typephp_instanceof_name(const php::Variant &object,
                                            const php::String &name,
@@ -1337,18 +1408,16 @@ static inline bool typephp_instanceof_name(const php::Variant &object,
     }
     auto *key = Z_STR_P(className);
     if (cache) {
-        for (auto *ce : cache->entries) {
-            if (ce && zend_string_equals(ce->name, key)) {
-                return instanceof_function(Z_OBJCE_P(value), ce);
-            }
+        if (auto *ce = cache->find(key)) {
+            return instanceof_function(Z_OBJCE_P(value), ce);
         }
     }
     auto *ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
     if (!ce) {
         return false;
     }
-    if (cache && zend_string_equals(ce->name, key)) {
-        cache->entries[cache->next++ & 1] = ce;
+    if (cache) {
+        cache->remember(key, ce);
     }
     return instanceof_function(Z_OBJCE_P(value), ce);
 }

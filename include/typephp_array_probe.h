@@ -167,6 +167,21 @@ struct TypePhpMergeOperands {
     const php::Variant &right;
 };
 
+// array_replace preserves numeric keys and references. Use the same copy
+// and overwrite operations as ext/standard, without a variadic call frame.
+template <typename Resolve>
+static inline php::Array typephp_array_replace(Resolve resolve, TypePhpMergeOperands args) {
+    const auto *left = args.left.unwrap_ptr();
+    const auto *right = args.right.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(left) != IS_ARRAY || Z_TYPE_P(right) != IS_ARRAY)) {
+        return php::callArray(resolve(), php::VarList{args.left, args.right});
+    }
+    auto result = php::Array::adoptArray(zend_array_dup(Z_ARR_P(left)));
+    zend_hash_merge(result.array(), Z_ARR_P(right), zval_add_ref, true);
+    php::throwErrorIfOccurred();
+    return result;
+}
+
 template <typename Resolve>
 static inline php::Array typephp_array_merge(Resolve resolve, TypePhpMergeOperands args) {
     const auto *left = args.left.unwrap_ptr();

@@ -107,6 +107,45 @@ inline void invokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zval *result
 
 }  // namespace detail
 
+// Only audited internal classes with a public, non-inherited constructor.
+// Keep Zend's allocation, constructor handler and failed-construction rules.
+template <size_t N>
+inline Object newObject(zend_class_entry *ce, BuiltinArgs<N> &&input) {
+    auto *ctor = ce->constructor;
+    if (UNEXPECTED(!ctor || ce->type != ZEND_INTERNAL_CLASS || ctor->common.scope != ce ||
+                   !(ctor->common.fn_flags & ZEND_ACC_PUBLIC))) {
+        return newObject(ce, FixedArgs(input.args));
+    }
+    Object object;
+    if (EXPECTED(object_init_ex(object.ptr(), ce) == SUCCESS)) {
+        auto *receiver = object.object();
+        PHPX_TRY {
+            Variant ignored;
+            detail::invokeBuiltin(ctor, input, ignored.ptr(), ce, receiver);
+        } PHPX_CATCH_ALL {
+            zend_object_store_ctor_failed(receiver);
+            PHPX_RETHROW();
+        }
+    }
+    throwErrorIfOccurred();
+    return object;
+}
+
+// The compiler has already resolved the method. Inherited implementations
+// and non-object receivers need the ordinary called scope and diagnostics.
+inline Variant callBuiltinMethod(Variant &receiver, zend_function *method) {
+    if (UNEXPECTED(!receiver.isObject())) {
+        return receiver.call(method);
+    }
+    if (UNEXPECTED(receiver.ce() != method->common.scope)) {
+        return receiver.call(String(method->common.function_name));
+    }
+    BuiltinArgs<0> input{};
+    Variant result;
+    detail::invokeBuiltin(method, input, result.ptr(), method->common.scope, receiver.object());
+    return result;
+}
+
 // Both methods belong to the final built-in class. Keep all ownership
 // and referent tracking inside Zend, including reuse of existing weakrefs.
 inline Variant createWeakReference(zend_function *method, const Variant &target) {
