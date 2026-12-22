@@ -1253,6 +1253,53 @@ static zend_always_inline php::Float typephp_native_min(php::Float a, php::Float
     return b < a ? b : a;
 }
 
+// The terminal throw and its catch are in the same C++ scope. Still notify
+// Zend when there is an execute frame, and dispatch the actual pending object
+// (a hook can replace it). Leave validation and chaining to PHPX.
+static inline php::Object typephp_throw_to_catch(php::Object exception) {
+    if (UNEXPECTED(EG(exception) || !instanceof_function(exception.ce(), zend_ce_throwable))) {
+        php::throwException(exception);
+    }
+    if (!EG(current_execute_data)) {
+        return exception;
+    }
+    zval value;
+    ZVAL_OBJ_COPY(&value, exception.object());
+    zend_throw_exception_object(&value);
+    if (EG(exception)) {
+        php::augmentException();
+        if (EG(exception) == exception.object()) {
+            zend_clear_exception();
+            return exception;
+        }
+    }
+    return php::catchException();
+}
+
+static zend_always_inline php::Int typephp_int_add(const php::Int &left, const php::Variant &right) {
+    const auto *value = right.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(value) == IS_LONG)) {
+        const auto operand = Z_LVAL_P(value);
+        php::Int result;
+        if (EXPECTED(!php::detail::intAddOverflow(left, operand, &result))) {
+            return result;
+        }
+    }
+    return php::toInt(left + php::Variant(right));
+}
+
+// Try a left-associated sum without changing its grouping. On overflow
+// the caller replays the original expression with PHP float promotion.
+template <typename... Tail>
+static zend_always_inline bool typephp_try_int_sum(php::Int &result, const php::Variant &first, const Tail &...tail) {
+    if (Z_TYPE_P(first.const_ptr()) != IS_LONG) {
+        return false;
+    }
+    result = Z_LVAL_P(first.const_ptr());
+    return ((Z_TYPE_P(tail.const_ptr()) == IS_LONG &&
+             !php::detail::intAddOverflow(result, Z_LVAL_P(tail.const_ptr()), &result)) && ...);
+}
+
 // Read the accumulator only after evaluating the RHS. Numbers need no
 // boxing. Snapshot other values before coercion or an object handler runs.
 static zend_always_inline php::Float typephp_float_add(const php::Float &left, const php::Variant &right) {

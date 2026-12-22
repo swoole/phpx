@@ -252,6 +252,31 @@ static inline php::Variant typephp_read_dim(php::Variant &base, const Key &key) 
     return php::Variant(value, php::zval_wrap(value));
 }
 
+// A positional list can borrow the packed table only when every read
+// succeeds and no target write can call PHP or mutate the source.
+template <typename... Targets>
+static zend_always_inline bool typephp_unpack_scalars(const php::Variant &base, Targets &...targets) {
+    const auto *array = base.const_ptr();
+    if (Z_TYPE_P(array) != IS_ARRAY || !HT_IS_PACKED(Z_ARRVAL_P(array)) ||
+        Z_ARRVAL_P(array)->nNumUsed < sizeof...(targets) || EG(exception) ||
+        ((Z_TYPE_P(targets.ptr()) > IS_DOUBLE) || ...)) {
+        return false;
+    }
+    const auto *data = Z_ARRVAL_P(array)->arPacked;
+    for (size_t i = 0; i != sizeof...(targets); ++i) {
+        if (Z_TYPE(data[i]) == IS_UNDEF || Z_TYPE(data[i]) > IS_DOUBLE) {
+            return false;
+        }
+    }
+    size_t index = 0;
+    auto copy = [&](php::Variant &target) {
+        const auto *source = &data[index++];
+        ZVAL_COPY_VALUE(target.ptr(), source);
+    };
+    (copy(targets), ...);
+    return true;
+}
+
 // A discarded assignment result needs an owned value, never a writable
 // view of the bucket. Acquire it before releasing the previous destination.
 template <typename Key>

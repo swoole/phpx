@@ -3346,6 +3346,24 @@ class ForeachIterator {
     Variant value() const;
     Reference valueRef();
     void assignValueRef(Variant &target);
+    bool nextValueRef(Variant &target) {
+        if (!next()) {
+            return false;
+        }
+        // Repeated array traversals often find both slots already bound.
+        // Only bypass rebindReference if dropping the old reference cannot
+        // destroy a value. Other iterators still need property validation.
+        auto *previous = target.ptr();
+        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && Z_ISREF_P(value_) &&
+            Z_ISREF_P(previous) && GC_REFCOUNT(Z_REF_P(previous)) > 1 && !EG(exception)) {
+            auto *old = Z_REF_P(previous);
+            ZVAL_COPY(previous, value_);
+            GC_DELREF(old);
+        } else {
+            assignValueRef(target);
+        }
+        return true;
+    }
 };
 
 /** By-value array snapshot with the general iterator reserved for runtime type changes. */
@@ -3368,6 +3386,37 @@ class ArraySnapshotIterator {
             return nextValue(target);
         }
         return detail::nextPackedValue(*this, Z_ARRVAL_P(array_.ptr()), position_, current_position_, value_, target);
+    }
+    // Consume a pure integer reduction up to the first operation that
+    // might invoke PHP or promote to double. No intermediate key/value
+    // writes are observable while both targets are unaliased scalars.
+    void accumulatePackedIntegers(Int &sum, Variant &target, Variant *key = nullptr) {
+        if (fallback_ || EG(exception) || Z_TYPE_P(target.ptr()) > IS_DOUBLE ||
+            (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_DOUBLE))) {
+            return;
+        }
+        const auto *table = Z_ARRVAL_P(array_.ptr());
+        if (!HT_IS_PACKED(table)) {
+            return;
+        }
+        const auto start = position_;
+        while (position_ < table->nNumUsed) {
+            const auto *slot = &table->arPacked[position_];
+            Int next;
+            if (Z_TYPE_P(slot) != IS_LONG || detail::intAddOverflow(sum, Z_LVAL_P(slot), &next)) {
+                break;
+            }
+            sum = next;
+            ++position_;
+        }
+        if (position_ != start) {
+            current_position_ = position_ - 1;
+            value_ = &table->arPacked[current_position_];
+            if (key) {
+                ZVAL_LONG(key->ptr(), static_cast<zend_long>(current_position_));
+            }
+            ZVAL_LONG(target.ptr(), Z_LVAL_P(value_));
+        }
     }
     bool nextPackedKeyValue(Variant &key, Variant &target) {
         if (UNEXPECTED(fallback_ != nullptr)) {

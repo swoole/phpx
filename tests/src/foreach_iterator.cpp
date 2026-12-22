@@ -400,3 +400,18 @@ TEST(foreach_iterator, packed_snapshot_preserves_position_across_holes_and_refer
     ASSERT_EQ(value.toInt(), 40);
     ASSERT_FALSE(iterator.nextPackedValue(value));
 }
+
+TEST(foreach_iterator, repeated_reference_steps_preserve_external_aliases) {
+    Array values{1, 2, 3};
+    Variant target;
+    for (int pass = 0; pass < 3; ++pass) {
+        ForeachIterator cursor(values, true);
+        while (cursor.nextValueRef(target)) {
+            target.addAssign(Variant(1));
+        }
+    }
+    target = 42;
+    EXPECT_EQ(values.get(0UL).toInt(), 4);
+    EXPECT_EQ(values.get(1UL).toInt(), 5);
+    EXPECT_EQ(values.get(2UL).toInt(), 42);
+}

@@ -209,3 +209,28 @@ TEST(array_snapshot_iterator, inline_cursor_keeps_reentrant_key_assignment_befor
     EXPECT_EQ(value.toStdString(), "new");
     eval("unset($GLOBALS['inline_ref']);");
 }
+
+TEST(array_snapshot_iterator, integer_prefix_leaves_overflow_and_referenced_targets_to_the_cursor) {
+    Array values{2, 3, 4};
+    ArraySnapshotIterator cursor(values);
+    Variant key, value;
+    Int sum = ZEND_LONG_MAX - 5;
+    cursor.accumulatePackedIntegers(sum, value, &key);
+    EXPECT_EQ(sum, ZEND_LONG_MAX);
+    EXPECT_EQ(key.toInt(), 1);
+    EXPECT_EQ(value.toInt(), 3);
+    ASSERT_TRUE(cursor.nextPackedKeyValue(key, value));
+    EXPECT_EQ(key.toInt(), 2);
+    EXPECT_EQ(value.toInt(), 4);
+    EXPECT_FALSE(cursor.next());
+
+    Variant source(10);
+    Reference alias = source.toReference();
+    ArraySnapshotIterator second(values);
+    sum = 0;
+    second.accumulatePackedIntegers(sum, alias);
+    EXPECT_EQ(sum, 0);
+    EXPECT_EQ(source.toInt(), 10);
+    ASSERT_TRUE(second.next());
+    EXPECT_EQ(second.value().toInt(), 2);
+}
