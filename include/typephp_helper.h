@@ -1833,6 +1833,20 @@ static zend_always_inline auto consumeValue(Consume consume, const php::Variant 
     return consume(value.unwrap_ptr());
 }
 
+// A nested coalesce reads both fields in BP_VAR_IS mode. The outer
+// object may belong to a bucket that its own getter removes.
+template <int Mode, typename Consume, typename... Args>
+static zend_always_inline auto consumeValue(Consume consume, const php::String &name, zend_class_entry *scope,
+                                            php::PropertyCacheSlot &cache, php::Variant &base, Args &&...args) {
+    static_assert(Mode == BP_VAR_IS);
+    return consumeValue<Mode>([&](const zval *parent) {
+        if (UNEXPECTED(Z_TYPE_P(parent) != IS_OBJECT)) {
+            return consume(php::undef());
+        }
+        return probeObjectProperty<Mode, true>(Z_OBJ_P(parent), name, scope, cache, consume);
+    }, base, std::forward<Args>(args)...);
+}
+
 // Only scalar comparisons can safely borrow a field. Object comparison
 // handlers may mutate either operand, and arrays can contain objects.
 template <bool Strict>
@@ -2069,6 +2083,93 @@ static inline php::Int typephp_property_int(const php::Variant &receiver, const 
 static inline bool typephp_property_bool(const php::Variant &receiver, const php::String &name,
                                          zend_class_entry *scope, php::PropertyCacheSlot &cache) {
     return typephp_cast_field<php::Bool>(receiver, name, scope, cache);
+}
+
+namespace typephp_detail {
+static zend_always_inline bool testField(const zval *value, php::PropertyOperation op) {
+    return op == php::PROP_ISSET ? Z_TYPE_P(value) > IS_NULL : castFieldValue<php::Bool>(value);
+}
+
+// A miss leaves the fallback to the caller. Do not clear a live result
+// here and then assign the default a second time.
+static zend_always_inline bool fetchField(php::Variant &result, const zval *value) {
+    if (Z_TYPE_P(value) <= IS_NULL) {
+        return false;
+    }
+    typephp_assign_field(result, php::copyValue(*value));
+    return true;
+}
+
+// Keep the leaf operation inline on cache hits, and share one slow-path
+// instantiation across different forms of the intermediate read.
+struct PropertyPresence {
+    php::PropertyOperation op;
+    const php::String &name;
+    zend_class_entry *scope;
+    php::PropertyCacheSlot &cache;
+
+    zend_always_inline bool operator()(const zval *parent) const {
+        if (UNEXPECTED(Z_TYPE_P(parent) != IS_OBJECT)) {
+            return false;
+        }
+        auto *object = Z_OBJ_P(parent);
+        if (object->handlers->has_property == zend_std_has_property
+            && !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY))) {
+            if (auto *slot = cachedProperty(object, name, cache)) {
+                ZVAL_DEREF(slot);
+                return testField(slot, op);
+            }
+        }
+        // A magic method can erase the only reference to this receiver.
+        return typephp_has_property(php::copyValue(*parent), name, scope, cache, op);
+    }
+};
+} // namespace typephp_detail
+
+// Only the intermediate read is shared. An isset/empty leaf needs the
+// has_property handler, whereas ?? must fetch the value once in BP_VAR_IS.
+template <typename... Args>
+static zend_always_inline bool typephp_has_nested_property(php::PropertyOperation op, const php::String &name,
+                                                           zend_class_entry *scope, php::PropertyCacheSlot &cache,
+                                                           Args &&...args) {
+    return typephp_detail::consumeValue<BP_VAR_IS>(typephp_detail::PropertyPresence{op, name, scope, cache},
+                                                   std::forward<Args>(args)...);
+}
+
+template <typename... Args>
+static zend_always_inline bool typephp_fetch_nested_property(php::Variant &result, const php::String &name,
+                                                             zend_class_entry *scope, php::PropertyCacheSlot &cache,
+                                                             Args &&...args) {
+    return typephp_detail::consumeValue<BP_VAR_IS>([&](const zval *value) {
+        return typephp_detail::fetchField(result, value);
+    }, name, scope, cache, std::forward<Args>(args)...);
+}
+
+template <typename Key, typename... Args>
+static zend_always_inline bool typephp_has_nested_dim(php::PropertyOperation op, const Key &key, Args &&...args) {
+    return typephp_detail::consumeValue<BP_VAR_IS>([&](const zval *parent) {
+        if (Z_TYPE_P(parent) <= IS_NULL) {
+            return false;
+        }
+        if (const auto *value = php::detail::probeDim(parent, key)) {
+            return typephp_detail::testField(value, op);
+        }
+        auto owner = php::copyValue(*parent);
+        return op == php::PROP_ISSET ? typephp_isset_dim(owner, key) : !typephp_empty_dim(owner, key);
+    }, std::forward<Args>(args)...);
+}
+
+template <typename Key, typename... Args>
+static zend_always_inline bool typephp_fetch_nested_dim(php::Variant &result, const Key &key, Args &&...args) {
+    return typephp_detail::consumeValue<BP_VAR_IS>([&](const zval *parent) {
+        if (Z_TYPE_P(parent) <= IS_NULL) {
+            return false;
+        }
+        if (const auto *value = php::detail::probeDim(parent, key)) {
+            return typephp_detail::fetchField(result, value);
+        }
+        return typephp_fetch_dim(result, php::copyValue(*parent), key);
+    }, std::forward<Args>(args)...);
 }
 
 static inline bool typephp_fetch_property(php::Variant &target, const php::Variant &receiver, const php::String &name,

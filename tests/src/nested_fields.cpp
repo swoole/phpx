@@ -47,3 +47,61 @@ TEST(nested_fields, dynamic_offsets_are_checked_against_both_names) {
     EXPECT_STREQ(read(global("phpx_nested_b")).toCString(), "b");
     EXPECT_STREQ(read(global("phpx_nested_a")).toCString(), "a");
 }
+
+TEST(nested_fields, property_presence_revalidates_offsets_and_preserves_null_and_false) {
+    eval(R"PHP(
+        $GLOBALS['phpx_presence_rows'] = [
+            (object) ['name' => 'first', 'other' => 0],
+            (object) ['other' => 'wrong', 'name' => false],
+            (object) ['name' => null],
+            (object) ['other' => 'wrong'],
+        ];
+    )PHP");
+    Array rows(global("phpx_presence_rows"));
+    PropertyCacheSlot issetCache, emptyCache, fetchCache;
+    String name("name");
+    Variant result;
+    for (Int i : {0, 1, 2, 3, 0}) {
+        EXPECT_EQ(typephp_has_nested_property(PROP_ISSET, name, nullptr, issetCache, rows, i), i < 2);
+        EXPECT_EQ(typephp_has_nested_property(PROP_EMPTY, name, nullptr, emptyCache, rows, i), i == 0);
+        EXPECT_EQ(typephp_fetch_nested_property(result, name, nullptr, fetchCache, rows, i), i < 2);
+        if (i == 0) {
+            EXPECT_EQ(result.toStdString(), "first");
+        } else if (i == 1) {
+            EXPECT_TRUE(result.isBool());
+            EXPECT_FALSE(result.toBool());
+        }
+    }
+}
+
+TEST(nested_fields, presence_pins_the_receiver_through_magic_handlers) {
+    eval(R"PHP(
+        class PhpxPresenceReader {
+            public function __isset($name) {
+                unset($GLOBALS['phpx_presence_readers'][0]);
+                return true;
+            }
+            public function __get($name) { return 'retained'; }
+        }
+        $GLOBALS['phpx_presence_readers'] = [new PhpxPresenceReader];
+    )PHP");
+    Variant rows(global("phpx_presence_readers").direct_ptr(), Ctor::Indirect);
+    PropertyCacheSlot cache;
+    Variant result;
+    ASSERT_TRUE(typephp_fetch_nested_property(result, String("name"), nullptr, cache, rows, Int(0)));
+    EXPECT_EQ(result.toStdString(), "retained");
+    EXPECT_EQ(zend_hash_num_elements(rows.array()), 0U);
+}
+
+TEST(nested_fields, dimension_fetch_captures_the_value_before_replacing_its_owner) {
+    eval(R"PHP(
+        $GLOBALS['phpx_presence_record'] = (object) ['data' => ['01' => '0', 1 => 'one']];
+    )PHP");
+    Variant row(global("phpx_presence_record"));
+    String data("data");
+    PropertyCacheSlot cache;
+    EXPECT_TRUE(typephp_has_nested_dim(PROP_ISSET, Variant("01"), row, data, nullptr, cache));
+    EXPECT_FALSE(typephp_has_nested_dim(PROP_EMPTY, Variant("01"), row, data, nullptr, cache));
+    EXPECT_TRUE(typephp_fetch_nested_dim(row, Variant("1"), row, data, nullptr, cache));
+    EXPECT_EQ(row.toStdString(), "one");
+}
