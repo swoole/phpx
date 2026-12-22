@@ -48,6 +48,7 @@ void typephp_unregister_fiber_generator_class() {}
 #else
 
 #include <limits>
+#include <utility>
 #include <unordered_set>
 
 extern "C" {
@@ -362,6 +363,89 @@ enum TypephpFiberGeneratorState : zend_long {
     TYPEPHP_FIBER_GENERATOR_CLOSED_FAILED = 4,
 };
 
+namespace {
+struct StacklessGenerator {
+    php::GeneratorFrame *frame;
+    TypephpFiberGeneratorState state;
+    bool past_first;
+    zend_long next_index;
+    zval current;
+    zval key;
+    zval result;
+    zend_object std;
+
+    static void clear(zval &slot) noexcept {
+        // Unlink before any user destructor can re-enter or run GC.
+        zval previous;
+        ZVAL_COPY_VALUE(&previous, &slot);
+        ZVAL_NULL(&slot);
+        zval_ptr_dtor(&previous);
+    }
+
+    void releaseFrame() noexcept {
+        // A captured value can run a destructor and re-enter the generator.
+        if (auto *old = std::exchange(frame, nullptr)) {
+            old->~GeneratorFrame();
+        }
+    }
+};
+
+zend_object_handlers stackless_handlers;
+decltype(zend_class_entry::get_iterator) fiber_iterator;
+
+static StacklessGenerator *stackless(zend_object *obj) {
+    if (obj->handlers != &stackless_handlers) {
+        return nullptr;
+    }
+    return reinterpret_cast<StacklessGenerator *>(reinterpret_cast<char *>(obj) - XtOffsetOf(StacklessGenerator, std));
+}
+
+static HashTable *stackless_gc(zend_object *object, zval **table, int *n) {
+    auto *gen = stackless(object);
+    HashTable *properties = zend_std_get_gc(object, table, n);
+    auto *buffer = zend_get_gc_buffer_create();
+    for (int i = 0; i < *n; ++i) {
+        zend_get_gc_buffer_add_zval(buffer, *table + i);
+    }
+    zend_get_gc_buffer_add_zval(buffer, &gen->current);
+    zend_get_gc_buffer_add_zval(buffer, &gen->key);
+    zend_get_gc_buffer_add_zval(buffer, &gen->result);
+    if (gen->frame) {
+        zend_get_gc_buffer_add_zval(buffer, gen->frame->yielded_key.ptr());
+        gen->frame->trace(buffer);
+    }
+    zend_get_gc_buffer_use(buffer, table, n);
+    return properties;
+}
+
+static void stackless_free(zend_object *object) {
+    auto *gen = stackless(object);
+    gen->state = TYPEPHP_FIBER_GENERATOR_CLOSED_FAILED;
+    gen->releaseFrame();
+    gen->clear(gen->current);
+    gen->clear(gen->key);
+    gen->clear(gen->result);
+    zend_object_std_dtor(object);
+}
+}  // namespace
+
+php::Object php::detail::allocateGenerator(size_t size, ConstructGeneratorFrame construct, GeneratorFrame *&frame) {
+    // The frame follows the declared property slots, in the same Zend allocation.
+    auto *ce = typephp_fiber_generator_ce;
+    auto *gen = static_cast<StacklessGenerator *>(zend_object_alloc(sizeof(StacklessGenerator) + size, ce));
+    zend_object_std_init(&gen->std, ce);
+    gen->std.handlers = &stackless_handlers;
+    object_properties_init(&gen->std, ce);
+    ZVAL_NULL(&gen->current);
+    ZVAL_NULL(&gen->key);
+    ZVAL_NULL(&gen->result);
+    gen->state = TYPEPHP_FIBER_GENERATOR_NEW;
+    php::Object object(&gen->std, php::Ctor::Move);
+    auto *storage = reinterpret_cast<char *>(gen) + sizeof(StacklessGenerator) + zend_object_properties_size(ce);
+    frame = gen->frame = construct(storage);
+    return object;
+}
+
 static void typephp_fiber_generator_initialize(php::Object &this_, const php::Var &callback) {
     this_.set(typephp_fiber_str_callback(), callback);
     this_.set(typephp_fiber_str_fiber(), nullptr);
@@ -386,6 +470,9 @@ php::Object typephp_new_fiber_generator(const php::Var &callback) {
 }
 
 static TypephpFiberGeneratorState typephp_fiber_generator_state(const php::Object &this_) {
+    if (auto *gen = stackless(this_.object())) {
+        return gen->state;
+    }
     return static_cast<TypephpFiberGeneratorState>(this_.get(typephp_fiber_str_state()).toInt());
 }
 
@@ -422,6 +509,54 @@ static zend_long typephp_fiber_generator_next_index(zend_long key) {
     return key + 1;
 }
 
+namespace {
+static void resume_stackless(StacklessGenerator *gen, const php::Var *exception) {
+    bool resumed = gen->state == TYPEPHP_FIBER_GENERATOR_SUSPENDED;
+    gen->state = TYPEPHP_FIBER_GENERATOR_RUNNING;
+    try {
+        // Release the old pair under the running guard. A destructor can
+        // invoke a method or trigger a collection before the next resume.
+        gen->clear(gen->current);
+        gen->clear(gen->key);
+        php::throwErrorIfOccurred();
+        if (exception) {
+            // The stackless subset has no catch/finally or yield expressions.
+            typephp_fiber_rethrow(*exception);
+        }
+        auto &frame = *gen->frame;
+        auto value = frame.resume();
+        php::throwErrorIfOccurred();
+        if (frame.position == 0) {
+            value.returnValueTo(&gen->result);
+            gen->releaseFrame();
+            php::throwErrorIfOccurred();
+            gen->state = TYPEPHP_FIBER_GENERATOR_CLOSED_RETURNED;
+            return;
+        }
+        value.returnValueTo(&gen->current);
+        if (frame.keyed) {
+            ZVAL_COPY_VALUE(&gen->key, frame.yielded_key.ptr());
+            ZVAL_NULL(frame.yielded_key.ptr());
+            if (Z_TYPE(gen->key) == IS_LONG && Z_LVAL(gen->key) >= gen->next_index) {
+                gen->next_index = typephp_fiber_generator_next_index(Z_LVAL(gen->key));
+            }
+        } else {
+            ZVAL_LONG(&gen->key, gen->next_index);
+            gen->next_index = typephp_fiber_generator_next_index(gen->next_index);
+        }
+        gen->past_first = resumed;
+        gen->state = TYPEPHP_FIBER_GENERATOR_SUSPENDED;
+    } catch (...) {
+        gen->releaseFrame();
+        gen->clear(gen->result);
+        gen->state = TYPEPHP_FIBER_GENERATOR_CLOSED_FAILED;
+        // A destructor may have replaced the original exception.
+        php::throwErrorIfOccurred();
+        throw;
+    }
+}
+}  // namespace
+
 static void typephp_fiber_generator_update_key(php::Object &this_, const php::Array &yielded) {
     if (yielded.get(typephp_fiber_str_payload_has_key()).toBool()) {
         php::Var key = yielded.get(typephp_fiber_str_payload_key());
@@ -450,6 +585,11 @@ static void typephp_fiber_generator_advance(php::Object &this_,
     }
     if (UNEXPECTED(state == TYPEPHP_FIBER_GENERATOR_RUNNING)) {
         php::throwException(zend_ce_error, "Cannot resume an already running generator");
+        return;
+    }
+
+    if (auto *gen = stackless(this_.object())) {
+        resume_stackless(gen, throw_value);
         return;
     }
 
@@ -506,6 +646,62 @@ static inline void typephp_fiber_generator_zend_boundary(Handler &&handler) {
     }
 }
 
+namespace {
+static void stackless_rewind(StacklessGenerator *gen) {
+    if (gen->state == TYPEPHP_FIBER_GENERATOR_NEW) {
+        resume_stackless(gen, nullptr);
+    } else if (gen->state == TYPEPHP_FIBER_GENERATOR_SUSPENDED && gen->past_first) {
+        php::throwException(zend_ce_exception, "Cannot rewind a generator that was already run");
+    }
+}
+
+static const zend_object_iterator_funcs stackless_iterator_funcs = {
+    [](zend_object_iterator *it) { zval_ptr_dtor(&it->data); },
+    [](zend_object_iterator *it) -> zend_result {
+        return stackless(Z_OBJ(it->data))->state == TYPEPHP_FIBER_GENERATOR_SUSPENDED ? SUCCESS : FAILURE;
+    },
+    [](zend_object_iterator *it) { return &stackless(Z_OBJ(it->data))->current; },
+    [](zend_object_iterator *it, zval *key) { ZVAL_COPY(key, &stackless(Z_OBJ(it->data))->key); },
+    [](zend_object_iterator *it) {
+        typephp_fiber_generator_zend_boundary([&] {
+            auto *gen = stackless(Z_OBJ(it->data));
+            if (gen->state == TYPEPHP_FIBER_GENERATOR_SUSPENDED) {
+                resume_stackless(gen, nullptr);
+            }
+        });
+    },
+    [](zend_object_iterator *it) {
+        typephp_fiber_generator_zend_boundary([&] { stackless_rewind(stackless(Z_OBJ(it->data))); });
+    },
+    nullptr,
+    [](zend_object_iterator *it, zval **table, int *n) -> HashTable * {
+        *table = &it->data;
+        *n = 1;
+        return nullptr;
+    },
+};
+
+static zend_object_iterator *generator_iterator(zend_class_entry *ce, zval *object, int by_ref) {
+    if (by_ref || !stackless(Z_OBJ_P(object))) {
+        return fiber_iterator(ce, object, by_ref);
+    }
+    auto *it = static_cast<zend_object_iterator *>(ecalloc(1, sizeof(zend_object_iterator)));
+    zend_iterator_init(it);
+    ZVAL_COPY(&it->data, object);
+    it->funcs = &stackless_iterator_funcs;
+    return it;
+}
+
+static void generator_read(php::Object &obj, zval *result, const php::Str &name, zval StacklessGenerator::*field) {
+    if (auto *gen = stackless(obj.object())) {
+        ZVAL_COPY(result, &(gen->*field));
+    } else {
+        auto value = obj.get(name);
+        ZVAL_COPY_DEREF(result, value.direct_ptr());
+    }
+}
+}  // namespace
+
 ZEND_METHOD(FiberGenerator, __construct) {
     typephp_fiber_generator_zend_boundary(
         [&] { php::throwException(zend_ce_error, "FiberGenerator cannot be directly constructed"); });
@@ -514,6 +710,10 @@ ZEND_METHOD(FiberGenerator, __construct) {
 ZEND_METHOD(FiberGenerator, rewind) {
     typephp_fiber_generator_zend_boundary([&] {
         php::Object this_(&execute_data->This);
+        if (auto *gen = stackless(this_.object())) {
+            stackless_rewind(gen);
+            return;
+        }
         TypephpFiberGeneratorState state = typephp_fiber_generator_state(this_);
         if (state == TYPEPHP_FIBER_GENERATOR_NEW) {
             typephp_fiber_generator_advance(this_);
@@ -544,8 +744,7 @@ ZEND_METHOD(FiberGenerator, send) {
             typephp_fiber_generator_advance(this_);
         }
         typephp_fiber_generator_advance(this_, &value);
-        auto retval = this_.get(typephp_fiber_str_current());
-        ZVAL_COPY_DEREF(return_value, retval.direct_ptr());
+        generator_read(this_, return_value, typephp_fiber_str_current(), &StacklessGenerator::current);
     });
 }
 
@@ -569,8 +768,7 @@ ZEND_METHOD(FiberGenerator, throw) {
             }
         }
         typephp_fiber_generator_advance(this_, nullptr, &exception);
-        auto retval = this_.get(typephp_fiber_str_current());
-        ZVAL_COPY_DEREF(return_value, retval.direct_ptr());
+        generator_read(this_, return_value, typephp_fiber_str_current(), &StacklessGenerator::current);
     });
 }
 
@@ -581,8 +779,7 @@ ZEND_METHOD(FiberGenerator, getReturn) {
             php::throwException(zend_ce_exception, "Cannot get return value of a generator that hasn't returned");
             return;
         }
-        auto retval = this_.get(typephp_fiber_str_return_value());
-        ZVAL_COPY_DEREF(return_value, retval.direct_ptr());
+        generator_read(this_, return_value, typephp_fiber_str_return_value(), &StacklessGenerator::result);
     });
 }
 
@@ -591,6 +788,10 @@ ZEND_METHOD(FiberGenerator, valid) {
         php::Object this_(&execute_data->This);
         if (typephp_fiber_generator_state(this_) == TYPEPHP_FIBER_GENERATOR_NEW) {
             typephp_fiber_generator_advance(this_);
+        }
+        if (auto *gen = stackless(this_.object())) {
+            ZVAL_BOOL(return_value, gen->state == TYPEPHP_FIBER_GENERATOR_SUSPENDED);
+            return;
         }
         auto retval = this_.get(typephp_fiber_str_valid());
         ZVAL_COPY_DEREF(return_value, retval.direct_ptr());
@@ -603,8 +804,7 @@ ZEND_METHOD(FiberGenerator, current) {
         if (typephp_fiber_generator_state(this_) == TYPEPHP_FIBER_GENERATOR_NEW) {
             typephp_fiber_generator_advance(this_);
         }
-        auto retval = this_.get(typephp_fiber_str_current());
-        ZVAL_COPY_DEREF(return_value, retval.direct_ptr());
+        generator_read(this_, return_value, typephp_fiber_str_current(), &StacklessGenerator::current);
     });
 }
 
@@ -614,8 +814,7 @@ ZEND_METHOD(FiberGenerator, key) {
         if (typephp_fiber_generator_state(this_) == TYPEPHP_FIBER_GENERATOR_NEW) {
             typephp_fiber_generator_advance(this_);
         }
-        auto retval = this_.get(typephp_fiber_str_key());
-        ZVAL_COPY_DEREF(return_value, retval.direct_ptr());
+        generator_read(this_, return_value, typephp_fiber_str_key(), &StacklessGenerator::key);
     });
 }
 
@@ -669,6 +868,12 @@ void typephp_register_fiber_generator_class() {
     object_handlers.clone_obj = nullptr;
     typephp_fiber_generator_ce->default_object_handlers = &object_handlers;
     zend_class_implements(typephp_fiber_generator_ce, 1, zend_ce_iterator);
+    stackless_handlers = object_handlers;
+    stackless_handlers.offset = XtOffsetOf(StacklessGenerator, std);
+    stackless_handlers.free_obj = stackless_free;
+    stackless_handlers.get_gc = stackless_gc;
+    fiber_iterator = typephp_fiber_generator_ce->get_iterator;
+    typephp_fiber_generator_ce->get_iterator = generator_iterator;
     zend_declare_property_null(typephp_fiber_generator_ce, ZEND_STRL("callback"), ZEND_ACC_PRIVATE);
     zend_declare_property_null(typephp_fiber_generator_ce, ZEND_STRL("fiber"), ZEND_ACC_PRIVATE);
     zend_declare_property_null(typephp_fiber_generator_ce, ZEND_STRL("current"), ZEND_ACC_PRIVATE);
