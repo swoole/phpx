@@ -113,3 +113,33 @@ TEST(nested_fields, integer_offsets_read_binary_string_bytes_and_preserve_arrays
     EXPECT_EQ(typephp_copy_nested_dim(Int(-1), root, Int(0)).toStdString(), std::string("\xff", 1));
     EXPECT_EQ(typephp_copy_nested_dim(Int(0), root, Int(1)).toInt(), 42);
 }
+
+TEST(nested_fields, ordered_fields_hold_values_without_retaining_aliases) {
+    Variant original(7);
+    auto ref = original.toReference();
+    Array source;
+    source.set(String("value"), ref);
+    Variant target;
+    typephp_snapshot_field(target, source, String("value"));
+    ref = Variant(12);
+    EXPECT_EQ(target.toInt(), 7);
+    EXPECT_TRUE(typephp_order_field(std::greater<>{}, target, source, String("value")));
+    EXPECT_TRUE(typephp_order_field(std::less<>{}, Int(13), source, String("value")));
+    EXPECT_EQ(typephp_numeric_field(target, original, std::minus<>{}).toInt(), -5);
+    typephp_release_field(target);
+    EXPECT_TRUE(Z_ISUNDEF_P(target.ptr()));
+    EXPECT_EQ(original.toInt(), 12);
+}
+
+TEST(nested_fields, ordered_fields_own_strings_until_release) {
+    Array source(ArrayList{String("initial")});
+    Variant snapshot;
+    typephp_snapshot_field(snapshot, source, Int(0));
+    source.set(Int(0), String("replacement"));
+    EXPECT_EQ(snapshot.toStdString(), "initial");
+    typephp_release_field(snapshot);
+    typephp_snapshot_field(snapshot, source, Int(0));
+    EXPECT_EQ(snapshot.toStdString(), "replacement");
+    typephp_release_field(snapshot);
+    EXPECT_TRUE(Z_ISUNDEF_P(snapshot.ptr()));
+}

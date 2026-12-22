@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <type_traits>
 #include <utility>
 #include <string_view>
@@ -2005,24 +2006,67 @@ static inline bool typephp_property_is_string(const php::Variant &receiver, cons
     });
 }
 
-// Only count(array) can borrow the slot. Keep Countable dispatch and errors
-// in the regular count wrapper, with a snapshot across any callbacks.
-template <typename Count>
-static inline php::Int typephp_count_field(Count count, const php::Variant &receiver, const php::String &name,
-                                           zend_class_entry *scope, php::PropertyCacheSlot &cache) {
-    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [count](const zval *value) {
-        return Z_TYPE_P(value) == IS_ARRAY ? static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(value)))
-                                          : count(php::copyValue(*value), 0);
-    });
+// Ordered temporaries are independent slots, never lvalues. Acquire the
+// field before releasing any previous value left by an interrupted statement.
+namespace typephp_detail {
+struct FieldSnapshot {
+    php::Variant &target;
+
+    zend_always_inline void operator()(const zval *value) const {
+        if (UNEXPECTED(!php::detail::tryAssignPlainValue(target.ptr(), value))) {
+            target = php::copyValue(*value);
+        }
+    }
+};
+} // namespace typephp_detail
+
+template <typename... Args>
+static zend_always_inline void typephp_snapshot_field(php::Variant &target, Args &&...args) {
+    typephp_detail::consumeValue(typephp_detail::FieldSnapshot{target}, std::forward<Args>(args)...);
 }
 
-template <typename Count>
-static inline php::Int typephp_count_field(Count count, php::Variant &base, const php::String &key) {
-    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
-    if (EXPECTED(value && Z_TYPE_P(value) == IS_ARRAY)) {
-        return static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(value)));
+static zend_always_inline void typephp_release_field(php::Variant &target) {
+    const zval empty{};
+    if (UNEXPECTED(!php::detail::tryAssignPlainValue(target.ptr(), &empty))) {
+        target.unset();
     }
-    return count(value ? php::copyValue(*value) : typephp_copy_dim(base, key), 0);
+}
+
+// Both operands have already been evaluated. An integer RHS can use
+// Variant's checked integer overloads without a second conversion.
+template <typename Operation>
+static zend_always_inline auto typephp_numeric_field(const php::Variant &left, const php::Variant &right, Operation op) {
+    const auto *value = right.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(value) == IS_LONG)) {
+        return op(left, Z_LVAL_P(value));
+    }
+    return op(left, right);
+}
+
+// Read a local RHS after the getter. Only integer pairs can compare
+// borrowed slots here. Conversions and object handlers need owned operands.
+template <typename Operation, typename Right, typename... Args>
+static zend_always_inline bool typephp_order_field(Operation op, const Right &right, Args &&...args) {
+    return typephp_detail::consumeValue([&](const zval *left) {
+        if (Z_TYPE_P(left) == IS_LONG) {
+            if constexpr (php::is_integral_non_bool_v<Right>) {
+                return op(Z_LVAL_P(left), right);
+            } else if (right.isInt()) {
+                return op(Z_LVAL_P(left), Z_LVAL_P(right.unwrap_ptr()));
+            }
+        }
+        return op(php::copyValue(*left), php::copyValue(right));
+    }, std::forward<Args>(args)...);
+}
+
+// Only count(array) can borrow the slot. Keep Countable dispatch and errors
+// in the regular count wrapper, with a snapshot across any callbacks.
+template <typename Count, typename... Args>
+static inline php::Int typephp_count_field(Count count, Args &&...args) {
+    return typephp_detail::consumeValue([count](const zval *value) {
+        return Z_TYPE_P(value) == IS_ARRAY ? static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(value)))
+                                          : count(php::copyValue(*value), 0);
+    }, std::forward<Args>(args)...);
 }
 
 static inline php::Int typephp_property_strlen(zend_function *fn, const php::Variant &receiver, const php::String &name,

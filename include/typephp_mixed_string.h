@@ -427,6 +427,19 @@ static inline bool typephp_test_string(TypePhpBuiltinResolver resolve, const php
     return Test == TypePhpStringTest::PositionFalse ? !found : found;
 }
 
+// Two ordered argument snapshots. Keep the builtin's coercions and
+// parameter diagnostics when either value is not a string.
+template <TypePhpStringTest Test>
+static inline bool typephp_test_string(TypePhpBuiltinResolver resolve, const php::Variant &value,
+                                       const php::Variant &needle) {
+    static_assert(Test == TypePhpStringTest::StartsWith || Test == TypePhpStringTest::EndsWith ||
+                  Test == TypePhpStringTest::Contains);
+    if (UNEXPECTED(!needle.isString())) {
+        return php::call(resolve(), php::VarList{value, needle}).toBool();
+    }
+    return typephp_test_string<Test>(resolve, value, php::String(Z_STR_P(needle.unwrap_ptr())));
+}
+
 // The compiler proves that the literal is nonnumeric for loose comparisons.
 static inline bool typephp_equals_literal(const php::Variant &field, const php::String &literal) {
     return field.isString() ? php::sameString(field, literal) : php::equals(field, literal);
