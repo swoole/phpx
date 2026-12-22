@@ -3,6 +3,7 @@
 #include "phpx_helper.h"
 
 #include <cstddef>
+#include <zend_weakrefs.h>
 
 #ifndef PHPX_NANO
 namespace php {
@@ -30,11 +31,11 @@ BuiltinArgs(BuiltinHeader, VarList<N>) -> BuiltinArgs<N>;
 namespace detail {
 
 template <size_t N>
-inline bool canInvokeBuiltin(zend_function *fn, BuiltinArgs<N> &input) noexcept {
+inline bool canInvokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zend_class_entry *scope) noexcept {
     static_assert(N <= MAX_ARG_FLAG_NUM);
     constexpr uint32_t excluded = ZEND_ACC_DEPRECATED | ZEND_ACC_CALL_VIA_TRAMPOLINE |
         ZEND_ACC_CLOSURE | ZEND_ACC_RETURN_REFERENCE | ZEND_ACC_USER_ARG_INFO;
-    if (UNEXPECTED(fn->type != ZEND_INTERNAL_FUNCTION || fn->common.scope ||
+    if (UNEXPECTED(fn->type != ZEND_INTERNAL_FUNCTION || fn->common.scope != scope ||
                    (fn->common.fn_flags & excluded) || zend_execute_internal ||
                    !EG(active) || EG(exception) || EG(fake_scope))) {
         return false;
@@ -51,10 +52,11 @@ inline bool canInvokeBuiltin(zend_function *fn, BuiltinArgs<N> &input) noexcept 
 }
 
 template <size_t N>
-inline void invokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zval *result) {
+inline void invokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zval *result,
+                          zend_class_entry *scope = nullptr, zend_object *receiver = nullptr) {
     static_assert(offsetof(BuiltinArgs<N>, args) == ZEND_CALL_FRAME_SLOT * sizeof(zval));
-    if (UNEXPECTED(!canInvokeBuiltin(fn, input))) {
-        zend_call_known_function(fn, nullptr, fn->common.scope, result, N, FixedArgs(input.args).ptr(), nullptr);
+    if (UNEXPECTED(!canInvokeBuiltin(fn, input, scope))) {
+        zend_call_known_function(fn, receiver, fn->common.scope, result, N, FixedArgs(input.args).ptr(), nullptr);
         throwErrorIfOccurred();
         return;
     }
@@ -65,8 +67,12 @@ inline void invokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zval *result
     call.call = nullptr;
     call.return_value = result;
     call.func = fn;
-    Z_PTR(call.This) = nullptr;
-    ZEND_CALL_INFO(&call) = ZEND_CALL_TOP_FUNCTION | ZEND_CALL_DYNAMIC;
+    if (receiver) {
+        Z_OBJ(call.This) = receiver;
+    } else {
+        Z_CE(call.This) = scope;
+    }
+    ZEND_CALL_INFO(&call) = ZEND_CALL_TOP_FUNCTION | ZEND_CALL_DYNAMIC | (receiver ? ZEND_CALL_HAS_THIS : 0);
     ZEND_CALL_NUM_ARGS(&call) = N;
     call.prev_execute_data = EG(current_execute_data);
     call.symbol_table = nullptr;
@@ -100,6 +106,22 @@ inline void invokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zval *result
 }
 
 }  // namespace detail
+
+// Both methods belong to the final built-in class. Keep all ownership
+// and referent tracking inside Zend, including reuse of existing weakrefs.
+inline Variant createWeakReference(zend_function *method, const Variant &target) {
+    BuiltinArgs<1> input{{}, VarList{target}};
+    Variant result;
+    detail::invokeBuiltin(method, input, result.ptr(), zend_ce_weakref);
+    return result;
+}
+
+inline Variant getWeakReference(zend_function *method, const Variant &receiver) {
+    BuiltinArgs<0> input{};
+    Variant result;
+    detail::invokeBuiltin(method, input, result.ptr(), zend_ce_weakref, receiver.object());
+    return result;
+}
 
 template <size_t N>
 inline Variant call(zend_function *fn, BuiltinArgs<N> &&input) {

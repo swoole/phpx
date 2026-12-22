@@ -1239,6 +1239,83 @@ static inline php::Variant typephp_function_closure(zend_function *function) {
     return result;
 }
 
+// Each site has a fixed constant name. Recheck the target on every hit.
+// Keep the slot, not a value snapshot, for request-initialized constants.
+struct TypePhpConstantCache {
+    struct Entry {
+        zend_class_entry *ce;
+        const zval *value;
+    } entries[2]{};
+    unsigned next = 0;
+
+    php::Variant read(const php::String &target, const php::String &name, zend_class_entry *scope) {
+        if (EXPECTED(Z_TYPE_P(target.const_ptr()) == IS_STRING && !EG(exception))) {
+            auto *key = Z_STR_P(target.const_ptr());
+            for (const auto &entry : entries) {
+                if (entry.ce && zend_string_equals(entry.ce->name, key)) {
+                    return php::Variant(entry.value);
+                }
+            }
+            // Do not run autoload here. The slow path owns all callbacks,
+            // diagnostics, visibility checks and lazy constant evaluation.
+            auto *ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+            if (ce && !(ce->ce_flags & ZEND_ACC_TRAIT) && zend_string_equals(ce->name, key)) {
+                auto *c = static_cast<zend_class_constant *>(zend_hash_find_ptr(CE_CONSTANTS_TABLE(ce), name.str()));
+                if (c && (ZEND_CLASS_CONST_FLAGS(c) & (ZEND_ACC_PUBLIC | ZEND_ACC_DEPRECATED)) == ZEND_ACC_PUBLIC &&
+                    Z_TYPE(c->value) <= IS_STRING && !Z_ISUNDEF(c->value)) {
+                    entries[next++ & 1] = {ce, &c->value};
+                    return php::Variant(&c->value);
+                }
+            }
+        }
+        return php::classConstant(target, name, scope);
+    }
+};
+
+// A resolved enum case is owned by its class for the whole request.
+struct TypePhpEnumCaseCache {
+    zend_object *object = nullptr;
+
+    template <typename Resolve>
+    zend_always_inline php::Object read(zend_class_entry *ce, Resolve resolve) {
+        if (EXPECTED(object && object->ce == ce)) {
+            return php::Object(object);
+        }
+        const auto &name = resolve();
+        auto result = php::getEnumCase(ce, name);
+        if (UNEXPECTED(!result.isObject())) {
+            return result;
+        }
+        auto *c = static_cast<zend_class_constant *>(zend_hash_find_ptr(CE_CONSTANTS_TABLE(ce), name.str()));
+        if (c && !(ZEND_CLASS_CONST_FLAGS(c) & ZEND_ACC_DEPRECATED)) {
+            object = result.object();
+        }
+        return result;
+    }
+};
+
+// Zend owns the enum's backing table, singleton objects and ValueError.
+static inline php::Object typephp_enum_from(zend_class_entry *ce, php::Int number, zend_string *text = nullptr) {
+    zend_object *result = nullptr;
+    if (UNEXPECTED(!ce || !(ce->ce_flags & ZEND_ACC_ENUM) || ce->enum_backing_type != (text ? IS_STRING : IS_LONG))) {
+        php::throwError("Invalid backed enum type");
+        return {};
+    }
+    if (UNEXPECTED(zend_enum_get_case_by_value(&result, ce, number, text, false) != SUCCESS)) {
+        php::throwErrorIfOccurred();
+        return {};
+    }
+    return php::Object(result);
+}
+
+static inline php::Object typephp_enum_from(zend_class_entry *ce, const php::String &text) {
+    return typephp_enum_from(ce, 0, text.str());
+}
+
+static inline php::Int typephp_enum_value_length(const php::Object &value) {
+    return static_cast<php::Int>(Z_STRLEN_P(zend_enum_fetch_case_value(value.object())));
+}
+
 // Per invocation only. Cache successful canonical class names, never a
 // borrowed input string, a negative lookup or an instanceof result.
 struct TypePhpClassNameCache {
@@ -1747,8 +1824,7 @@ class IntegerPropertyCache final {
     zend_never_inline const zend_property_info *resolve(zend_class_entry *ce, zend_string *name) {
         const auto *info = static_cast<const zend_property_info *>(zend_hash_find_ptr(&ce->properties_info, name));
         if (!info || !(info->flags & ZEND_ACC_PUBLIC) || info->hooks ||
-            (info->flags & (ZEND_ACC_STATIC | ZEND_ACC_VIRTUAL | ZEND_ACC_READONLY | ZEND_ACC_CHANGED |
-                            ZEND_ACC_PRIVATE_SET | ZEND_ACC_PROTECTED_SET)) ||
+            (info->flags & (ZEND_ACC_STATIC | ZEND_ACC_VIRTUAL | ZEND_ACC_CHANGED)) ||
             !IS_VALID_PROPERTY_OFFSET(info->offset) || !zend_string_equals(name, info->name)) {
             return nullptr;
         }
@@ -1757,6 +1833,7 @@ class IntegerPropertyCache final {
         return info_ = info;
     }
 
+    template <bool Write>
     zend_always_inline zval *lookup(const Variant &receiver, const String &member) {
         const auto *value = receiver.const_ptr();
         if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT || EG(exception))) {
@@ -1775,13 +1852,18 @@ class IntegerPropertyCache final {
         if (!info) {
             return nullptr;
         }
+        if constexpr (Write) {
+            if (info->flags & (ZEND_ACC_READONLY | ZEND_ACC_PRIVATE_SET | ZEND_ACC_PROTECTED_SET)) {
+                return nullptr;
+            }
+        }
         auto *slot = OBJ_PROP(object, info->offset);
         return Z_TYPE_P(slot) == IS_LONG && !Z_PROP_FLAG_P(slot) ? slot : nullptr;
     }
 
   public:
     zend_always_inline void write(const Variant &receiver, const String &member, Int value) {
-        if (auto *slot = lookup(receiver, member)) {
+        if (auto *slot = lookup<true>(receiver, member)) {
             ZVAL_LONG(slot, value);
         } else {
             typephp_write_property_scoped(receiver, member, Variant(value), nullptr);
@@ -1789,7 +1871,7 @@ class IntegerPropertyCache final {
     }
 
     zend_always_inline Int add(const Int &sum, const Variant &receiver, const String &member) {
-        if (const auto *slot = lookup(receiver, member)) {
+        if (const auto *slot = lookup<false>(receiver, member)) {
             Int result;
             if (!detail::intAddOverflow(sum, Z_LVAL_P(slot), &result)) {
                 return result;
@@ -1877,6 +1959,16 @@ static zend_always_inline auto probeObjectProperty(zend_object *object, const ph
                                                    zend_class_entry *scope, php::PropertyCacheSlot &cache, Consume consume) {
     const bool standard = object->handlers->read_property == zend_std_read_property
         && !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY));
+    if constexpr (Mode == BP_VAR_R) {
+        if (UNEXPECTED(object->ce->ce_flags & ZEND_ACC_ENUM)) {
+            if (object->ce->enum_backing_type != IS_UNDEF && zend_string_equals_literal(name.str(), "value")) {
+                return consume(zend_enum_fetch_case_value(object));
+            }
+            if (zend_string_equals_literal(name.str(), "name")) {
+                return consume(zend_enum_fetch_case_name(object));
+            }
+        }
+    }
     auto *slot = standard ? cachedProperty(object, name, cache) : nullptr;
     if (EXPECTED(slot)) {
         ZVAL_DEREF(slot);
@@ -2240,13 +2332,19 @@ static inline php::Int typephp_count_field(Count count, Args &&...args) {
     }, std::forward<Args>(args)...);
 }
 
-static inline php::Int typephp_property_strlen(zend_function *fn, const php::Variant &receiver, const php::String &name,
-                                               zend_class_entry *scope, php::PropertyCacheSlot &cache) {
-    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [fn](const zval *value) -> php::Int {
+static zend_always_inline php::Int typephp_property_strlen(TypePhpBuiltinResolver resolve, const php::Variant &receiver,
+                                                          const php::String &name, zend_class_entry *scope,
+                                                          php::PropertyCacheSlot &cache) {
+    const auto *object = receiver.const_ptr();
+    if (Z_TYPE_P(object) == IS_OBJECT && (Z_OBJCE_P(object)->ce_flags & ZEND_ACC_ENUM)
+        && Z_OBJCE_P(object)->enum_backing_type == IS_STRING && zend_string_equals_literal(name.str(), "value")) {
+        return static_cast<php::Int>(Z_STRLEN_P(zend_enum_fetch_case_value(Z_OBJ_P(object))));
+    }
+    return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [resolve](const zval *value) -> php::Int {
         if (Z_TYPE_P(value) == IS_STRING) {
             return static_cast<php::Int>(Z_STRLEN_P(value));
         }
-        return php::call(fn, php::VarList{php::Variant(value)}).toInt();
+        return php::call(resolve(), php::VarList{php::Variant(value)}).toInt();
     });
 }
 

@@ -154,6 +154,32 @@ static zend_always_inline void typephp_store_dim(php::Variant &base, const php::
     php::detail::assignDim<ExactString>(base, key, rhs);
 }
 
+// Both keys and the RHS are already independent snapshots. A direct store
+// must not separate either array or bypass references and destructors.
+static zend_always_inline void typephp_store_nested_index(php::Variant &base, const php::Variant &outer,
+                                                          const php::Variant &inner, php::Variant &rhs) {
+    auto *root = base.ptr();
+    if (!EG(exception) && Z_TYPE_P(root) == IS_ARRAY && Z_TYPE_P(outer.const_ptr()) == IS_LONG
+        && Z_TYPE_P(inner.const_ptr()) == IS_LONG && Z_TYPE_P(rhs.const_ptr()) == IS_LONG) {
+        const auto writable = [](zend_array *table, zend_ulong index) {
+            return HT_IS_PACKED(table) && GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)
+                && index < table->nNumUsed;
+        };
+        auto *table = Z_ARRVAL_P(root);
+        auto i = static_cast<zend_ulong>(Z_LVAL_P(outer.const_ptr()));
+        auto j = static_cast<zend_ulong>(Z_LVAL_P(inner.const_ptr()));
+        if (writable(table, i) && Z_TYPE(table->arPacked[i]) == IS_ARRAY) {
+            auto *row = Z_ARR(table->arPacked[i]);
+            if (writable(row, j) && Z_TYPE(row->arPacked[j]) == IS_LONG) {
+                Z_LVAL(row->arPacked[j]) = Z_LVAL_P(rhs.const_ptr());
+                return;
+            }
+        }
+    }
+    auto row = typephp_writable_dim(base, outer);
+    typephp_store_dim(row, inner, rhs);
+}
+
 static zend_always_inline void typephp_append_dim(php::Variant &base, php::Variant &rhs) {
     auto *target = base.unwrap_ptr();
     if (UNEXPECTED(Z_TYPE_P(target) != IS_ARRAY)) {

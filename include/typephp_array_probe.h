@@ -244,6 +244,43 @@ static inline php::Array typephp_array_flip(Resolve resolve, const php::Variant 
     return php::Array::adoptArray(result);
 }
 
+// Use the evaluated argument slots for both branches. Preserve references
+// in the source exactly as array_pad does, even with a single refcount.
+template <typename Resolve>
+static inline php::Array typephp_array_pad(Resolve resolve, php::VarList<3> &&args) {
+    const auto &input = args.values_[0];
+    const auto *size = args.values_[1].const_ptr();
+    auto *pad = args.values_[2].ptr();
+    auto *table = typephp_detail::denseList(input);
+    if (!table || Z_TYPE_P(size) != IS_LONG || Z_TYPE_P(pad) > IS_DOUBLE || Z_ISUNDEF_P(pad)
+        || Z_LVAL_P(size) < -static_cast<zend_long>(HT_MAX_SIZE)
+        || Z_LVAL_P(size) > static_cast<zend_long>(HT_MAX_SIZE)) {
+        return php::callArray(resolve(), args);
+    }
+    const auto length = static_cast<uint32_t>(ZEND_ABS(Z_LVAL_P(size)));
+    const auto count = zend_hash_num_elements(table);
+    if (length <= count) {
+        return php::Array(input);
+    }
+    auto *result = zend_new_array(length);
+    zend_hash_real_init_packed(result);
+    const auto left = Z_LVAL_P(size) < 0 ? length - count : 0;
+    ZEND_HASH_FILL_PACKED(result) {
+        for (uint32_t i = 0; i < left; ++i) {
+            ZEND_HASH_FILL_ADD(pad);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            auto *item = &table->arPacked[i];
+            Z_TRY_ADDREF_P(item);
+            ZEND_HASH_FILL_ADD(item);
+        }
+        for (uint32_t i = left + count; i < length; ++i) {
+            ZEND_HASH_FILL_ADD(pad);
+        }
+    } ZEND_HASH_FILL_END();
+    return php::Array::adoptArray(result);
+}
+
 template <typename Resolve>
 static inline php::Array typephp_array_reverse(Resolve resolve, const php::Variant &input) {
     if (auto *table = typephp_detail::denseList(input)) {
@@ -375,7 +412,9 @@ static inline bool unpackList(const zval *array, Targets &...targets) {
     const zval *next = Z_ARRVAL_P(array)->arPacked;
     auto visit = [&](auto &target) {
         const zval *source = next++;
-        if constexpr (std::is_same_v<std::decay_t<decltype(target)>, php::Variant>) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(target)>, std::nullptr_t>) {
+            return true;
+        } else if constexpr (std::is_same_v<std::decay_t<decltype(target)>, php::Variant>) {
             if constexpr (Commit) {
                 ZVAL_COPY_VALUE(target.ptr(), source);
                 return true;
