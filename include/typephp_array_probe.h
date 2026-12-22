@@ -396,6 +396,42 @@ static zend_always_inline bool typephp_unpack_scalars(const php::Variant &base, 
         && typephp_detail::unpackList<true>(array, targets...);
 }
 
+struct TypePhpKeyedTarget {
+    zend_string *key;
+    php::Variant &target;
+};
+
+// Resolve each non-numeric literal key once. No writes are observable until
+// every source and destination is known to be independent of user callbacks.
+template <size_t N>
+static zend_always_inline bool typephp_unpack_keys(const php::Array &base, const TypePhpKeyedTarget (&fields)[N]) {
+    const auto *root = base.const_ptr();
+    if (UNEXPECTED(EG(exception) || Z_TYPE_P(root) != IS_ARRAY)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(root);
+    if (HT_IS_PACKED(table) || table->nNumUsed < N) {
+        return false;
+    }
+    const zval *values[N];
+    for (size_t i = 0; i < N; ++i) {
+        // Records often preserve declaration order. Verify identity on every
+        // access so holes, reordered keys and different layouts are harmless.
+        const auto *bucket = &table->arData[i];
+        const auto *value = !Z_ISUNDEF(bucket->val) && bucket->key == fields[i].key
+            ? &bucket->val : php::detail::findDim(table, fields[i].key);
+        if (UNEXPECTED(!value || Z_ISUNDEF_P(value) || Z_TYPE_P(value) > IS_DOUBLE ||
+                       Z_TYPE_P(fields[i].target.ptr()) > IS_DOUBLE)) {
+            return false;
+        }
+        values[i] = value;
+    }
+    for (size_t i = 0; i < N; ++i) {
+        ZVAL_COPY_VALUE(fields[i].target.ptr(), values[i]);
+    }
+    return true;
+}
+
 // Only exact positional integer lists for compiler-proven leaf callbacks.
 // Objects, references, named arguments and non-lists all require Zend binding.
 template <auto Function, typename Fallback, size_t... I>

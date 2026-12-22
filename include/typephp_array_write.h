@@ -3,6 +3,17 @@
 #include <typephp_value_capture.h>
 #include <typephp_array_probe.h>
 
+static zend_always_inline void typephp_unset_index(php::Array &array, php::Int key) {
+    auto *root = array.ptr();
+    if (UNEXPECTED(Z_TYPE_P(root) != IS_ARRAY)) {
+        array.offsetUnset(key);
+        return;
+    }
+    SEPARATE_ARRAY(root);
+    zend_hash_index_del(Z_ARRVAL_P(root), static_cast<zend_ulong>(key));
+    php::throwErrorIfOccurred();
+}
+
 // Both operands are native integers captured by value. Only overwrite an
 // existing integer in a uniquely owned packed array, never a reference.
 static zend_always_inline void typephp_assign_integer_index(php::Array &array, php::Int key, php::Int value) {

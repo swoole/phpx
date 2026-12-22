@@ -1230,6 +1230,52 @@ PHPX_API bool typephp_keyword_object_to_float(const php::Variant &v, php::Float 
 PHPX_API bool typephp_keyword_object_to_string(const php::Variant &v, php::String *out);
 PHPX_API bool typephp_keyword_object_to_bool(const php::Variant &v, bool *out);
 
+// Closure::fromCallable for an already resolved, exported free function.
+// Use Zend's own constructor every time, preserving identity and reflection.
+static inline php::Variant typephp_function_closure(zend_function *function) {
+    php::Variant result;
+    zend_create_fake_closure(result.ptr(), function, nullptr, nullptr, nullptr);
+    php::throwErrorIfOccurred();
+    return result;
+}
+
+// Per invocation only. Cache successful canonical class names, never a
+// borrowed input string, a negative lookup or an instanceof result.
+struct TypePhpClassNameCache {
+    zend_class_entry *entries[2]{};
+    unsigned next = 0;
+};
+
+static inline bool typephp_instanceof_name(const php::Variant &object,
+                                           const php::String &name,
+                                           TypePhpClassNameCache *cache = nullptr) {
+    const auto *value = object.unwrap_ptr();
+    if (Z_TYPE_P(value) != IS_OBJECT) {
+        return false;
+    }
+    const auto *className = name.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(className) != IS_STRING)) {
+        php::throwError("Class name must be a valid object or a string");
+        return false;
+    }
+    auto *key = Z_STR_P(className);
+    if (cache) {
+        for (auto *ce : cache->entries) {
+            if (ce && zend_string_equals(ce->name, key)) {
+                return instanceof_function(Z_OBJCE_P(value), ce);
+            }
+        }
+    }
+    auto *ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+    if (!ce) {
+        return false;
+    }
+    if (cache && zend_string_equals(ce->name, key)) {
+        cache->entries[cache->next++ & 1] = ce;
+    }
+    return instanceof_function(Z_OBJCE_P(value), ce);
+}
+
 static zend_always_inline php::Int typephp_compare_integers(php::Int left, php::Int right) {
     return (left > right) - (left < right);
 }
