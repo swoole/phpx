@@ -105,3 +105,11 @@ TEST(nested_fields, dimension_fetch_captures_the_value_before_replacing_its_owne
     EXPECT_TRUE(typephp_fetch_nested_dim(row, Variant("1"), row, data, nullptr, cache));
     EXPECT_EQ(row.toStdString(), "one");
 }
+
+TEST(nested_fields, integer_offsets_read_binary_string_bytes_and_preserve_arrays) {
+    Array root(ArrayList{String(std::string("a\0\xff", 3)), Array(ArrayList{42})});
+    EXPECT_EQ(typephp_copy_nested_dim(Int(0), root, Int(0)).toStdString(), "a");
+    EXPECT_EQ(typephp_copy_nested_dim(Int(1), root, Int(0)).toStdString(), std::string("\0", 1));
+    EXPECT_EQ(typephp_copy_nested_dim(Int(-1), root, Int(0)).toStdString(), std::string("\xff", 1));
+    EXPECT_EQ(typephp_copy_nested_dim(Int(0), root, Int(1)).toInt(), 42);
+}

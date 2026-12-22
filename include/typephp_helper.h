@@ -1793,24 +1793,30 @@ static inline bool typephp_compare_property(const php::String &literal, const ph
 }
 
 namespace typephp_detail {
+// Integer string offsets share Zend's single-byte strings. The caller
+// owns the temporary zval and must consume it before leaving this scope.
+template <int Mode, typename Key>
+static zend_always_inline const zval *probeFieldOffset(const zval *root, const Key &key, zval &byte) {
+    if constexpr (Mode == BP_VAR_R && php::is_integral_non_bool_v<Key>) {
+        if (Z_TYPE_P(root) == IS_STRING) {
+            const auto index = php::String::normalizeOffset(key, Z_STRLEN_P(root));
+            if (index >= 0) {
+                ZVAL_STR(&byte, zend_one_char_string[static_cast<unsigned char>(Z_STRVAL_P(root)[index])]);
+                return &byte;
+            }
+        }
+    }
+    return php::detail::probeDim(root, key);
+}
+
 // A consumer may borrow the slot until it calls back into PHP. A failed
 // array probe has not invoked ArrayAccess yet, so read exactly once here.
 template <int Mode = BP_VAR_R, typename Consume, typename Key>
 static zend_always_inline auto consumeValue(Consume consume, php::Variant &base, const Key &key) {
-    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
+    zval byte;
+    const auto *value = probeFieldOffset<Mode>(base.unwrap_ptr(), key, byte);
     if (EXPECTED(value)) {
         return consume(value);
-    }
-    if constexpr (Mode == BP_VAR_R && php::is_integral_non_bool_v<Key>) {
-        const auto *root = base.unwrap_ptr();
-        if (Z_TYPE_P(root) == IS_STRING) {
-            const auto index = php::String::normalizeOffset(key, Z_STRLEN_P(root));
-            if (index >= 0) {
-                zval byte;
-                ZVAL_STR(&byte, zend_one_char_string[static_cast<unsigned char>(Z_STRVAL_P(root)[index])]);
-                return consume(&byte);
-            }
-        }
     }
     if constexpr (Mode == BP_VAR_IS) {
         // Coalescing a missing offset must not call offsetGet().
@@ -1882,7 +1888,8 @@ static zend_always_inline void typephp_assign_field(php::Variant &target, php::V
 template <typename Key, typename... Args>
 static zend_always_inline php::Variant typephp_copy_nested_dim(const Key &key, Args &&...args) {
     return typephp_detail::consumeValue([&](const zval *parent) {
-        const auto *value = php::detail::probeDim(parent, key);
+        zval byte;
+        const auto *value = typephp_detail::probeFieldOffset<BP_VAR_R>(parent, key, byte);
         if (EXPECTED(value)) {
             return php::copyValue(*value);
         }
