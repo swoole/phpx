@@ -2637,6 +2637,29 @@ static inline php::Variant typephp_read_magic_property_direct(
     return typephp_read_property_cached(object, member, php::AttrMode::Get, cache);
 }
 
+// isset alone calls __isset without a subsequent __get. Keep Zend's guard
+// active even when the compiled method calls back through the VM.
+template <typename Isset>
+static inline bool typephp_isset_magic_property_direct(const php::Variant &receiver, const php::String &member,
+                                                       zend_class_entry *expected, zend_class_entry *scope,
+                                                       php::PropertyCacheSlot &cache, Isset issetter) {
+    if (EXPECTED(receiver.isObject())) {
+        auto *object = receiver.object();
+        if (object->ce == expected && object->handlers->has_property == zend_std_has_property
+            && object->ce->__isset && !(object->ce->__isset->common.fn_flags & ZEND_ACC_DEPRECATED)
+            && !zend_lazy_object_must_init(object)
+            && !zend_hash_exists(&expected->properties_info, member.str())
+            && (!object->properties || !zend_hash_exists(object->properties, member.str()))) {
+            php::MagicPropertyGuard guard{object, member.str(), ZEND_GUARD_PROPERTY_ISSET};
+            if (guard.enter()) {
+                php::Object owner(object);
+                return issetter(owner, member);
+            }
+        }
+    }
+    return typephp_has_property(receiver, member, scope, cache, php::PROP_ISSET);
+}
+
 /** Guarded direct counterpart for a statically proven TypePHP __set(). */
 template <typename Setter>
 static inline void typephp_write_magic_property_direct(

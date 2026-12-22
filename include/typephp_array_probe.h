@@ -167,6 +167,35 @@ struct TypePhpMergeOperands {
     const php::Variant &right;
 };
 
+// Iterate in the first array's order. Keep integer keys, numeric-looking
+// string keys and shared references exactly as ext/standard does.
+template <typename Resolve>
+static inline php::Array typephp_array_intersect_key(Resolve resolve, TypePhpMergeOperands args) {
+    const auto *left = args.left.unwrap_ptr();
+    const auto *right = args.right.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(left) != IS_ARRAY || Z_TYPE_P(right) != IS_ARRAY)) {
+        return php::callArray(resolve(), php::VarList{args.left, args.right});
+    }
+    auto *other = Z_ARR_P(right);
+    if (!zend_hash_num_elements(Z_ARR_P(left)) || !zend_hash_num_elements(other)) {
+        return php::Array::emptyValue();
+    }
+    auto *result = zend_new_array(0);
+    zend_ulong index;
+    zend_string *key;
+    zval *value;
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARR_P(left), index, key, value) {
+        if (key) {
+            if (zend_hash_find_known_hash(other, key)) {
+                zend_hash_add_new(result, key, php::fn::detail::copyArrayEntry(value));
+            }
+        } else if (zend_hash_index_exists(other, index)) {
+            zend_hash_index_add_new(result, index, php::fn::detail::copyArrayEntry(value));
+        }
+    } ZEND_HASH_FOREACH_END();
+    return php::Array::adoptArray(result);
+}
+
 // array_replace preserves numeric keys and references. Use the same copy
 // and overwrite operations as ext/standard, without a variadic call frame.
 template <typename Resolve>
