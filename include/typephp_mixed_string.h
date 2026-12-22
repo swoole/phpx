@@ -89,6 +89,8 @@ static zend_always_inline php::String typephp_sprintf(TypePhpBuiltinResolver res
 
 PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
                                          const php::Variant &subject);
+PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
+                                         const php::Variant &subject, php::Reference *matches);
 
 // Only borrow the string when the argument already has the required type.
 // Let the original builtin handle conversions, diagnostics and exceptions.

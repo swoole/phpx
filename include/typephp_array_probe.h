@@ -3,6 +3,7 @@
 #include <phpx_helper.h>
 #include <std/array.h>
 #include <algorithm>
+#include <tuple>
 
 namespace php::detail {
 
@@ -76,6 +77,78 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
 
 } // namespace php::detail
 
+// A mixed local may contain a short packed row. Borrow it only while
+// every operation is pure. On failure replay the loop with its real cursor.
+static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source, php::Int &sum,
+                                                     php::Variant &target, php::Variant *key = nullptr) {
+    const auto *base = source.const_ptr();
+    if (Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
+        (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_DOUBLE))) {
+        return false;
+    }
+    const auto *table = Z_ARRVAL_P(base);
+    if (!HT_IS_PACKED(table) || table->nNumUsed > 64) {
+        return false;
+    }
+    php::Int total = sum;
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        const auto *slot = &table->arPacked[i];
+        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+            return false;
+        }
+    }
+    if (table->nNumUsed) {
+        const auto last = table->nNumUsed - 1;
+        if (key) {
+            ZVAL_LONG(key->ptr(), last);
+        }
+        ZVAL_LONG(target.ptr(), Z_LVAL(table->arPacked[last]));
+        sum = total;
+    }
+    return true;
+}
+
+// A failed probe has no side effects. The caller then evaluates the
+// original expression once, including notices, conversions and overflow.
+struct TypePhpIntegerTerm {
+    php::Int value;
+    bool valid;
+};
+
+template <typename Key>
+static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, Key key) {
+    return php::detail::probeDim(base.const_ptr(), key);
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slot,
+                                                                TypePhpIntegerTerm missing = {0, false}) {
+    if (!slot) {
+        return {0, false};
+    }
+    if (Z_TYPE_P(slot) <= IS_NULL) {
+        return missing;
+    }
+    return Z_TYPE_P(slot) == IS_LONG ? TypePhpIntegerTerm{Z_LVAL_P(slot), true} : TypePhpIntegerTerm{0, false};
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_isset_dim_select(
+    const zval *slot, php::Int present, php::Int absent) {
+    return {slot && Z_TYPE_P(slot) > IS_NULL ? present : absent, slot != nullptr};
+}
+
+template <typename... Terms>
+static zend_always_inline bool typephp_accumulate_integers(php::Int &accumulator, TypePhpIntegerTerm first,
+                                                           Terms... terms) {
+    php::Int sum = first.value;
+    if (UNEXPECTED(EG(exception) || !first.valid ||
+        ((!terms.valid || php::detail::intAddOverflow(sum, terms.value, &sum)) || ...) ||
+        php::detail::intAddOverflow(accumulator, sum, &sum))) {
+        return false;
+    }
+    accumulator = sum;
+    return true;
+}
+
 // Check a borrowed array slot before acquiring the object's one owning
 // reference. Nonstandard keys, missing values and type errors keep item().
 template <typename Key>
@@ -134,6 +207,42 @@ static inline zend_array *denseList(const php::Variant &value) {
     return (HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table)) || !zend_hash_num_elements(table) ? table : nullptr;
 }
 } // namespace typephp_detail
+
+// As in ext/standard/array.c, numeric strings become integer keys and
+// duplicate values replace the previous key without changing its position.
+template <typename Resolve>
+static inline php::Array typephp_array_flip(Resolve resolve, const php::Variant &input) {
+    const auto *slot = input.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_ARRAY)) {
+        return php::callArray(resolve(), php::VarList{input});
+    }
+    auto *source = Z_ARRVAL_P(slot);
+    auto *result = zend_new_array(zend_hash_num_elements(source));
+    zend_ulong index;
+    zend_string *key;
+    zval *entry;
+    ZEND_HASH_FOREACH_KEY_VAL(source, index, key, entry) {
+        ZVAL_DEREF(entry);
+        if (UNEXPECTED(Z_TYPE_P(entry) != IS_LONG && Z_TYPE_P(entry) != IS_STRING)) {
+            // Only integer/string keys have been copied. Discard them before
+            // Zend emits any warning or invokes a reentrant error handler.
+            zend_array_destroy(result);
+            return php::callArray(resolve(), php::VarList{input});
+        }
+        zval value;
+        if (key) {
+            ZVAL_STR_COPY(&value, key);
+        } else {
+            ZVAL_LONG(&value, index);
+        }
+        if (Z_TYPE_P(entry) == IS_LONG) {
+            zend_hash_index_update(result, Z_LVAL_P(entry), &value);
+        } else {
+            zend_symtable_update(result, Z_STR_P(entry), &value);
+        }
+    } ZEND_HASH_FOREACH_END();
+    return php::Array::adoptArray(result);
+}
 
 template <typename Resolve>
 static inline php::Array typephp_array_reverse(Resolve resolve, const php::Variant &input) {
@@ -252,29 +361,52 @@ static inline php::Variant typephp_read_dim(php::Variant &base, const Key &key) 
     return php::Variant(value, php::zval_wrap(value));
 }
 
-// A positional list can borrow the packed table only when every read
-// succeeds and no target write can call PHP or mutate the source.
-template <typename... Targets>
-static zend_always_inline bool typephp_unpack_scalars(const php::Variant &base, Targets &...targets) {
-    const auto *array = base.const_ptr();
-    if (Z_TYPE_P(array) != IS_ARRAY || !HT_IS_PACKED(Z_ARRVAL_P(array)) ||
-        Z_ARRVAL_P(array)->nNumUsed < sizeof...(targets) || EG(exception) ||
-        ((Z_TYPE_P(targets.ptr()) > IS_DOUBLE) || ...)) {
-        return false;
-    }
-    const auto *data = Z_ARRVAL_P(array)->arPacked;
-    for (size_t i = 0; i != sizeof...(targets); ++i) {
-        if (Z_TYPE(data[i]) == IS_UNDEF || Z_TYPE(data[i]) > IS_DOUBLE) {
+namespace typephp_detail {
+// The first pass is entirely read-only. A failed guard must allow the
+// ordinary destructuring code to observe the original target values.
+template <bool Commit, typename... Targets>
+static inline bool unpackList(const zval *array, Targets &...targets) {
+    if constexpr (!Commit) {
+        if (Z_TYPE_P(array) != IS_ARRAY || !HT_IS_PACKED(Z_ARRVAL_P(array)) ||
+            Z_ARRVAL_P(array)->nNumUsed < sizeof...(targets)) {
             return false;
         }
     }
-    size_t index = 0;
-    auto copy = [&](php::Variant &target) {
-        const auto *source = &data[index++];
-        ZVAL_COPY_VALUE(target.ptr(), source);
+    const zval *next = Z_ARRVAL_P(array)->arPacked;
+    auto visit = [&](auto &target) {
+        const zval *source = next++;
+        if constexpr (std::is_same_v<std::decay_t<decltype(target)>, php::Variant>) {
+            if constexpr (Commit) {
+                ZVAL_COPY_VALUE(target.ptr(), source);
+                return true;
+            }
+            return !Z_ISUNDEF_P(source) && Z_TYPE_P(source) <= IS_DOUBLE && Z_TYPE_P(target.ptr()) <= IS_DOUBLE;
+        } else {
+            return std::apply([&](auto &...children) { return unpackList<Commit>(source, children...); }, target);
+        }
     };
-    (copy(targets), ...);
-    return true;
+    return (visit(targets) && ...);
+}
+} // namespace typephp_detail
+
+template <typename... Targets>
+static zend_always_inline bool typephp_unpack_scalars(const php::Variant &base, Targets &&...targets) {
+    const auto *array = base.const_ptr();
+    return !EG(exception) && typephp_detail::unpackList<false>(array, targets...)
+        && typephp_detail::unpackList<true>(array, targets...);
+}
+
+// Only exact positional integer lists for compiler-proven leaf callbacks.
+// Objects, references, named arguments and non-lists all require Zend binding.
+template <auto Function, typename Fallback, size_t... I>
+static inline php::Variant typephp_call_packed(const php::Array &args, Fallback fallback, std::index_sequence<I...>) {
+    const auto *table = args.array();
+    if (EXPECTED(HT_IS_PACKED(table) && table->nNumUsed == sizeof...(I)
+                 && HT_IS_WITHOUT_HOLES(table) && !EG(exception)
+                 && ((Z_TYPE(table->arPacked[I]) == IS_LONG) && ...))) {
+        return Function(php::Variant(&table->arPacked[I])...);
+    }
+    return fallback();
 }
 
 // A discarded assignment result needs an owned value, never a writable

@@ -748,11 +748,8 @@ static inline bool instanceOf(const Variant &v, const String &cls) {
 }
 
 static inline bool instanceOf(const Variant &v, zend_class_entry *ce) {
-    if (!v.isObject()) {
-        return false;
-    }
-    Object tmp(v);
-    return tmp.instanceOf(ce);
+    const auto *slot = v.unwrap_ptr();
+    return Z_TYPE_P(slot) == IS_OBJECT && ce && instanceof_function(Z_OBJCE_P(slot), ce);
 }
 
 static inline Object clone(const Variant &v) {
@@ -760,8 +757,19 @@ static inline Object clone(const Variant &v) {
         throwError("Attempt to clone on %s", v.typeStr());
         return {};
     }
-    Object tmp(v);
-    return tmp.clone();
+    // Pin the checked receiver even when allocation runs the collector.
+    auto *object = v.object();
+    Object owner(object);
+    if (EXPECTED(object->handlers->clone_obj == zend_objects_clone_obj && !object->ce->clone
+                 && !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)))) {
+        Object result;
+        if (auto *copy = zend_objects_clone_obj(object)) {
+            ZVAL_OBJ(result.ptr(), copy);
+        }
+        throwErrorIfOccurred();
+        return result;
+    }
+    return owner.clone();
 }
 
 static inline bool instanceOf(const Object &v, const String &cls) {

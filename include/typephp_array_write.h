@@ -3,6 +3,19 @@
 #include <typephp_value_capture.h>
 #include <typephp_array_probe.h>
 
+// Both operands are native integers captured by value. Only overwrite an
+// existing integer in a uniquely owned packed array, never a reference.
+static zend_always_inline void typephp_assign_integer_index(php::Array &array, php::Int key, php::Int value) {
+    auto *table = array.array();
+    if (EXPECTED(HT_IS_PACKED(table) && GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)
+                 && static_cast<zend_ulong>(key) < table->nNumUsed && !EG(exception)
+                 && Z_TYPE(table->arPacked[key]) == IS_LONG)) {
+        Z_LVAL(table->arPacked[key]) = value;
+        return;
+    }
+    array.assignInteger(key, value);
+}
+
 namespace php::detail {
 
 // Aggregate initialization captures a literal key before the RHS.
@@ -379,6 +392,22 @@ static inline php::Variant typephp_array_op(Resolve resolve, T &input) {
         SEPARATE_ARRAY(slot);
     }
     auto *table = Z_ARRVAL_P(slot);
+    if constexpr (Op == TypePhpArrayOp::Pop) {
+        // Removing a dense scalar tail cannot run destructors. Let Zend
+        // maintain its bucket bookkeeping and leave active iterators alone.
+        const auto used = table->nNumUsed;
+        if (EXPECTED(used && HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table) && !HT_HAS_ITERATORS(table)
+                     && Z_TYPE(table->arPacked[used - 1]) == IS_LONG)) {
+            auto *last = &table->arPacked[used - 1];
+            const auto result = Z_LVAL_P(last);
+            zend_hash_packed_del_val(table, last);
+            if (table->nNextFreeElement == used) {
+                --table->nNextFreeElement;
+            }
+            zend_hash_internal_pointer_reset(table);
+            return php::Variant(result);
+        }
+    }
     if constexpr (Op == TypePhpArrayOp::Pop || Op == TypePhpArrayOp::Shift) {
         return php::fn::detail::takeArrayValue(table, Op == TypePhpArrayOp::Shift);
     } else if constexpr (Op == TypePhpArrayOp::Key) {
@@ -401,6 +430,18 @@ static inline php::Variant typephp_array_op(Resolve resolve, T &input) {
         const auto *entry = zend_hash_get_current_data(table);
         return entry ? php::Variant(entry) : php::Variant(false);
     }
+}
+
+static inline php::Int typephp_array_push_integer(php::Array &input, php::Int value) {
+    auto *root = input.unwrap_ptr();
+    SEPARATE_ARRAY(root);
+    auto *table = Z_ARRVAL_P(root);
+    zval item;
+    ZVAL_LONG(&item, value);
+    if (EXPECTED(php::detail::tryAppendPacked(table, &item))) {
+        return zend_hash_num_elements(table);
+    }
+    return php::fn::array_push(input, value);
 }
 
 // The compiler has already captured these expressions in PHP evaluation order.

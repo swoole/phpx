@@ -1230,6 +1230,10 @@ PHPX_API bool typephp_keyword_object_to_float(const php::Variant &v, php::Float 
 PHPX_API bool typephp_keyword_object_to_string(const php::Variant &v, php::String *out);
 PHPX_API bool typephp_keyword_object_to_bool(const php::Variant &v, bool *out);
 
+static zend_always_inline php::Int typephp_compare_integers(php::Int left, php::Int right) {
+    return (left > right) - (left < right);
+}
+
 // Native int/float universal methods keep the receiver's type, unlike the PHP
 // functions of the same names. abs(INT_MIN) wraps to INT_MIN as in C++ two's
 // complement arithmetic instead of becoming a float.
@@ -1274,6 +1278,15 @@ static inline php::Object typephp_throw_to_catch(php::Object exception) {
         }
     }
     return php::catchException();
+}
+
+// A positive literal divisor excludes division by zero and LONG_MIN % -1.
+static zend_always_inline php::Variant typephp_mod_positive(const php::Variant &input, php::Int divisor) {
+    const auto *slot = input.unwrap_ptr();
+    if (EXPECTED(Z_TYPE_P(slot) == IS_LONG)) {
+        return php::Variant(Z_LVAL_P(slot) % divisor);
+    }
+    return php::Variant(input) % php::Variant(divisor);
 }
 
 static zend_always_inline php::Int typephp_int_add(const php::Int &left, const php::Variant &right) {
@@ -1675,6 +1688,71 @@ PHPX_API php::Int typephp_read_integer_property(const php::Variant &object,
                                                 zend_class_entry *expected,
                                                 const php::String &name,
                                                 zend_class_entry *scope);
+
+namespace php {
+// One loop site, public access only. Cache the declaration, never the
+// receiver, a slot address, or a borrowed runtime string. Even a hit must
+// check the current name, handlers, lazy state and actual slot contents.
+class IntegerPropertyCache final {
+    zend_class_entry *ce_ = nullptr;
+    const zend_property_info *info_ = nullptr;
+    String name_;
+
+    zend_never_inline const zend_property_info *resolve(zend_class_entry *ce, zend_string *name) {
+        const auto *info = static_cast<const zend_property_info *>(zend_hash_find_ptr(&ce->properties_info, name));
+        if (!info || !(info->flags & ZEND_ACC_PUBLIC) || info->hooks ||
+            (info->flags & (ZEND_ACC_STATIC | ZEND_ACC_VIRTUAL | ZEND_ACC_READONLY | ZEND_ACC_CHANGED |
+                            ZEND_ACC_PRIVATE_SET | ZEND_ACC_PROTECTED_SET)) ||
+            !IS_VALID_PROPERTY_OFFSET(info->offset) || !zend_string_equals(name, info->name)) {
+            return nullptr;
+        }
+        name_ = String(name);
+        ce_ = ce;
+        return info_ = info;
+    }
+
+    zend_always_inline zval *lookup(const Variant &receiver, const String &member) {
+        const auto *value = receiver.const_ptr();
+        if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT || EG(exception))) {
+            return nullptr;
+        }
+        auto *object = Z_OBJ_P(value);
+        if (UNEXPECTED(object->handlers->read_property != zend_std_read_property ||
+                       object->handlers->write_property != zend_std_write_property ||
+                       (OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)) ||
+                       Z_TYPE_P(member.const_ptr()) != IS_STRING)) {
+            return nullptr;
+        }
+        auto *name = Z_STR_P(member.const_ptr());
+        const auto *info = object->ce == ce_ && name == Z_STR_P(name_.const_ptr())
+            ? info_ : resolve(object->ce, name);
+        if (!info) {
+            return nullptr;
+        }
+        auto *slot = OBJ_PROP(object, info->offset);
+        return Z_TYPE_P(slot) == IS_LONG && !Z_PROP_FLAG_P(slot) ? slot : nullptr;
+    }
+
+  public:
+    zend_always_inline void write(const Variant &receiver, const String &member, Int value) {
+        if (auto *slot = lookup(receiver, member)) {
+            ZVAL_LONG(slot, value);
+        } else {
+            typephp_write_property_scoped(receiver, member, Variant(value), nullptr);
+        }
+    }
+
+    zend_always_inline Int add(const Int &sum, const Variant &receiver, const String &member) {
+        if (const auto *slot = lookup(receiver, member)) {
+            Int result;
+            if (!detail::intAddOverflow(sum, Z_LVAL_P(slot), &result)) {
+                return result;
+            }
+        }
+        return typephp_int_add(sum, typephp_read_property_scoped(receiver, member, nullptr, AttrMode::Get));
+    }
+};
+} // namespace php
 
 // The VM supplies a dedicated three-pointer cache to has_property for a
 // constant name. Leave offset validation, magic methods and hooks to Zend.

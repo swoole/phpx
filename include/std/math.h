@@ -323,7 +323,16 @@ inline String base_convert(const String &number, Int frombase, Int tobase) {
     return String(result, Ctor::Move);
 }
 
-// number_format
+// Preserve integer precision and avoid allocating the default separators.
+inline String number_format_integer(Int num, Int decimals = 0) {
+    return String(_php_math_number_format_long(num, decimals, ".", 1, ",", 1), Ctor::Move);
+}
+
+inline String number_format_integer(Int num, Int decimals, const String &point, const String &group = String(",", 1)) {
+    return String(_php_math_number_format_long(num, decimals, point.data(), point.length(), group.data(), group.length()),
+                  Ctor::Move);
+}
+
 inline String number_format(const Variant &num,
                             Int decimals = 0,
                             const String &dec_point = String(".", 1),

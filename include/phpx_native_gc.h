@@ -363,6 +363,15 @@ class NativeStackSlot final {
         }
     }
 
+    // The compiler excludes __clone and polymorphic dispatch. A scalar
+    // copy has no outgoing edges and cannot allocate or reenter PHP.
+    T *copyObject(const T &source) noexcept {
+        static_assert(NativeScalarObject<T>::value && std::is_nothrow_copy_constructible_v<T>);
+        ZEND_ASSERT(storage_.object == nullptr);
+        storage_.object = new (storage_.bytes) T(source);
+        return storage_.object;
+    }
+
     template <typename... Args>
     T *constructObject(Args &&...args) {
         ZEND_ASSERT(storage_.object == nullptr);
