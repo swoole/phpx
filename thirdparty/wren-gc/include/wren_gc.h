@@ -28,6 +28,8 @@ typedef struct WrenGcConfig {
     WrenGcHasFinalizerFn has_finalizer;
     WrenGcFinalizeFn finalize;
     WrenGcDestroyFn destroy;
+    /* Sample survival at the minimum size before growing to the initial budget. */
+    bool probe_initial_heap;
 } WrenGcConfig;
 
 typedef struct WrenGcStats {

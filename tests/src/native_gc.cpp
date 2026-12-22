@@ -157,6 +157,102 @@ TEST(wren_gc, uses_stable_native_heap_defaults) {
     wren_gc_heap_free(heap);
 }
 
+TEST(wren_gc, startup_probe_distinguishes_short_lived_allocations_from_live_graphs) {
+    for (bool keep : {false, true}) {
+        WrenGcConfig config;
+        wren_gc_config_init(&config);
+        config.probe_initial_heap = true;
+        const size_t slot = wren_gc_header_size() + sizeof(void *);
+        config.minimum_heap_size = slot * 32;
+        config.initial_heap_size = slot * 512;
+        config.object_size = [](const void *) -> size_t { return sizeof(void *); };
+        config.destroy = [](void *) {};
+        void *root = nullptr;
+        config.roots_context = &root;
+        config.mark_roots = [](WrenGcVisitFn visit, void *context, void *roots) {
+            visit(*static_cast<void **>(roots), context);
+        };
+        config.trace = [](void *p, WrenGcVisitFn visit, void *context) {
+            visit(*static_cast<void **>(p), context);
+        };
+        WrenGcHeap *heap = wren_gc_heap_new(&config);
+        ASSERT_NE(heap, nullptr);
+        EXPECT_EQ(wren_gc_stats(heap).next_collection, config.minimum_heap_size);
+        size_t allocations = 0;
+        while (wren_gc_stats(heap).collection_count == 0) {
+            ASSERT_LT(allocations++, 64u);
+            auto *object = static_cast<void **>(wren_gc_allocate(heap, alignof(void *), nullptr));
+            ASSERT_NE(object, nullptr);
+            *object = root;
+            if (keep) {
+                root = object;
+            }
+        }
+        auto stats = wren_gc_stats(heap);
+        EXPECT_EQ(stats.collection_count, 1u);
+        EXPECT_EQ(stats.object_count, keep ? allocations : 1u);
+        EXPECT_EQ(stats.next_collection, keep ? config.initial_heap_size : config.minimum_heap_size);
+        root = nullptr;
+        wren_gc_collect(heap);
+        EXPECT_EQ(wren_gc_stats(heap).next_collection, config.minimum_heap_size);
+        EXPECT_EQ(wren_gc_stats(heap).object_count, 0u);
+        wren_gc_heap_free(heap);
+    }
+}
+
+namespace {
+struct ScalarPoint {
+    int x;
+    int y = 7;
+    explicit ScalarPoint(int value) noexcept : x(value) {}
+};
+
+struct GuardedPoint {
+    explicit GuardedPoint(int) noexcept {
+        try {
+            throw std::runtime_error("constructor failed");
+        } catch (...) {
+            php::nativeConstructorFailed();
+        }
+    }
+};
+}  // namespace
+
+template <>
+struct php::NativeScalarObject<ScalarPoint> : std::true_type {};
+
+TEST(native_gc, scalar_constructor_preserves_defaults_and_heap_lifetime) {
+    static_assert(php::detail::directNativeConstruction<ScalarPoint, int>);
+    static const php::NativeTypeDescriptor type = {
+        "ScalarPoint", sizeof(ScalarPoint), alignof(ScalarPoint), nullptr, nullptr, nullptr, nullptr};
+    const auto count = php::nativeGcStats().objectCount;
+    php::NativeStackSlot<ScalarPoint> slot(type);
+    auto *local = slot.constructObject(23);
+    EXPECT_EQ(count, php::nativeGcStats().objectCount);
+    auto *object = php::nativeConstructObject<ScalarPoint>(type, 42);
+    EXPECT_EQ(count + 1, php::nativeGcStats().objectCount);
+    EXPECT_EQ(42, object->x);
+    EXPECT_EQ(7, object->y);
+    php::nativeGcCollect();
+    EXPECT_EQ(count, php::nativeGcStats().objectCount);
+    EXPECT_EQ(23, local->x);
+    EXPECT_EQ(7, local->y);
+}
+
+TEST(native_gc, noexcept_alone_does_not_bypass_the_constructor_guard) {
+    static_assert(!php::detail::directNativeConstruction<GuardedPoint, int>);
+    static const php::NativeTypeDescriptor type = {
+        "GuardedPoint", sizeof(GuardedPoint), alignof(GuardedPoint), nullptr, nullptr, nullptr, nullptr};
+    const auto count = php::nativeGcStats().objectCount;
+    php::NativeConstructorGuard outer;
+    php::NativeStackSlot<GuardedPoint> slot(type);
+    EXPECT_THROW(slot.constructObject(0), std::runtime_error);
+    EXPECT_EQ(nullptr, slot.get());
+    EXPECT_THROW(php::nativeConstructObject<GuardedPoint>(type, 0), std::runtime_error);
+    EXPECT_FALSE(outer.failed());
+    EXPECT_EQ(count, php::nativeGcStats().objectCount);
+}
+
 TEST(native_gc, constructor_guard_preserves_the_first_exception) {
     php::NativeConstructorGuard guard;
     EXPECT_FALSE(guard.failed());

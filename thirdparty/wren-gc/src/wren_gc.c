@@ -217,7 +217,9 @@ WrenGcHeap *wren_gc_heap_new(const WrenGcConfig *config)
         return NULL;
     }
     heap->config = *config;
-    heap->next_collection = config->initial_heap_size;
+    heap->next_collection = config->probe_initial_heap && config->minimum_heap_size != 0
+        ? config->minimum_heap_size
+        : config->initial_heap_size;
     if (heap->next_collection < config->minimum_heap_size) {
         heap->next_collection = config->minimum_heap_size;
     }
@@ -249,7 +251,20 @@ void *wren_gc_allocate(
         return NULL;
     }
     if (!heap->collecting && heap->bytes_allocated + allocation_size > heap->next_collection) {
+        const size_t before = heap->bytes_allocated;
+        const bool probe = heap->collection_count == 0 && heap->config.probe_initial_heap;
         wren_gc_collect(heap);
+        /*
+         * A short-lived allocation stream can stay on the usual live-size
+         * policy immediately. For a growing graph avoid repeatedly tracing
+         * the same survivors during startup. The initial budget is 16 times
+         * the sample size: at 1/16 survival it would retain a full sample.
+         * Never shrink the budget computed for objects born in finalizers.
+         */
+        if (probe && heap->bytes_allocated > before / 16
+            && heap->next_collection < heap->config.initial_heap_size) {
+            heap->next_collection = heap->config.initial_heap_size;
+        }
     }
 
     WrenGcObject *object = (WrenGcObject *) malloc(allocation_size);

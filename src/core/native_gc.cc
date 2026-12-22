@@ -56,6 +56,7 @@ WrenGcHeap *heap() {
     if (native_heap == nullptr) {
         WrenGcConfig config;
         wren_gc_config_init(&config);
+        config.probe_initial_heap = true;
         config.mark_roots = markRoots;
         config.object_size = objectSize;
         config.trace = traceObject;

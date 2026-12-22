@@ -306,6 +306,20 @@ class NativeContainerRootFrame final : private NativeContainerRootFrameBase {
     }
 };
 
+// Opt in only for an exact generated type with no outgoing GC edges,
+// finalizer or owning fields. Its constructor initializes every field and
+// cannot publish this, invoke user code, allocate or trigger a collection.
+// noexcept alone does not establish any of these properties.
+template <typename T>
+struct NativeScalarObject : std::false_type {};
+
+namespace detail {
+template <typename T, typename... Args>
+inline constexpr bool directNativeConstruction =
+    NativeScalarObject<T>::value && std::is_nothrow_constructible_v<T, Args...> &&
+    (std::is_arithmetic_v<std::decay_t<Args>> && ...);
+}  // namespace detail
+
 /**
  * Function-local storage for a Native Object proven not to escape.
  *
@@ -352,6 +366,10 @@ class NativeStackSlot final {
     template <typename... Args>
     T *constructObject(Args &&...args) {
         ZEND_ASSERT(storage_.object == nullptr);
+        if constexpr (detail::directNativeConstruction<T, Args...>) {
+            storage_.object = new (storage_.bytes) T(std::forward<Args>(args)...);
+            return storage_.object;
+        }
         std::memset(storage_.bytes, 0, sizeof(storage_.bytes));
         T *object = reinterpret_cast<T *>(storage_.bytes);
         storage_.object = object;
@@ -401,7 +419,10 @@ class NativeStackSlot final {
     // the C++ object. A member destructor may invoke PHP code and trigger a GC;
     // the collector must never trace a partially destroyed stack object.
     Storage storage_;
-    NativeContainerRootFrameBase roots_;
+    struct NoEdges {
+        NoEdges(const void *, NativeContainerRootFrameBase::TraceFn) noexcept {}
+    };
+    std::conditional_t<NativeScalarObject<T>::value, NoEdges, NativeContainerRootFrameBase> roots_;
 };
 
 struct NativeGcStats {
@@ -500,6 +521,11 @@ T *nativeConstruct(const NativeTypeDescriptor &type, Initializer &&initializer) 
 template <typename T, typename... Args>
 T *nativeConstructObject(const NativeTypeDescriptor &type, Args &&...args) {
     void *storage = nativeGcAllocate(type);
+    if constexpr (detail::directNativeConstruction<T, Args...>) {
+        // Allocation can collect and throw. Only the placement construction
+        // after it succeeds is free of GC safe points and exceptions.
+        return new (storage) T(std::forward<Args>(args)...);
+    }
     std::memset(storage, 0, type.size);
     T *object = static_cast<T *>(storage);
     NativeConstructorGuard guard;

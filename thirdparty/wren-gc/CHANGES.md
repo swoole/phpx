@@ -10,3 +10,4 @@
   destroy and size metadata now live in heap/type callbacks instead of being
   duplicated in every object; mark/finalizer state uses tagged bits in the
   object-list pointer.
+- Added an opt-in early collection to sample survival before spending the initial heap budget.
