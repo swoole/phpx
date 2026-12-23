@@ -123,6 +123,19 @@ static zend_always_inline void assignDim(Variant &base, const Variant &key, Vari
 
 }  // namespace php::detail
 
+// Rebinding an existing reference must replace the bucket, not a temporary
+// copy of its reference wrapper. Only borrow the slot for this assignment.
+static inline php::Variant typephp_array_reference_slot(php::Variant &base, const php::Variant &key) {
+    auto *root = base.unwrap_ptr();
+    if (Z_TYPE_P(root) != IS_ARRAY || (!key.isInt() && !key.isString())) {
+        return base.item(key, true);
+    }
+    auto offset = php::copyValue(key);
+    SEPARATE_ARRAY(root);
+    auto *slot = php::detail::lookupWritableDim(Z_ARRVAL_P(root), offset.unwrap_ptr());
+    return php::Variant(slot, php::Ctor::Indirect);
+}
+
 static zend_always_inline void typephp_assign_string_dim(php::Variant &base, php::detail::ArrayDimAssignment operands) {
     php::detail::assignDim<true>(base, operands.key.get(), operands.rhs.value);
 }

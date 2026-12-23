@@ -1295,21 +1295,32 @@ struct TypePhpEnumCaseCache {
 };
 
 // Zend owns the enum's backing table, singleton objects and ValueError.
+template <bool TryFrom = false>
 static inline php::Object typephp_enum_from(zend_class_entry *ce, php::Int number, zend_string *text = nullptr) {
     zend_object *result = nullptr;
     if (UNEXPECTED(!ce || !(ce->ce_flags & ZEND_ACC_ENUM) || ce->enum_backing_type != (text ? IS_STRING : IS_LONG))) {
         php::throwError("Invalid backed enum type");
         return {};
     }
-    if (UNEXPECTED(zend_enum_get_case_by_value(&result, ce, number, text, false) != SUCCESS)) {
+    if (UNEXPECTED(zend_enum_get_case_by_value(&result, ce, number, text, TryFrom) != SUCCESS)) {
         php::throwErrorIfOccurred();
         return {};
     }
-    return php::Object(result);
+    return result ? php::Object(result) : php::Object(php::null);
 }
 
+template <bool TryFrom = false>
 static inline php::Object typephp_enum_from(zend_class_entry *ce, const php::String &text) {
-    return typephp_enum_from(ce, 0, text.str());
+    return typephp_enum_from<TryFrom>(ce, 0, text.str());
+}
+
+// Both properties are immutable. Return an owning copy even on a temporary receiver.
+static inline php::Variant typephp_nullable_enum_field(const php::Object &value, bool backing) {
+    if (value.isNull()) {
+        return php::null;
+    }
+    auto *object = value.object();
+    return php::copyValue(*(backing ? zend_enum_fetch_case_value(object) : zend_enum_fetch_case_name(object)));
 }
 
 static inline php::Int typephp_enum_value_length(const php::Object &value) {
@@ -1479,6 +1490,23 @@ static zend_always_inline php::Variant typephp_mod_positive(const php::Variant &
         return php::Variant(Z_LVAL_P(slot) % divisor);
     }
     return php::Variant(input) % php::Variant(divisor);
+}
+
+// The caller already validated the arity. Do not unwrap typed references
+// or commit an overflowing operation: both require normal PHP assignment.
+template <auto Overflow>
+static inline bool typephp_try_update_reference(uint32_t index, php::Int operand) {
+    auto *arg = ZEND_CALL_ARG(EG(current_execute_data), index + 1);
+    if (!Z_ISREF_P(arg) || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(arg))) {
+        return false;
+    }
+    auto *slot = Z_REFVAL_P(arg);
+    php::Int result;
+    if (Z_TYPE_P(slot) != IS_LONG || Overflow(Z_LVAL_P(slot), operand, &result)) {
+        return false;
+    }
+    Z_LVAL_P(slot) = result;
+    return true;
 }
 
 static zend_always_inline php::Int typephp_int_add(const php::Int &left, const php::Variant &right) {

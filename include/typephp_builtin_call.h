@@ -42,9 +42,14 @@ inline bool canInvokeBuiltin(zend_function *fn, BuiltinArgs<N> &input, zend_clas
     }
     // The target PHP installation may have different arginfo from the compiler.
     for (size_t i = 0; i < N; ++i) {
-        const auto type = Z_TYPE_P(input.args.values_[i].ptr());
-        if (UNEXPECTED(QUICK_ARG_SHOULD_BE_SENT_BY_REF(fn, i + 1) ||
-                       type == IS_UNDEF || type >= IS_REFERENCE)) {
+        const auto *slot = input.args.values_[i].ptr();
+        if (QUICK_ARG_SHOULD_BE_SENT_BY_REF(fn, i + 1)) {
+            // BuiltinArrayRef already supplies an owning reference. Zend
+            // still separates the array when the handler parses its arguments.
+            if (UNEXPECTED(!Z_ISREF_P(slot) || Z_TYPE_P(Z_REFVAL_P(slot)) != IS_ARRAY)) {
+                return false;
+            }
+        } else if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE)) {
             return false;
         }
     }
