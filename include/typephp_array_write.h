@@ -140,6 +140,83 @@ static zend_always_inline void typephp_assign_string_dim(php::Variant &base, php
     php::detail::assignDim<true>(base, operands.key.get(), operands.rhs.value);
 }
 
+// Only an effect-free native integer RHS can be evaluated before the probe.
+// A hit must not separate a shared array. Never overwrite a reference wrapper.
+template <typename Key>
+static zend_always_inline TypePhpIntegerTerm typephp_coalesce_integer(php::Array &base, const Key &key, php::Int value) {
+    auto *table = base.array();
+    auto *slot = php::detail::findDim(table, key);
+    if (slot) {
+        auto *target = slot;
+        ZVAL_DEREF(target);
+        if (Z_TYPE_P(target) > IS_NULL) {
+            return typephp_integer_dim(target);
+        }
+        if (slot == target && GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)) {
+            ZVAL_LONG(slot, value);
+            return {value, true};
+        }
+    }
+    if constexpr (std::is_same_v<Key, zend_string *>) {
+        base.assignInteger(php::String(key), value);
+    } else {
+        base.assignInteger(key, value);
+    }
+    return {0, false};
+}
+
+namespace php::detail {
+
+// The compiler supplies an ordinary declared array property and its fixed
+// offset. The receiver and the bucket are checked afresh at each access.
+template <bool Write>
+static zend_always_inline zval *propertyIndex(const Variant &receiver, zend_class_entry *expected,
+                                              uint32_t offset, Int key) {
+    const auto *value = receiver.const_ptr();
+    if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT || EG(exception))) {
+        return nullptr;
+    }
+    auto *object = Z_OBJ_P(value);
+    if (UNEXPECTED(object->ce != expected || object->handlers->read_property != zend_std_read_property ||
+                   (Write && object->handlers->write_property != zend_std_write_property) ||
+                   (OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)))) {
+        return nullptr;
+    }
+    auto *property = OBJ_PROP(object, offset);
+    if (UNEXPECTED(Z_TYPE_P(property) != IS_ARRAY || Z_PROP_FLAG_P(property))) {
+        return nullptr;
+    }
+    auto *table = Z_ARRVAL_P(property);
+    if (Write && (GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE))) {
+        return nullptr;
+    }
+    return findDim(table, key);
+}
+
+// A subclass can override a field with hooks. Resolve it by name on a
+// miss, without ever applying the expected class's offset to that object.
+static inline String arrayPropertyName(zend_class_entry *expected, uint32_t offset) {
+    return String(expected->properties_info_table[OBJ_PROP_TO_NUM(offset)]->name);
+}
+
+} // namespace php::detail
+
+static zend_always_inline TypePhpIntegerTerm typephp_store_property_index(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
+    const php::detail::ArrayDimAssignment &operands) {
+    // Neither snapshot escapes to item(). Both operands are native integers.
+    const auto key = Z_LVAL_P(operands.key.get().const_ptr());
+    const auto value = Z_LVAL_P(operands.rhs.get().const_ptr());
+    auto *slot = php::detail::propertyIndex<true>(receiver, expected, offset, key);
+    if (EXPECTED(slot && Z_TYPE_P(slot) == IS_LONG)) {
+        Z_LVAL_P(slot) = value;
+        return {value, true};
+    }
+    auto owner = php::copyValue(receiver);
+    owner.attr(php::detail::arrayPropertyName(expected, offset), php::AttrMode::Update).item(key, true) = php::Variant(value);
+    return {0, false};
+}
+
 // A variable key is read at assignment time, after capturing the RHS.
 static inline void typephp_assign_dim(php::Variant &base, php::detail::ValueCapture rhs, const php::Variant &key) {
     php::detail::ValueCapture captured{php::copyValue(key)};

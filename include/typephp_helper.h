@@ -1600,6 +1600,18 @@ static zend_always_inline php::Int typephp_int_add(const php::Int &left, const p
     return php::toInt(left + php::Variant(right));
 }
 
+static zend_always_inline php::Int typephp_add_property_index(const php::Int &sum, const php::Variant &receiver,
+                                                             zend_class_entry *expected, uint32_t offset, php::Int key) {
+    auto result = sum;
+    if (typephp_accumulate_integers(result, typephp_integer_dim(php::detail::propertyIndex<false>(
+            receiver, expected, offset, key)))) {
+        return result;
+    }
+    auto owner = php::copyValue(receiver);
+    auto property = owner.attr(php::detail::arrayPropertyName(expected, offset), php::AttrMode::Get);
+    return typephp_int_add(sum, property.item(key, false));
+}
+
 // Try a left-associated sum without changing its grouping. On overflow
 // the caller replays the original expression with PHP float promotion.
 template <typename... Tail>
@@ -2021,9 +2033,8 @@ class IntegerPropertyCache final {
     }
 
     template <bool Write>
-    zend_always_inline zval *lookup(const Variant &receiver, const String &member) {
-        const auto *value = receiver.const_ptr();
-        if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT || EG(exception))) {
+    zend_always_inline zval *lookup(const zval *value, const String &member) {
+        if (UNEXPECTED(!value || Z_TYPE_P(value) != IS_OBJECT || EG(exception))) {
             return nullptr;
         }
         auto *object = Z_OBJ_P(value);
@@ -2052,7 +2063,7 @@ class IntegerPropertyCache final {
 
   public:
     zend_always_inline void write(const Variant &receiver, const String &member, Int value) {
-        if (auto *slot = lookup<true>(receiver, member)) {
+        if (auto *slot = lookup<true>(receiver.const_ptr(), member)) {
             ZVAL_LONG(slot, value);
         } else {
             typephp_write_property_scoped(receiver, member, Variant(value), nullptr);
@@ -2060,13 +2071,33 @@ class IntegerPropertyCache final {
     }
 
     zend_always_inline Int add(const Int &sum, const Variant &receiver, const String &member) {
-        if (const auto *slot = lookup<false>(receiver, member)) {
+        if (const auto *slot = lookup<false>(receiver.const_ptr(), member)) {
             Int result;
             if (!detail::intAddOverflow(sum, Z_LVAL_P(slot), &result)) {
                 return result;
             }
         }
         return typephp_int_add(sum, typephp_read_property_scoped(receiver, member, nullptr, AttrMode::Get));
+    }
+
+    // Borrow only for a non-reentrant scalar operation. Materialize an
+    // owning receiver before any warning, magic method or conversion.
+    zend_always_inline void writeAt(const Array &base, Int key, const String &member, Int value) {
+        if (auto *slot = lookup<true>(detail::probeDim(base.const_ptr(), key), member)) {
+            Z_LVAL_P(slot) = value;
+            return;
+        }
+        typephp_write_property_scoped(base.get(key), member, Variant(value), nullptr);
+    }
+
+    zend_always_inline Int addAt(const Int &sum, const Array &base, Int key, const String &member) {
+        if (const auto *slot = lookup<false>(detail::probeDim(base.const_ptr(), key), member)) {
+            Int result;
+            if (!detail::intAddOverflow(sum, Z_LVAL_P(slot), &result)) {
+                return result;
+            }
+        }
+        return typephp_int_add(sum, typephp_read_property_scoped(base.get(key), member, nullptr, AttrMode::Get));
     }
 };
 } // namespace php

@@ -3187,7 +3187,8 @@ static inline Variant copyValue(const Variant &source) {
     return Variant(source.const_ptr());
 }
 
-template <typename T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_same_v<T, zend_string *>, int> = 0>
+template <typename T, std::enable_if_t<std::is_arithmetic_v<T> || std::is_null_pointer_v<T> ||
+                                      std::is_same_v<T, zend_string *>, int> = 0>
 static inline Variant copyValue(T source) {
     return Variant(source);
 }
