@@ -24,6 +24,53 @@ static inline zval *findDim(HashTable *table, const String &key) {
     return zend_symtable_find(table, key.str());
 }
 
+// A failed probe has not invoked any user code. Let Zend handle objects,
+// conversions, warnings and overflow in the original two calls.
+template <typename Key, typename Fallback>
+inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback) {
+    if (UNEXPECTED(!rows.isArray())) {
+        return fallback();
+    }
+    Int sum = 0;
+    zval *row;
+    ZEND_HASH_FOREACH_VAL(rows.array(), row) {
+        ZVAL_DEREF(row);
+        if (UNEXPECTED(Z_TYPE_P(row) != IS_ARRAY)) {
+            return fallback();
+        }
+        auto *field = findDim(Z_ARRVAL_P(row), key);
+        if (field) {
+            ZVAL_DEREF(field);
+            if (UNEXPECTED(Z_TYPE_P(field) != IS_LONG || intAddOverflow(sum, Z_LVAL_P(field), &sum))) {
+                return fallback();
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
+    return sum;
+}
+
+// Validate before invoking the predicate, so a fallback never replays it.
+template <typename Predicate, typename Fallback>
+inline Int countFilteredIntegers(const Array &source, Predicate predicate, Fallback fallback) {
+    if (UNEXPECTED(!source.isArray())) {
+        return fallback();
+    }
+    auto *table = source.array();
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(table, entry) {
+        if (UNEXPECTED(Z_TYPE_P(entry) != IS_LONG)) {
+            return fallback();
+        }
+    } ZEND_HASH_FOREACH_END();
+    // Numeric conversion diagnostics can re-enter PHP and replace source.
+    Array snapshot(source.unwrap_ptr());
+    Int count = 0;
+    ZEND_HASH_FOREACH_VAL(table, entry) {
+        count += php::toBool(predicate(Variant(Z_LVAL_P(entry))));
+    } ZEND_HASH_FOREACH_END();
+    return count;
+}
+
 // Plain literal keys can match the first bucket by identity on reads and writes.
 static inline Bucket *firstStringBucket(HashTable *table, zend_string *key) {
     if (HT_IS_PACKED(table) || table->nNumOfElements == 0) {

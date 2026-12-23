@@ -153,6 +153,46 @@ inline Variant callBuiltinMethod(Variant &receiver, zend_function *method) {
     return result;
 }
 
+// An inherited internal method's declaring scope can differ from the
+// receiver's class. Only the exact class used for lookup may bypass dispatch.
+template <size_t N>
+inline Variant callBuiltinMethod(Variant &receiver, zend_class_entry *expected,
+                                 zend_function *method, BuiltinArgs<N> &&input) {
+    if (UNEXPECTED(!receiver.isObject() || receiver.ce() != expected)) {
+        return receiver.call(String(method->common.function_name), FixedArgs(input.args));
+    }
+    Object owner(receiver.object());
+    Variant result;
+    detail::invokeBuiltin(method, input, result.ptr(), method->common.scope, owner.object());
+    return result;
+}
+
+// The built-in linked lists implement both queries using the same size
+// as count_elements. A subclass may override either method independently.
+template <bool Empty>
+inline Variant linkedListSize(Variant &receiver, zend_class_entry *expected, zend_function *method) {
+    if (EXPECTED(receiver.isObject() && receiver.ce() == expected && !zend_execute_internal && !EG(exception))) {
+        auto *object = receiver.object();
+        auto count = object->handlers->count_elements;
+        zend_long size;
+        if (count && count(object, &size) == SUCCESS) {
+            return Empty ? Variant(size == 0) : Variant(size);
+        }
+        throwErrorIfOccurred();
+    }
+    return receiver.call(String(method->common.function_name));
+}
+
+inline Object newStdClass(zend_class_entry *ce) {
+    if (UNEXPECTED(ce != zend_standard_class_def)) {
+        return newObject(ce);
+    }
+    Object result;
+    object_init(result.ptr());
+    throwErrorIfOccurred();
+    return result;
+}
+
 // Both methods belong to the final built-in class. Keep all ownership
 // and referent tracking inside Zend, including reuse of existing weakrefs.
 inline Variant createWeakReference(zend_function *method, const Variant &target) {

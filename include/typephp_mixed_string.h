@@ -9,10 +9,58 @@
 #include <string_view>
 
 extern "C" {
+#include <ext/standard/basic_functions.h>
 #include <ext/standard/php_string.h>
 }
 
 using TypePhpBuiltinResolver = zend_function *(*)();
+
+// Use the request's own tokenizer cursor. Calls through a Closure, dynamic
+// calls and changes of delimiter must be able to resume the same string.
+static inline php::Variant typephp_strtok(TypePhpBuiltinResolver resolve, const php::String &first,
+                                          const php::String *second = nullptr) {
+    const auto *separator = (second ? *second : first).str();
+    if (UNEXPECTED(ZSTR_LEN(separator) != 1 || (!second && !BG(strtok_string)))) {
+        return second ? php::call(resolve(), php::VarList{first, *second})
+                      : php::call(resolve(), php::VarList{first});
+    }
+    if (second) {
+        auto *input = zend_string_copy(first.str());
+        if (BG(strtok_string)) {
+            zend_string_release(BG(strtok_string));
+        }
+        BG(strtok_string) = input;
+        BG(strtok_len) = ZSTR_LEN(input);
+        BG(strtok_last) = ZSTR_VAL(input);
+    }
+    auto *start = BG(strtok_last);
+    auto *end = ZSTR_VAL(BG(strtok_string)) + BG(strtok_len);
+    if (start >= end) {
+        return false;
+    }
+    const char delimiter = ZSTR_VAL(separator)[0];
+    while (*start == delimiter) {
+        if (++start == end) {
+            // Zend clears the cursor only if skipping delimiters exhausted it.
+            zend_string_release(BG(strtok_string));
+            BG(strtok_string) = nullptr;
+            return false;
+        }
+    }
+    auto *stop = start + 1;
+    while (stop < end && *stop != delimiter) {
+        ++stop;
+    }
+    php::Variant result;
+    ZVAL_STRINGL(result.ptr(), start, stop - start);
+    BG(strtok_last) = stop + 1;
+    return result;
+}
+
+static inline php::Variant typephp_strtok(TypePhpBuiltinResolver resolve, const php::String &input,
+                                          const php::String &separator) {
+    return typephp_strtok(resolve, input, &separator);
+}
 
 // Invalid parts retain ConcatPart's SIZE_MAX sentinel. A miss must not
 // convert an operand: sprintf may call __toString() more than once.
