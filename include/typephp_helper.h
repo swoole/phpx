@@ -13,6 +13,7 @@
 #include <std/math.h>
 
 #include <zend_attributes.h>
+#include <zend_call_stack.h>
 #include <zend_closures.h>
 #include <zend_observer.h>
 #include <cstddef>
@@ -44,6 +45,42 @@
 #endif
 
 using typephp_attribute_value_factory = php::Var (*)(php::Bool describe);
+
+// A non-escaping closure can take its own callable as an extra argument.
+// Keep Zend's native stack check even though no Zend call frame is built.
+template <typename Body>
+struct TypePhpRecursiveClosure {
+    Body body;
+
+    template <typename... Args>
+    php::Variant operator()(Args &&...args) {
+#ifdef ZEND_CHECK_STACK_LIMIT
+        if (UNEXPECTED(zend_call_stack_overflowed(EG(stack_limit)))) {
+            zend_call_stack_size_error();
+            php::throwErrorIfOccurred();
+        }
+#endif
+        return body(*this, std::forward<Args>(args)...);
+    }
+};
+template <typename Body>
+TypePhpRecursiveClosure(Body) -> TypePhpRecursiveClosure<Body>;
+
+// Match toArray's standard property-table path without pinning the object
+// for a keyword call when the class has no such method.
+static inline php::Array typephp_object_array(const php::Variant &value) {
+    const auto *source = value.const_ptr();
+    if (Z_TYPE_P(source) == IS_OBJECT && !EG(exception)) {
+        auto *object = Z_OBJ_P(source);
+        if (!object->properties && !object->handlers->get_properties_for &&
+            object->handlers->get_properties == zend_std_get_properties && object->ce != zend_ce_closure &&
+            !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)) &&
+            !zend_hash_str_exists(&object->ce->function_table, ZEND_STRL("toarray"))) {
+            return php::Array::adoptArray(zend_std_build_object_properties_array(object));
+        }
+    }
+    return php::toArray(value);
+}
 
 /** Direct trait-use metadata emitted for one TypePHP class or trait. */
 struct typephp_trait_metadata_entry {
@@ -2096,6 +2133,14 @@ class IntegerPropertyCache final {
             return nullptr;
         }
         auto *name = Z_STR_P(member.const_ptr());
+        if constexpr (!Write) {
+            // stdClass has no declared slots. Never retain a bucket across
+            // reads: another operation may separate or resize the table.
+            if (object->ce == zend_standard_class_def && object->properties && ZSTR_LEN(name) && ZSTR_VAL(name)[0]) {
+                auto *slot = detail::findDim(object->properties, name);
+                return slot && Z_TYPE_P(slot) == IS_LONG ? slot : nullptr;
+            }
+        }
         const auto *info = object->ce == ce_ ? info_ : (object->ce == other_ce_ ? other_info_ : nullptr);
         if (!info || name != Z_STR_P(name_.const_ptr())) {
             info = resolve(object->ce, name);

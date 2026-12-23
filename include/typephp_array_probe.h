@@ -138,6 +138,19 @@ static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slo
     return Z_TYPE_P(slot) == IS_LONG ? TypePhpIntegerTerm{Z_LVAL_P(slot), true} : TypePhpIntegerTerm{0, false};
 }
 
+// A null pointer requests ordinary evaluation. Only null and missing
+// buckets allow the next probe, including for falsey non-integers.
+template <typename Probe, typename... Rest>
+static zend_always_inline TypePhpIntegerTerm typephp_coalesce_dims(php::Int fallback, Probe probe, Rest... rest) {
+    const auto *slot = probe();
+    if constexpr (sizeof...(rest) > 0) {
+        if (slot && Z_TYPE_P(slot) <= IS_NULL) {
+            return typephp_coalesce_dims(fallback, rest...);
+        }
+    }
+    return typephp_integer_dim(slot, {fallback, true});
+}
+
 static zend_always_inline TypePhpIntegerTerm typephp_isset_dim_select(
     const zval *slot, php::Int present, php::Int absent) {
     return {slot && Z_TYPE_P(slot) > IS_NULL ? present : absent, slot != nullptr};
