@@ -5,6 +5,18 @@
 
 using namespace php;
 
+namespace {
+String startup_copy_target;
+String startup_move_target;
+}  // namespace
+
+TEST(string, first_assignment_to_globals_constructed_before_zend_startup) {
+    startup_copy_target = empty_string;
+    startup_move_target = String();
+    EXPECT_EQ(startup_copy_target.str(), zend_empty_string);
+    EXPECT_EQ(startup_move_target.str(), zend_empty_string);
+}
+
 TEST(string, persistent_literal_is_immutable_without_refcount_updates) {
     String literal(ZEND_STRL("thread-shared-literal"), true);
     auto *storage = literal.str();

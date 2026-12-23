@@ -2123,10 +2123,14 @@ class String : public Variant {
     String(String &&) noexcept = default;
     String &operator=(const String &other) {
         if (EXPECTED(Z_TYPE(val) == IS_STRING && Z_TYPE(other.val) == IS_STRING && !EG(exception))) {
-            auto *old = Z_STR(val);
-            if (old != Z_STR(other.val)) {
+            if (Z_STR(val) != Z_STR(other.val)) {
+                // Before Zend startup a global String holds a non-refcounted
+                // empty zval whose zend_empty_string pointer is still null.
+                zval old = val;
                 ZVAL_COPY(&val, &other.val);
-                zend_string_release(old);
+                if (Z_REFCOUNTED(old)) {
+                    zend_string_release(Z_STR(old));
+                }
             }
         } else {
             Variant::operator=(other);
@@ -2136,10 +2140,12 @@ class String : public Variant {
     String &operator=(String &&other) {
         if (EXPECTED(Z_TYPE(val) == IS_STRING && Z_TYPE(other.val) == IS_STRING && !EG(exception))) {
             if (this != &other) {
-                auto *old = Z_STR(val);
+                zval old = val;
                 ZVAL_COPY_VALUE(&val, &other.val);
                 ZVAL_UNDEF(&other.val);
-                zend_string_release(old);
+                if (Z_REFCOUNTED(old)) {
+                    zend_string_release(Z_STR(old));
+                }
             }
         } else {
             Variant::operator=(std::move(other));
