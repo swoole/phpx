@@ -92,6 +92,19 @@ PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::Str
 PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
                                          const php::Variant &subject, php::Reference *matches);
 
+// For scalar substr_replace the removed byte range follows substr's bounds,
+// including negative offsets, negative lengths and an omitted length.
+template <typename... Length>
+static inline php::Int typephp_substr_replace_length(const php::String &source, const php::String &replacement,
+                                                    php::Int offset, Length... length) {
+    const auto span = php::detail::substringSpan(source.str(), offset, std::optional<php::Int>{length...});
+    const size_t retained = source.length() - span.length;
+    if (UNEXPECTED(replacement.length() > ZSTR_MAX_LEN - retained)) {
+        zend_error_noreturn(E_ERROR, "String size overflow");
+    }
+    return static_cast<php::Int>(retained + replacement.length());
+}
+
 // Only borrow the string when the argument already has the required type.
 // Let the original builtin handle conversions, diagnostics and exceptions.
 static inline php::Int typephp_mixed_strlen(TypePhpBuiltinResolver resolve, const php::Variant &value) {

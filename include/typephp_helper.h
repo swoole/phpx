@@ -1294,6 +1294,47 @@ struct TypePhpEnumCaseCache {
     }
 };
 
+// Only inline the standard, declared-property portion of zend_objects_clone_members.
+// Dynamic tables, typed references and readonly reinitialization belong to Zend.
+template <typename Clone>
+static inline php::Object typephp_clone_with_hook(const php::Object &source, zend_class_entry *expected, Clone hook) {
+    if (UNEXPECTED(!source.isObject())) {
+        return php::clone(source);
+    }
+    auto *object = source.object();
+    // TypePHP installs per-class property handlers. Compare the actual
+    // cloning and storage contracts, not the address of the shared Zend table.
+    if (UNEXPECTED(object->ce != expected || object->handlers != expected->default_object_handlers
+                   || object->handlers->clone_obj != zend_objects_clone_obj || object->handlers->offset != 0
+                   || object->handlers->free_obj != zend_get_std_object_handlers()->free_obj
+                   || expected->create_object || !expected->clone || expected->clone->common.scope != expected
+                   || expected->clone->type != ZEND_INTERNAL_FUNCTION || !(expected->clone->common.fn_flags & ZEND_ACC_PUBLIC)
+                   || object->properties || zend_execute_internal || ZEND_OBSERVER_ENABLED || EG(exception) || EG(fake_scope)
+                   || (expected->ce_flags & ZEND_ACC_HAS_READONLY_PROPS)
+                   || (expected->clone->common.fn_flags & ZEND_ACC_DEPRECATED)
+                   || zend_lazy_object_must_init(object))) {
+        return php::clone(source);
+    }
+    const auto count = expected->default_properties_count;
+    for (int i = 0; i < count; ++i) {
+        const auto *slot = OBJ_PROP_NUM(object, i);
+        if (UNEXPECTED(Z_TYPE_P(slot) == IS_UNDEF || Z_TYPE_P(slot) >= IS_REFERENCE || Z_PROP_FLAG_P(slot))) {
+            return php::clone(source);
+        }
+    }
+    php::Object owner(object);
+    auto *copy = zend_objects_new(expected);
+    for (int i = 0; i < count; ++i) {
+        auto *target = OBJ_PROP_NUM(copy, i);
+        ZVAL_COPY_VALUE_PROP(target, OBJ_PROP_NUM(object, i));
+        Z_TRY_ADDREF_P(target);
+    }
+    php::Object result(copy, php::Ctor::Move);
+    hook(result);
+    php::throwErrorIfOccurred();
+    return result;
+}
+
 // Zend owns the enum's backing table, singleton objects and ValueError.
 template <bool TryFrom = false>
 static inline php::Object typephp_enum_from(zend_class_entry *ce, php::Int number, zend_string *text = nullptr) {

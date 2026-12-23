@@ -4,6 +4,20 @@
 
 namespace php::detail {
 
+// Capture native integers in source order before allocating the packed table.
+template <size_t Count>
+inline Array arrayFromIntegers(const Int (&values)[Count]) {
+    auto *table = zend_new_array(Count);
+    zend_hash_real_init(table, true);
+    ZEND_HASH_FILL_PACKED(table) {
+        for (const auto value : values) {
+            ZEND_HASH_FILL_SET_LONG(value);
+            ZEND_HASH_FILL_NEXT();
+        }
+    } ZEND_HASH_FILL_END();
+    return Array::adoptArray(table);
+}
+
 struct StringKeyValueCapture {
     zend_string *key;
     ValueCapture value;
