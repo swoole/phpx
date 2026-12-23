@@ -345,6 +345,31 @@ TEST(string, variant_lvalue_preserves_conversion_and_writable_views) {
     EXPECT_EQ(target.toStdString(), "text");
 }
 
+TEST(string, copy_assignment_preserves_shared_buffers_and_indirect_slots) {
+    const String source("shared");
+    String target("previous");
+    target = source;
+    ASSERT_EQ(target.str(), source.str());
+    auto *storage = source.str();
+    const auto refs = GC_REFCOUNT(storage);
+    target = source;
+    const auto &same = target;
+    target = same;
+    EXPECT_EQ(GC_REFCOUNT(storage), refs);
+    target.append("!");
+    EXPECT_EQ(source.toStdString(), "shared");
+    EXPECT_EQ(target.toStdString(), "shared!");
+
+    String view(target.ptr(), Ctor::Indirect);
+    view = source;
+    EXPECT_TRUE(view.isIndirect());
+    EXPECT_EQ(target.str(), source.str());
+    const String literal(ZEND_STRL("persistent"), true);
+    target = literal;
+    EXPECT_EQ(target.str(), literal.str());
+    EXPECT_FALSE(Z_REFCOUNTED_P(target.const_ptr()));
+}
+
 TEST(string, move_assignment_keeps_writable_views_and_shared_buffers) {
     String value("shared");
     String alias(value);

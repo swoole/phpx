@@ -1388,6 +1388,16 @@ struct TypePhpClassNameCache {
             entries[next++ & 1] = ce;
         }
     }
+
+    // Leave autoload, diagnostics and misses to the caller.
+    zend_class_entry *lookupLoaded(zend_string *name) {
+        if (auto *ce = find(name)) {
+            return ce;
+        }
+        auto *ce = zend_lookup_class_ex(name, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+        remember(name, ce);
+        return ce;
+    }
 };
 
 // Keep the name alive across autoload, including a callback that rebinds
@@ -1436,13 +1446,7 @@ static inline php::Object typephp_reflect_class(zend_class_entry *reflection, ph
             ce = Z_OBJCE_P(value);
         } else if (Z_TYPE_P(value) == IS_STRING) {
             auto *key = Z_STR_P(value);
-            ce = cache ? cache->find(key) : nullptr;
-            if (!ce) {
-                ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-                if (cache) {
-                    cache->remember(key, ce);
-                }
-            }
+            ce = cache ? cache->lookupLoaded(key) : zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
         }
         // The factory would produce ReflectionEnum, unlike new ReflectionClass.
         if (ce && !(ce->ce_flags & ZEND_ACC_ENUM)) {
@@ -1471,15 +1475,9 @@ static inline bool typephp_instanceof_name(const php::Variant &object,
         return false;
     }
     auto *key = Z_STR_P(className);
-    auto *ce = cache ? cache->find(key) : nullptr;
+    auto *ce = cache ? cache->lookupLoaded(key) : zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
     if (!ce) {
-        ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-        if (!ce) {
-            return false;
-        }
-        if (cache) {
-            cache->remember(key, ce);
-        }
+        return false;
     }
     auto *actual = Z_OBJCE_P(value);
     return (!SubclassOnly || actual != ce) && instanceof_function(actual, ce);
@@ -1493,6 +1491,59 @@ static inline bool typephp_class_relation(TypePhpBuiltinResolver resolve, const 
     }
     // A string in the first position may autoload and run user code.
     return php::toBool(php::call(resolve(), php::VarList{php::copyValue(value), name}));
+}
+
+// SPL builds a name-keyed array from the linked interface list or parent
+// chain. A plain count needs neither the names nor an intermediate array.
+template <bool Interfaces>
+static inline php::Int typephp_class_list_count(TypePhpBuiltinResolver resolve, const php::Variant &value,
+                                               TypePhpClassNameCache &cache) {
+    const auto *arg = value.unwrap_ptr();
+    zend_class_entry *ce = nullptr;
+    if (Z_TYPE_P(arg) == IS_OBJECT) {
+        ce = Z_OBJCE_P(arg);
+    } else if (Z_TYPE_P(arg) == IS_STRING) {
+        ce = cache.lookupLoaded(Z_STR_P(arg));
+    }
+    if (UNEXPECTED(!ce || !(ce->ce_flags & ZEND_ACC_LINKED) || EG(exception))) {
+        return php::fn::count(php::call(resolve(), php::VarList{php::copyValue(value)}));
+    }
+    if constexpr (Interfaces) {
+        return ce->num_interfaces;
+    }
+    php::Int count = 0;
+    for (auto *parent = ce->parent; parent; parent = parent->parent) {
+        ++count;
+    }
+    return count;
+}
+
+// A fresh standard object with only public, backed properties has no
+// scope-dependent names, dynamic buckets or getters to execute.
+static inline php::Int typephp_object_vars_count(TypePhpBuiltinResolver resolve, const php::Variant &value) {
+    const auto *arg = value.unwrap_ptr();
+    if (Z_TYPE_P(arg) == IS_OBJECT && !EG(exception)) {
+        auto *object = Z_OBJ_P(arg);
+        auto *ce = object->ce;
+        if (!object->properties && !ce->num_hooked_props && !object->handlers->get_properties_for &&
+            (!ce->default_properties_count || ce->properties_info_table) &&
+            object->handlers->get_properties == zend_std_get_properties &&
+            !(OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY))) {
+            php::Int count = 0;
+            int i = 0;
+            for (; i < ce->default_properties_count; ++i) {
+                const auto *info = ce->properties_info_table[i];
+                if (!info || !(info->flags & ZEND_ACC_PUBLIC)) {
+                    break;
+                }
+                count += !Z_ISUNDEF_P(OBJ_PROP_NUM(object, i));
+            }
+            if (i == ce->default_properties_count) {
+                return count;
+            }
+        }
+    }
+    return php::callArray(resolve(), php::VarList{php::copyValue(value)}).count();
 }
 
 // All public methods are visible from every scope. Leave scope-sensitive

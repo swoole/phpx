@@ -8,6 +8,10 @@
 #include <memory>
 #include <string_view>
 
+extern "C" {
+#include <ext/standard/php_string.h>
+}
+
 using TypePhpBuiltinResolver = zend_function *(*)();
 
 // Invalid parts retain ConcatPart's SIZE_MAX sentinel. A miss must not
@@ -113,6 +117,20 @@ static inline php::Int typephp_mixed_strlen(TypePhpBuiltinResolver resolve, cons
         return static_cast<php::Int>(Z_STRLEN_P(slot));
     }
     return php::call(resolve(), php::VarList{value}).toInt();
+}
+
+// The compiler supplies a nonempty literal byte set. A match starts a
+// suffix, while a miss must preserve the original strlen(false) behavior.
+static inline php::Int typephp_strpbrk_length(TypePhpBuiltinResolver resolve, const php::String &subject,
+                                              const php::String &characters) {
+    const auto *text = subject.str();
+    const auto *set = characters.str();
+    const size_t shift = php_strcspn(ZSTR_VAL(text), ZSTR_VAL(set), ZSTR_VAL(text) + ZSTR_LEN(text),
+                                    ZSTR_VAL(set) + ZSTR_LEN(set));
+    if (shift < ZSTR_LEN(text)) {
+        return static_cast<php::Int>(ZSTR_LEN(text) - shift);
+    }
+    return typephp_mixed_strlen(resolve, php::Variant(false));
 }
 
 // Only a plain string read can finish without running user code. Take the

@@ -2121,7 +2121,18 @@ class String : public Variant {
     // assignment path. References and indirect slots still write through.
     String(const String &) = default;
     String(String &&) noexcept = default;
-    String &operator=(const String &) = default;
+    String &operator=(const String &other) {
+        if (EXPECTED(Z_TYPE(val) == IS_STRING && Z_TYPE(other.val) == IS_STRING && !EG(exception))) {
+            auto *old = Z_STR(val);
+            if (old != Z_STR(other.val)) {
+                ZVAL_COPY(&val, &other.val);
+                zend_string_release(old);
+            }
+        } else {
+            Variant::operator=(other);
+        }
+        return *this;
+    }
     String &operator=(String &&other) {
         if (EXPECTED(Z_TYPE(val) == IS_STRING && Z_TYPE(other.val) == IS_STRING && !EG(exception))) {
             if (this != &other) {
