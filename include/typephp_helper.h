@@ -1415,6 +1415,17 @@ static inline bool typephp_class_exists(TypePhpBuiltinResolver resolve, const ph
 // ext/reflection exports this PHPAPI but does not install php_reflection.h.
 extern "C" PHPAPI void zend_reflection_class_factory(zend_class_entry *ce, zval *object);
 
+static inline php::Object typephp_reflect_declared_class(zend_class_entry *reflection, zend_class_entry *ce) {
+    if (UNEXPECTED(EG(exception) || zend_execute_internal || EG(fake_scope) || !EG(active)
+                   || ZEND_OBSERVER_ENABLED || (ce->ce_flags & ZEND_ACC_ENUM))) {
+        return php::newObject(reflection, php::VarList{php::String(ce->name)});
+    }
+    php::Object result;
+    zend_reflection_class_factory(ce, result.ptr());
+    php::throwErrorIfOccurred();
+    return result;
+}
+
 static inline php::Object typephp_reflect_class(zend_class_entry *reflection, php::VarList<1> &&args,
                                                 TypePhpClassNameCache *cache = nullptr) {
     const auto *value = args.values_[0].const_ptr();
@@ -1446,6 +1457,7 @@ static inline php::Object typephp_reflect_class(zend_class_entry *reflection, ph
 }
 #endif
 
+template <bool SubclassOnly = false>
 static inline bool typephp_instanceof_name(const php::Variant &object,
                                            const php::String &name,
                                            TypePhpClassNameCache *cache = nullptr) {
@@ -1459,19 +1471,45 @@ static inline bool typephp_instanceof_name(const php::Variant &object,
         return false;
     }
     auto *key = Z_STR_P(className);
-    if (cache) {
-        if (auto *ce = cache->find(key)) {
-            return instanceof_function(Z_OBJCE_P(value), ce);
+    auto *ce = cache ? cache->find(key) : nullptr;
+    if (!ce) {
+        ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+        if (!ce) {
+            return false;
+        }
+        if (cache) {
+            cache->remember(key, ce);
         }
     }
-    auto *ce = zend_lookup_class_ex(key, nullptr, ZEND_FETCH_CLASS_NO_AUTOLOAD);
-    if (!ce) {
-        return false;
+    auto *actual = Z_OBJCE_P(value);
+    return (!SubclassOnly || actual != ce) && instanceof_function(actual, ce);
+}
+
+template <bool SubclassOnly>
+static inline bool typephp_class_relation(TypePhpBuiltinResolver resolve, const php::Variant &value,
+                                          const php::String &name, TypePhpClassNameCache &cache) {
+    if (EXPECTED(value.isObject() && name.isString())) {
+        return typephp_instanceof_name<SubclassOnly>(value, name, &cache);
     }
-    if (cache) {
-        cache->remember(key, ce);
+    // A string in the first position may autoload and run user code.
+    return php::toBool(php::call(resolve(), php::VarList{php::copyValue(value), name}));
+}
+
+// All public methods are visible from every scope. Leave scope-sensitive
+// visibility, Closure's synthetic __invoke and class-name autoload to Zend.
+static inline php::Int typephp_method_count(TypePhpBuiltinResolver resolve, const php::Variant &value) {
+    const auto *object = value.unwrap_ptr();
+    if (Z_TYPE_P(object) == IS_OBJECT && Z_OBJCE_P(object) != zend_ce_closure) {
+        auto *methods = &Z_OBJCE_P(object)->function_table;
+        zval *entry;
+        ZEND_HASH_FOREACH_VAL(methods, entry) {
+            if (!(Z_FUNC_P(entry)->common.fn_flags & ZEND_ACC_PUBLIC)) {
+                return php::callArray(resolve(), php::VarList{php::copyValue(value)}).count();
+            }
+        } ZEND_HASH_FOREACH_END();
+        return zend_hash_num_elements(methods);
     }
-    return instanceof_function(Z_OBJCE_P(value), ce);
+    return php::callArray(resolve(), php::VarList{php::copyValue(value)}).count();
 }
 
 static zend_always_inline php::Int typephp_compare_integers(php::Int left, php::Int right) {
@@ -1957,6 +1995,8 @@ namespace php {
 class IntegerPropertyCache final {
     zend_class_entry *ce_ = nullptr;
     const zend_property_info *info_ = nullptr;
+    zend_class_entry *other_ce_ = nullptr;
+    const zend_property_info *other_info_ = nullptr;
     String name_;
 
     zend_never_inline const zend_property_info *resolve(zend_class_entry *ce, zend_string *name) {
@@ -1966,7 +2006,16 @@ class IntegerPropertyCache final {
             !IS_VALID_PROPERTY_OFFSET(info->offset) || !zend_string_equals(name, info->name)) {
             return nullptr;
         }
-        name_ = String(name);
+        // Both slots describe exactly the same member. A dynamic name
+        // change invalidates the other class before releasing the old name.
+        if (ce_ && name == Z_STR_P(name_.const_ptr())) {
+            other_ce_ = ce_;
+            other_info_ = info_;
+        } else {
+            other_ce_ = nullptr;
+            other_info_ = nullptr;
+            name_ = String(name);
+        }
         ce_ = ce;
         return info_ = info;
     }
@@ -1985,8 +2034,10 @@ class IntegerPropertyCache final {
             return nullptr;
         }
         auto *name = Z_STR_P(member.const_ptr());
-        const auto *info = object->ce == ce_ && name == Z_STR_P(name_.const_ptr())
-            ? info_ : resolve(object->ce, name);
+        const auto *info = object->ce == ce_ ? info_ : (object->ce == other_ce_ ? other_info_ : nullptr);
+        if (!info || name != Z_STR_P(name_.const_ptr())) {
+            info = resolve(object->ce, name);
+        }
         if (!info) {
             return nullptr;
         }

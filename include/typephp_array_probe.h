@@ -10,6 +10,13 @@ namespace php::detail {
 // Only native integers and String storage reach these overloads. Preserve
 // Zend's treatment of canonical decimal strings as integer keys.
 static inline zval *findDim(HashTable *table, Int key) {
+    if (HT_IS_PACKED(table)) {
+        const auto index = static_cast<zend_ulong>(key);
+        if (index >= table->nNumUsed || Z_TYPE(table->arPacked[index]) == IS_UNDEF) {
+            return nullptr;
+        }
+        return &table->arPacked[index];
+    }
     return zend_hash_index_find(table, static_cast<zend_ulong>(key));
 }
 
@@ -115,9 +122,9 @@ struct TypePhpIntegerTerm {
     bool valid;
 };
 
-template <typename Key>
-static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, Key key) {
-    return php::detail::probeDim(base.const_ptr(), key);
+template <typename... Keys>
+static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, Keys... keys) {
+    return php::detail::probeDim(base.const_ptr(), keys...);
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slot,
@@ -196,6 +203,60 @@ static inline php::Array typephp_array_intersect_key(Resolve resolve, TypePhpMer
     return php::Array::adoptArray(result);
 }
 
+// Keep both arguments alive across conversions, recursion errors and callbacks.
+// Zend handles nested references and recursion detection.
+template <bool Replace, typename Resolve>
+static inline php::Array typephp_recursive_arrays(Resolve resolve, TypePhpMergeOperands args) {
+    const auto *left = args.left.unwrap_ptr();
+    const auto *right = args.right.unwrap_ptr();
+    if (UNEXPECTED(Z_TYPE_P(left) != IS_ARRAY || Z_TYPE_P(right) != IS_ARRAY)) {
+        return php::callArray(resolve(), php::VarList{args.left, args.right});
+    }
+    auto *first = Z_ARR_P(left);
+    auto *second = Z_ARR_P(right);
+    if constexpr (!Replace) {
+        // Zend's empty-pair shortcut may preserve the next insertion index.
+        if (!zend_hash_num_elements(first) || !zend_hash_num_elements(second)) {
+            return php::callArray(resolve(), php::VarList{args.left, args.right});
+        }
+    }
+    // Preserve immutable flags and GC root tracking while pinning both inputs.
+    zval firstOwner, secondOwner;
+    ZVAL_COPY(&firstOwner, left);
+    ZVAL_COPY(&secondOwner, right);
+    auto release = make_scope_guard([&]() noexcept {
+        i_zval_ptr_dtor(&secondOwner);
+        i_zval_ptr_dtor(&firstOwner);
+    });
+    if constexpr (Replace) {
+        auto result = php::Array::adoptArray(zend_array_dup(first));
+        php_array_replace_recursive(result.array(), second);
+        php::throwErrorIfOccurred();
+        return result;
+    } else {
+        const size_t count = size_t(zend_hash_num_elements(first)) + zend_hash_num_elements(second);
+        if (UNEXPECTED(count >= HT_MAX_SIZE)) {
+            return php::callArray(resolve(), php::VarList{args.left, args.right});
+        }
+        auto result = php::Array::adoptArray(zend_new_array(static_cast<uint32_t>(count)));
+        auto *dest = result.array();
+        zend_hash_real_init(dest, HT_IS_PACKED(first));
+        zend_string *key;
+        zval *entry;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(first, key, entry) {
+            auto *value = php::fn::detail::copyArrayEntry(entry);
+            if (key) {
+                _zend_hash_append(dest, key, value);
+            } else {
+                zend_hash_next_index_insert_new(dest, value);
+            }
+        } ZEND_HASH_FOREACH_END();
+        php_array_merge_recursive(dest, second);
+        php::throwErrorIfOccurred();
+        return result;
+    }
+}
+
 // array_replace preserves numeric keys and references. Use the same copy
 // and overwrite operations as ext/standard, without a variadic call frame.
 template <typename Resolve>
@@ -251,6 +312,33 @@ static inline zend_array *denseList(const php::Variant &value) {
     return (HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table)) || !zend_hash_num_elements(table) ? table : nullptr;
 }
 } // namespace typephp_detail
+
+// Pair two dense lists in iteration order. Conversions, holes and length
+// diagnostics stay with Zend. No user code runs before a possible fallback.
+template <typename Resolve>
+static inline php::Array typephp_array_combine(Resolve resolve, TypePhpMergeOperands args) {
+    auto *keys = typephp_detail::denseList(args.left);
+    auto *values = typephp_detail::denseList(args.right);
+    if (keys && values && keys->nNumOfElements && keys->nNumOfElements == values->nNumOfElements) {
+        auto *result = zend_new_array(keys->nNumUsed);
+        for (uint32_t i = 0; i < keys->nNumUsed; ++i) {
+            auto *key = &keys->arPacked[i];
+            auto *value = &values->arPacked[i];
+            if (UNEXPECTED((Z_TYPE_P(key) != IS_LONG && Z_TYPE_P(key) != IS_STRING) || Z_TYPE_P(value) >= IS_REFERENCE)) {
+                zend_array_destroy(result);
+                return php::callArray(resolve(), php::VarList{args.left, args.right});
+            }
+            Z_TRY_ADDREF_P(value);
+            if (Z_TYPE_P(key) == IS_LONG) {
+                zend_hash_index_update(result, Z_LVAL_P(key), value);
+            } else {
+                zend_symtable_update(result, Z_STR_P(key), value);
+            }
+        }
+        return php::Array::adoptArray(result);
+    }
+    return php::callArray(resolve(), php::VarList{args.left, args.right});
+}
 
 // As in ext/standard/array.c, numeric strings become integer keys and
 // duplicate values replace the previous key without changing its position.

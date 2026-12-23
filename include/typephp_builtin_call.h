@@ -147,7 +147,9 @@ inline Variant callBuiltinMethod(Variant &receiver, zend_function *method) {
     }
     BuiltinArgs<0> input{};
     Variant result;
-    detail::invokeBuiltin(method, input, result.ptr(), method->common.scope, receiver.object());
+    // A nested constructor can rebind the variable holding the receiver.
+    Object owner(receiver.object());
+    detail::invokeBuiltin(method, input, result.ptr(), method->common.scope, owner.object());
     return result;
 }
 

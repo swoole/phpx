@@ -482,6 +482,14 @@ static inline FieldString fieldString(const zval *value) {
 }
 } // namespace typephp_detail
 
+static zend_always_inline typephp_detail::FieldString typephp_dim_string(const php::Array &base, php::Int key) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
+    if (EXPECTED(value && Z_TYPE_P(value) == IS_STRING)) {
+        return typephp_detail::fieldString(value);
+    }
+    return typephp_detail::fieldString(base.get(key).unwrap_ptr());
+}
+
 static zend_always_inline typephp_detail::FieldString typephp_dim_string(php::Variant &base, const php::String &key) {
     const auto *value = php::detail::probeDim(base.unwrap_ptr(), key);
     if (EXPECTED(value)) {

@@ -172,19 +172,22 @@ static zend_always_inline void typephp_store_dim(php::Variant &base, const php::
 static zend_always_inline void typephp_store_nested_index(php::Variant &base, const php::Variant &outer,
                                                           const php::Variant &inner, php::Variant &rhs) {
     auto *root = base.ptr();
-    if (!EG(exception) && Z_TYPE_P(root) == IS_ARRAY && Z_TYPE_P(outer.const_ptr()) == IS_LONG
-        && Z_TYPE_P(inner.const_ptr()) == IS_LONG && Z_TYPE_P(rhs.const_ptr()) == IS_LONG) {
-        const auto writable = [](zend_array *table, zend_ulong index) {
-            return HT_IS_PACKED(table) && GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)
-                && index < table->nNumUsed;
+    if (!EG(exception) && Z_TYPE_P(root) == IS_ARRAY && Z_TYPE_P(rhs.const_ptr()) == IS_LONG) {
+        const auto writable = [](zend_array *table, const zval *key) -> zval * {
+            if (GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)) {
+                return nullptr;
+            }
+            if (Z_TYPE_P(key) == IS_LONG) {
+                return php::detail::findDim(table, Z_LVAL_P(key));
+            }
+            // Only non-numeric string literals and integer offsets reach this path.
+            return Z_TYPE_P(key) == IS_STRING ? php::detail::findDim(table, Z_STR_P(key)) : nullptr;
         };
-        auto *table = Z_ARRVAL_P(root);
-        auto i = static_cast<zend_ulong>(Z_LVAL_P(outer.const_ptr()));
-        auto j = static_cast<zend_ulong>(Z_LVAL_P(inner.const_ptr()));
-        if (writable(table, i) && Z_TYPE(table->arPacked[i]) == IS_ARRAY) {
-            auto *row = Z_ARR(table->arPacked[i]);
-            if (writable(row, j) && Z_TYPE(row->arPacked[j]) == IS_LONG) {
-                Z_LVAL(row->arPacked[j]) = Z_LVAL_P(rhs.const_ptr());
+        auto *row = writable(Z_ARRVAL_P(root), outer.const_ptr());
+        if (row && Z_TYPE_P(row) == IS_ARRAY) {
+            auto *slot = writable(Z_ARRVAL_P(row), inner.const_ptr());
+            if (slot && Z_TYPE_P(slot) == IS_LONG) {
+                Z_LVAL_P(slot) = Z_LVAL_P(rhs.const_ptr());
                 return;
             }
         }
