@@ -671,7 +671,7 @@ static inline php::Variant typephp_call_packed(const php::Array &args, Fallback 
     if (EXPECTED(HT_IS_PACKED(table) && table->nNumUsed == sizeof...(I)
                  && HT_IS_WITHOUT_HOLES(table) && !EG(exception)
                  && ((Z_TYPE(table->arPacked[I]) == IS_LONG) && ...))) {
-        return Function(php::Variant(&table->arPacked[I])...);
+        return Function(Z_LVAL(table->arPacked[I])...);
     }
     return fallback();
 }

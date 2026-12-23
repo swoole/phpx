@@ -459,7 +459,7 @@ static zend_always_inline void typephp_update_dim(php::Variant &base, const Key 
 namespace php {
 
 // Used only in a fixed argument list for a resolved in-place builtin.
-// Variant(&value) promotes the actual slot, so Zend separates only real
+// Promote the actual slot, so Zend separates only real
 // array owners. The temporary lives through the call (including unwinding).
 class BuiltinArrayRef final {
     Array &value_;
@@ -471,6 +471,13 @@ class BuiltinArrayRef final {
     BuiltinArrayRef &operator=(const BuiltinArrayRef &) = delete;
 
     Variant arg() const {
+        // A fresh argument has no previous binding to release. Retain the
+        // real Zend reference for nested calls and aliases that outlive us.
+        auto *slot = value_.ptr();
+        if (EXPECTED(Z_TYPE_P(slot) == IS_ARRAY && !EG(exception))) {
+            ZVAL_MAKE_REF(slot);
+            return Variant(slot, Ctor::CopyRef);
+        }
         return Variant(&value_);
     }
 
@@ -547,6 +554,16 @@ static inline php::Variant typephp_array_op(Resolve resolve, T &input) {
     } else {
         if (zend_hash_num_elements(table) == 0) {
             return php::Variant(false);
+        }
+        if constexpr (Op == TypePhpArrayOp::Reset || Op == TypePhpArrayOp::End) {
+            // After separation a live boundary bucket is already the answer.
+            // Let Zend scan past holes when that boundary has been deleted.
+            const uint32_t position = Op == TypePhpArrayOp::Reset ? 0 : table->nNumUsed - 1;
+            const auto *entry = HT_IS_PACKED(table) ? &table->arPacked[position] : &table->arData[position].val;
+            if (EXPECTED(!Z_ISUNDEF_P(entry))) {
+                table->nInternalPointer = position;
+                return php::Variant(entry);
+            }
         }
         if constexpr (Op == TypePhpArrayOp::Reset) {
             zend_hash_internal_pointer_reset(table);

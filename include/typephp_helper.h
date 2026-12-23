@@ -10,6 +10,7 @@
 #include <typephp_array_write.h>
 #include <typephp_mixed_string.h>
 #include <typephp_std_container.h>
+#include <std/core.h>
 #include <std/math.h>
 
 #include <zend_attributes.h>
@@ -1436,6 +1437,62 @@ struct TypePhpClassNameCache {
         return ce;
     }
 };
+
+// TypePHP expands traits at compile time. Only the installed class_uses
+// handler knows the direct trait list. Remember its count for loaded classes
+// in this invocation, never a failed lookup or an autoload result.
+struct TypePhpTraitCountCache {
+    TypePhpClassNameCache names;
+    struct Entry {
+        zend_class_entry *ce;
+        php::Int count;
+    };
+    Entry entries[2]{};
+    unsigned next = 0;
+
+    php::Int count(TypePhpBuiltinResolver resolve, const php::Variant &input) {
+        const auto *slot = input.unwrap_ptr();
+        auto *ce = Z_TYPE_P(slot) == IS_OBJECT ? Z_OBJCE_P(slot)
+                   : Z_TYPE_P(slot) == IS_STRING ? names.lookupLoaded(Z_STR_P(slot)) : nullptr;
+        if (UNEXPECTED(!ce || !(ce->ce_flags & ZEND_ACC_LINKED) || EG(exception) || zend_execute_internal)) {
+            return php::fn::count(php::call(resolve(), php::VarList{php::copyValue(input)}));
+        }
+        for (const auto &entry : entries) {
+            if (entry.ce == ce) {
+                return entry.count;
+            }
+        }
+        auto result = php::call(resolve(), php::VarList{php::copyValue(input)});
+        auto size = php::fn::count(result);
+        if (result.isArray()) {
+            entries[next++ & 1] = {ce, size};
+        }
+        return size;
+    }
+};
+
+static inline bool typephp_class_method_exists(TypePhpBuiltinResolver resolve, const php::String &name,
+                                               const php::String &method, TypePhpClassNameCache &cache) {
+    auto *ce = cache.lookupLoaded(name.str());
+    if (UNEXPECTED(!ce || ce == zend_ce_closure || EG(exception))) {
+        return php::call(resolve(), php::VarList{name, method}).toBool();
+    }
+    const auto *fn = static_cast<zend_function *>(zend_hash_find_ptr_lc(&ce->function_table, method.str()));
+    return fn && (!(fn->common.fn_flags & ZEND_ACC_PRIVATE) || fn->common.scope == ce);
+}
+
+// An ordinary public method is callable from every scope. Keep Zend's full
+// callable resolution for magic, scoped, lazy and custom method handlers.
+static inline bool typephp_callable_method(const php::Variant &receiver, const php::String &method) {
+    if (receiver.isObject() && php::detail::hasStableMethods(receiver.object())) {
+        const auto *fn = static_cast<zend_function *>(zend_hash_find_ptr(&receiver.ce()->function_table, method.str()));
+        if (fn && (fn->common.fn_flags & (ZEND_ACC_PUBLIC | ZEND_ACC_ABSTRACT | ZEND_ACC_CALL_VIA_TRAMPOLINE))
+                      == ZEND_ACC_PUBLIC) {
+            return true;
+        }
+    }
+    return php::fn::is_callable(php::Array{receiver, method});
+}
 
 // Keep the name alive across autoload, including a callback that rebinds
 // the caller's variable. A miss must invoke the loader again on every call.
