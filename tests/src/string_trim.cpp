@@ -55,8 +55,8 @@ TEST(string_trim, identity_and_trimmed_outputs_own_their_storage_and_preserve_co
         String alias(source);
         auto result = fn::trimCase(source, 3, false);
         EXPECT_TRUE(result.equals("abc"));
-        result.offsetSet(0, Variant("Z"));
-        EXPECT_TRUE(result.equals("Zbc"));
+        result.append("Z");
+        EXPECT_TRUE(result.equals("abcZ"));
         EXPECT_EQ(source.toStdString(), text);
         EXPECT_EQ(alias.toStdString(), text);
     }
@@ -99,8 +99,8 @@ TEST(string_trim, compiled_masks_match_native_php_in_all_three_modes) {
     constexpr fn::TrimMask brackets(0, (UINT64_C(1) << 27) | (UINT64_C(1) << 29), 0, 0);
     String source("[AbC]"), alias(source);
     auto result = fn::trimCase(source, 3, false, brackets);
-    result.offsetSet(0, Variant("Z"));
-    EXPECT_TRUE(result.equals("Zbc"));
+    result.append("Z");
+    EXPECT_TRUE(result.equals("abcZ"));
     EXPECT_TRUE(source.equals("[AbC]"));
     EXPECT_TRUE(alias.equals("[AbC]"));
 }

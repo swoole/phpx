@@ -5,6 +5,7 @@
 #include "phpx_func.h"
 #include "typephp_helper.h"
 #include "typephp_fiber_generator.h"
+#include "typephp_buffer.h"
 
 #include <cerrno>
 #include <cstring>
@@ -354,6 +355,9 @@ static PHP_MINIT_FUNCTION(phpx_gtest_runtime) {
         return FAILURE;
     }
     registerLifecycleConstantFixtures();
+    if (typephp_register_buffer_class() == FAILURE) {
+        return FAILURE;
+    }
     typephp_register_fiber_generator_class();
     static GtestBuilderDescribeMethod builder_describe_method;
 
@@ -467,6 +471,7 @@ static PHP_MSHUTDOWN_FUNCTION(phpx_gtest_runtime) {
     ZVAL_NULL(&placeholder->value);
     gtest_lifecycle_constants_ce = nullptr;
     typephp_unregister_fiber_generator_class();
+    typephp_unregister_buffer_class();
     gtest_hooked_ce = nullptr;
     gtest_hooked_child_ce = nullptr;
     gtest_hooked_inherited_ce = nullptr;

@@ -1211,11 +1211,9 @@ TEST(variant, offsetSet3) {
     ASSERT_EQ(v.offsetGet(0).toInt(), 1923);
 
     var s = "hello";
-    s.offsetSet(4, "x");
-    ASSERT_STREQ(s.toCString(), "hellx");
-
-    s.offsetSet("3", "_");
-    ASSERT_STREQ(s.toCString(), "hel_x");
+    try_call([&]() { s.offsetSet(4, "x"); }, "strings are immutable");
+    try_call([&]() { s.offsetSet("3", "_"); }, "strings are immutable");
+    ASSERT_STREQ(s.toCString(), "hello");
 
     var v2;
     v2.offsetSet(2, 2000);
@@ -1404,7 +1402,7 @@ TEST(variant, operateWithBadType) {
 
     ASSERT_TRUE(v.getProperty("hello").isNull());
 
-    try_call([&]() { sk.offsetSet(null, "_"); }, "[] operator not supported for strings");
+    try_call([&]() { sk.offsetSet(null, "_"); }, "strings are immutable");
 }
 
 TEST(variant, item) {
@@ -1612,47 +1610,15 @@ TEST(variant, item5) {
         "Only array/object/string support the item");
 }
 
-TEST(variant, item6) {
-    var s1("hello world");
-    s1.item(5, true) = "_";
-    ASSERT_STREQ(s1.toCString(), "hello_world");
-
-    var s2 = s1;
-    s2.item(5, true) = "@";
-
-    ASSERT_STREQ(s1.toCString(), "hello_world");
-    ASSERT_STREQ(s2.toCString(), "hello@world");
-
-    var s3 = "$";
-    s2.item(5, true) = s3;
-    ASSERT_STREQ(s2.toCString(), "hello$world");
-
-    s2.item(5, true) = std::string("#");
-    ASSERT_STREQ(s2.toCString(), "hello#world");
-
-    try_call([&]() { s2.item(100, true) = "@"; }, "String offset `100` out of range");
-    try_call([&]() { s2.item(5, true) = "-----"; }, "Can only be assigned a single-byte string to a string offset");
-}
-
-TEST(variant, string_item_requires_one_byte) {
-    for (const auto &value : {std::string(), std::string("ab"), std::string("\xc3\xa9")}) {
-        var str("hello");
-        var shared = str;
-        try_call([&]() { str.item(1, true) = value.c_str(); },
-                 "Can only be assigned a single-byte string to a string offset");
-        ASSERT_STREQ(str.toCString(), "hello");
-        ASSERT_STREQ(shared.toCString(), "hello");
-        try_call([&]() { str.item(1, true) = value; },
-                 "Can only be assigned a single-byte string to a string offset");
-        ASSERT_STREQ(str.toCString(), "hello");
-        ASSERT_STREQ(shared.toCString(), "hello");
-    }
-
-    var str("hello");
-    var shared = str;
-    str.item(1, true) = std::string(1, '\0');
-    ASSERT_EQ(str.toStdString(), std::string("h\0llo", 5));
-    ASSERT_STREQ(shared.toCString(), "hello");
+TEST(variant, string_offsets_never_expose_writable_slots) {
+    Variant text("abc");
+    auto snapshot = text;
+    try_call([&]() { text.item(0, true); }, "strings are immutable");
+    try_call([&]() { text.item(Variant("1"), true); }, "strings are immutable");
+    try_call([&]() { text.itemRef(1); }, "strings are immutable");
+    EXPECT_EQ(text.item(0), "a");
+    EXPECT_EQ(text, "abc");
+    EXPECT_EQ(snapshot, "abc");
 }
 
 TEST(variant, item_ffi_cdata_array_scalar_read) {

@@ -86,8 +86,6 @@ extern "C" {
 #include "phpx_exception_policy.h"
 #include "phpx_cast_policy.h"
 
-#define IS_STR_OFFSET_SET (1 << 5)
-
 /**
  * !!! Unsafe conversion, discarding const modifier. There are many errors in the php src source code.
  * Many function parameters are read-only zvals, and the const modifier should be added.
@@ -1282,25 +1280,12 @@ class Variant {
     void delRef() {
         Z_TRY_DELREF_P(&val);
     }
-    static void writeStringByte(zval *target, size_t offset, char byte) {
-        // Interned literals are immutable even when their refcount is one.
-        // Reinstall the zval type flags when the new string becomes refcounted.
-        zend_string *writable = zend_string_separate(Z_STR_P(target), false);
-        ZVAL_NEW_STR(target, writable);
-        ZSTR_VAL(writable)[offset] = byte;
-    }
-    void setByteOfStr(char c) {
-        writeStringByte(zv(), Z_FE_POS_P(ptr()), c);
-    }
     void setStr(zend_string *s) {
         if (ZSTR_IS_INTERNED(s)) {
             ZVAL_INTERNED_STR(&val, s);
         } else {
             ZVAL_NEW_STR(&val, s);
         }
-    }
-    bool isByteOfStr() {
-        return isIndirect() && isString() && (Z_TYPE_EXTRA_P(ptr()) & IS_STR_OFFSET_SET);
     }
 
   public:
@@ -1393,13 +1378,6 @@ class Variant {
             addRef();
         }
     }
-    Variant(zval *v, zend_long offset, Ctor method) noexcept {
-        assert(method == Ctor::Indirect);
-        assert(zval_is_string(v));
-        ZVAL_INDIRECT(&val, v);
-        Z_TYPE_EXTRA(val) |= IS_STR_OFFSET_SET;
-        Z_FE_POS(val) = static_cast<uint32_t>(offset);
-    }
     Variant(const Variant &v) noexcept : Variant(v.unwrap_ptr()) {}
     Variant(Variant &&v) noexcept {
         if (v.isIndirect()) {
@@ -1454,27 +1432,13 @@ class Variant {
         return *this;
     }
     Variant &operator=(const std::string &str) {
-        if (UNEXPECTED(isByteOfStr())) {
-            if (str.size() != 1) {
-                throwError("Can only be assigned a single-byte string to a string offset");
-            }
-            setByteOfStr(str[0]);
-        } else {
-            destroy();
-            ZVAL_STRINGL(unwrap_ptr(), str.c_str(), str.length());
-        }
+        destroy();
+        ZVAL_STRINGL(unwrap_ptr(), str.c_str(), str.length());
         return *this;
     }
     Variant &operator=(const char *str) {
-        if (UNEXPECTED(isByteOfStr())) {
-            if (str[0] == '\0' || str[1] != '\0') {
-                throwError("Can only be assigned a single-byte string to a string offset");
-            }
-            setByteOfStr(str[0]);
-        } else {
-            destroy();
-            ZVAL_STRING(unwrap_ptr(), str);
-        }
+        destroy();
+        ZVAL_STRING(unwrap_ptr(), str);
         return *this;
     }
     Variant &operator=(zend_string *v) {
@@ -2225,10 +2189,6 @@ class String : public Variant {
     PHPX_API Int byteAt(Int _offset) const;
     String offsetGet(const Variant &_offset) const {
         return offsetGet(_offset.toInt());
-    }
-    void offsetSet(Int _offset, const Variant &value);
-    void offsetSet(const Variant &_offset, const Variant &value) {
-        offsetSet(_offset.toInt(), value);
     }
     Int hashCode() const {
         return static_cast<Int>(zend_string_hash_val(str()));

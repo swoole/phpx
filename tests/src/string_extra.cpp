@@ -23,7 +23,7 @@ TEST(string_extra, transforms_preserve_shared_input) {
             EXPECT_EQ(source.hashCode(), original_hash);
             EXPECT_EQ(result.hashCode(), String(expected).hashCode());
             EXPECT_EQ(lookup.get(String(input)).toInt(), 42);
-            result.offsetSet(0, "X");
+            result.append("X");
             EXPECT_TRUE(source.equals(input));
             EXPECT_TRUE(alias.equals(input));
         }
@@ -130,7 +130,6 @@ TEST(string_extra, offsetGet_negative) {
     ASSERT_STREQ(s.offsetGet(10).toCString(), "");
     ASSERT_STREQ(s.offsetGet(ZEND_LONG_MIN).toCString(), "");
 
-    s.offsetSet(ZEND_LONG_MIN, "X");
     ASSERT_STREQ(s.toCString(), "hello");
 }
 
@@ -143,16 +142,6 @@ TEST(string_extra, offsetGet_variant_key) {
     ASSERT_STREQ(s.offsetGet(k1).toCString(), "d");
     var k_neg(-1);
     ASSERT_STREQ(s.offsetGet(k_neg).toCString(), "d");
-}
-
-// Test offsetSet with negative offset
-TEST(string_extra, offsetSet_negative) {
-    String s("hello");
-    s.offsetSet(-1, "X");
-    ASSERT_STREQ(s.toCString(), "hellX");
-
-    s.offsetSet(-2, "Y");
-    ASSERT_STREQ(s.toCString(), "helYX");
 }
 
 // Test isNumeric edge cases

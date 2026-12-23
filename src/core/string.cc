@@ -128,26 +128,6 @@ Int String::byteAt(Int _offset) const {
     return static_cast<Int>(static_cast<unsigned char>(data()[position]));
 }
 
-void String::offsetSet(Int _offset, const Variant &value) {
-    // __toString() can re-enter and replace the receiver. Like Zend, discard
-    // the write if the string changed, and validate the offset only against
-    // the string actually being written.
-    zval *zv = unwrap_ptr();
-    String wr_str;
-    {
-        String original(zend_string_copy(Z_STR_P(zv)), Ctor::Move);
-        wr_str = value.toString();
-        zv = unwrap_ptr();
-        if (UNEXPECTED(!zval_is_string(zv) || Z_STR_P(zv) != original.str())) {
-            return;
-        }
-    }
-    _offset = offset(_offset);
-    if (_offset != -1 && wr_str.length() > 0) {
-        writeStringByte(zv, _offset, wr_str.str()->val[0]);
-    }
-}
-
 static Array php_do_pcre_match(String &str, const String &regx, Int flags, Int start_offset, bool global) {
     pcre_cache_entry *pce; /* Compiled regular expression */
 

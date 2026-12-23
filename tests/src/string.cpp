@@ -38,22 +38,14 @@ TEST(string, persistent_literal_is_immutable_without_refcount_updates) {
     ASSERT_EQ(GC_REFCOUNT(storage), references);
 }
 
-TEST(string, byte_writes_detach_persistent_literals) {
+TEST(string, byte_reads_preserve_persistent_literals) {
     const String literal(ZEND_STRL("ab\0d"), true);
-    const auto hash = ZSTR_H(literal.str());
-    String direct(literal);
-    Variant indirect(literal);
-    direct.offsetSet(0, "X");
-    indirect.item(1, true) = "Y";
-
-    ASSERT_TRUE(Z_REFCOUNTED_P(direct.const_ptr()));
-    ASSERT_TRUE(Z_REFCOUNTED_P(indirect.const_ptr()));
-    EXPECT_NE(direct.str(), literal.str());
-    EXPECT_NE(Z_STR_P(indirect.const_ptr()), literal.str());
-    EXPECT_TRUE(direct.equals(String("Xb\0d", 4)));
-    EXPECT_TRUE(indirect.toString().equals(String("aY\0d", 4)));
-    EXPECT_TRUE(literal.equals(String("ab\0d", 4)));
-    EXPECT_EQ(ZSTR_H(literal.str()), hash);
+    const auto hash = literal.hashCode();
+    Variant view(literal);
+    EXPECT_TRUE(literal.offsetGet(2).equals(String("\0", 1)));
+    EXPECT_EQ(view.item(-1), "d");
+    EXPECT_EQ(Z_STR_P(view.const_ptr()), literal.str());
+    EXPECT_EQ(literal.hashCode(), hash);
 }
 
 TEST(string, builtin_empty_string_reuses_zend_storage) {
@@ -284,40 +276,19 @@ TEST(string, zval_to_str) {
     ASSERT_STREQ(s.toCString(), "1999");
 }
 
-TEST(string, offsetSet) {
+TEST(string, offsetGet_is_read_only) {
     String s("hello world");
-    s.offsetSet(0, "H");
-    ASSERT_STREQ(s.offsetGet(0).toCString(), "H");
-
-    var sk = "1";
-    s.offsetSet(sk, "E");
-    ASSERT_STREQ(s.offsetGet(1).toCString(), "E");
-    ASSERT_STREQ(s.offsetGet(sk).toCString(), "E");
-
+    ASSERT_STREQ(s.offsetGet(0).toCString(), "h");
+    ASSERT_STREQ(s.offsetGet(Variant("1")).toCString(), "e");
     ASSERT_STREQ(s.offsetGet(999).toCString(), "");
 }
 
 TEST(string, cow) {
     String s("hello");
     auto s2 = s;
-    s.offsetSet(0, "X");
-    ASSERT_STREQ(s.toCString(), "Xello");
+    s.append("!");
+    ASSERT_STREQ(s.toCString(), "hello!");
     ASSERT_STREQ(s2.toCString(), "hello");
-}
-
-TEST(string, update) {
-    Array wordList{"hot", "dog", "dot"};
-    var newWordList = array_flip(wordList);
-
-    String s1("hot");
-    ASSERT_TRUE(newWordList.offsetExists(s1));
-
-    s1.offsetSet(0, "t");
-    ASSERT_FALSE(newWordList.offsetExists(s1));
-
-    String s2("aot");
-    s2.offsetSet(0, "d");
-    ASSERT_TRUE(newWordList.offsetExists(s2));
 }
 
 TEST(string, assign) {

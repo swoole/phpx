@@ -99,7 +99,7 @@ TEST(string_composition, joins_match_native_split_then_join_and_preserve_cow) {
     }
     String source("a/b/c"), separator("/"), identical("/");
     auto joined = fn::explodeJoin(identical, separator, source);
-    joined.offsetSet(0, Variant("Z"));
+    joined.append("Z");
     EXPECT_TRUE(source.equals("a/b/c"));
-    EXPECT_TRUE(joined.equals("Z/b/c"));
+    EXPECT_TRUE(joined.equals("a/b/cZ"));
 }

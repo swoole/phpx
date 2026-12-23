@@ -138,10 +138,10 @@ TEST(std_string, unchanged_first_case_results_preserve_copy_on_write) {
     String upper_input("Already upper");
     auto lower = fn::lcfirst(lower_input);
     auto upper = fn::ucfirst(upper_input);
-    lower.item(0, true) = "#";
-    upper.item(0, true) = "#";
-    EXPECT_EQ(lower.toStdString(), "#lready lower");
-    EXPECT_EQ(upper.toStdString(), "#lready upper");
+    lower.append("#");
+    upper.append("#");
+    EXPECT_EQ(lower.toStdString(), "already lower#");
+    EXPECT_EQ(upper.toStdString(), "Already upper#");
     EXPECT_EQ(lower_input.toStdString(), "already lower");
     EXPECT_EQ(upper_input.toStdString(), "Already upper");
 }

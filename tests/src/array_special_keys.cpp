@@ -240,9 +240,9 @@ TEST(array_special_keys, item_float_array_keys_keep_integer_buckets_and_copy_on_
     }
     Variant text("abc");
     EXPECT_EQ(text.item(Variant(1.5)), "b");
-    text.item(Variant(1.5), true) = "X";
-    text.item(Variant(false), true) = "Q";
-    EXPECT_EQ(text, "QXc");
+    try_call([&]() { text.item(Variant(1.5), true); }, "strings are immutable");
+    try_call([&]() { text.item(Variant(false), true); }, "strings are immutable");
+    EXPECT_EQ(text, "abc");
 }
 
 TEST(array_special_keys, offset_exists_preserves_float_keys_for_array_access) {

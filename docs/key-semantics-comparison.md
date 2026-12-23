@@ -63,7 +63,8 @@ C++ 原生 bool/double 实参可能直接匹配整数重载，与显式 `Variant
 
 ## 字符串接收者
 
-字符串下标访问的是字符位置，与数组键和 ArrayAccess 参数不同。下表对比 PHP 与当前 `Variant::item()` 的字符下标路径；不推广为所有 SDK 的存在性检查规则。
+PHPX 只允许按下标读取字符串字节。当 `Variant` 保存字符串时，调用 `offsetSet()`、
+`item(key, true)` 或 `itemRef()` 会抛出 `Error`。下表仅说明 `Variant::item(key, false)` 的读取行为。
 
 | key | PHP 字符读取 | PHPX 当前 item 字符路径 |
 |---|---|---|
@@ -71,7 +72,7 @@ C++ 原生 bool/double 实参可能直接匹配整数重载，与显式 `Variant
 | float、bool、null | 转为整数位置，发出 `E_WARNING` | 转为整数位置，不模拟该转换警告 |
 | 字符串 `"1.0"`、`"1.5"`、`"foo"` | 抛出 `TypeError` | 仍沿用更宽松的 `toInt()`，例如 `"foo"` 转为 0 |
 
-以上代表值已在 PHP 8.4/8.5 实测；参见 [PHP 字符串字符访问](https://www.php.net/manual/en/language.types.string.php#language.types.string.substr)。本次仅修正对象键分派，保留既有字符串处理，没有引入完整的校验及诊断兼容层。
+以上代表值已在 PHP 8.4/8.5 实测；参见 [PHP 字符串字符访问](https://www.php.net/manual/en/language.types.string.php#language.types.string.substr)。
 
 ## null 追加与可写槽位
 

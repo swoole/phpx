@@ -49,20 +49,12 @@ TEST(value_assignment, raw_copy_and_value_assignment_keep_distinct_reference_con
     ASSERT_EQ(owner.toInt(), 8);
 }
 
-TEST(value_assignment, indirect_slots_and_string_offsets_keep_writable_views) {
+TEST(value_assignment, indirect_slots_keep_writable_views) {
     Array values{1, 2};
     Variant slot = values.item(0);
     Variant replacement("changed");
     slot.copyFrom(replacement.direct_ptr());
     ASSERT_EQ(values.get(0).toStdString(), "changed");
-    Variant text("ab");
-    Variant byte = text.item(0, true);
-    Variant character("Z");
-    byte.copyFrom(character.direct_ptr());
-    ASSERT_EQ(text.toStdString(), "Zb");
-    Variant invalid("too long");
-    try_call([&]() { byte.copyFrom(invalid.direct_ptr()); }, "single-byte string");
-    ASSERT_EQ(text.toStdString(), "Zb");
 }
 
 TEST(value_assignment, typed_reference_destination_still_validates) {
@@ -136,16 +128,6 @@ TEST(foreach_assignment, combined_snapshot_survives_source_replacement) {
     ASSERT_EQ(key.toInt(), 2);
     ASSERT_EQ(value.toStdString(), "third");
     ASSERT_FALSE(iterator.nextValue(value));
-}
-
-TEST(foreach_assignment, string_offset_destination_uses_specialized_assignment) {
-    Variant text("ab");
-    Variant target = text.item(0, true);
-    Array values{String("Z")};
-    ForeachIterator iterator(values);
-    ASSERT_TRUE(iterator.nextValue(target));
-    ASSERT_EQ(text.toStdString(), "Zb");
-    ASSERT_FALSE(iterator.nextValue(target));
 }
 
 TEST(foreach_assignment, key_assignment_precedes_reference_value_capture) {

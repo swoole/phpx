@@ -45,7 +45,9 @@ String normalized = name.lower().trim();
 `data()` 返回的字符指针只在该 Zend string 存活且未被替换时有效。
 `toStdString()` 创建独立的 `std::string`，适合跨 PHPX 值修改保存。
 
-字符串写操作遵循 PHP 的 copy-on-write；不要直接修改 `data()`。
+字符串下标只读。`offsetGet()` 可以读取单个字节。需要修改内容时，请生成新字符串并重新赋值。
+不要直接修改 `data()` 指向的内存。TypePHP 程序可使用 `std::buffer()` 批量编辑字节，
+再用 `toString()` 得到不可变的字符串快照。
 
 ## Array
 

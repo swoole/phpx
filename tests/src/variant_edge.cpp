@@ -98,13 +98,11 @@ TEST(variant_edge, append_string) {
     ASSERT_STREQ(s.toCString(), "hello world123 php");
 }
 
-TEST(variant_edge, writable_string_item_normalizes_negative_offset) {
+TEST(variant_edge, negative_string_offsets_are_read_only) {
     var value("abc");
-    value.item(-1, true) = "Z";
-    ASSERT_STREQ(value.toCString(), "abZ");
-
-    try_call([&value]() { value.item(-4, true) = "X"; }, "String offset `-4` out of range");
-    ASSERT_STREQ(value.toCString(), "abZ");
+    ASSERT_EQ(value.item(-1), "c");
+    try_call([&value]() { value.item(-1, true); }, "strings are immutable");
+    ASSERT_STREQ(value.toCString(), "abc");
 }
 
 // Test append on object via Variant (ArrayObject has offsetSet)
@@ -212,8 +210,8 @@ TEST(variant_edge, equals_self) {
 TEST(variant_edge, offsetSet_string_variant_key) {
     var s("hello");
     var key(2);
-    s.offsetSet(key, "X");
-    ASSERT_STREQ(s.toCString(), "heXlo");
+    try_call([&]() { s.offsetSet(key, "X"); }, "strings are immutable");
+    ASSERT_STREQ(s.toCString(), "hello");
 }
 
 // Test offsetExists on string (integer offset)

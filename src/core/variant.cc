@@ -81,25 +81,17 @@ void Variant::copyFrom(const zval *src) {
     if (detail::tryAssignPlainValue(ptr(), src)) {
         return;
     }
-    if (UNEXPECTED(isByteOfStr())) {
-        if (!zval_is_string(src) || Z_STRLEN_P(src) != 1) {
-            throwError("Can only be assigned a single-byte string to a string offset");
-        } else {
-            setByteOfStr(Z_STRVAL_P(src)[0]);
-        }
-    } else {
-        if (UNEXPECTED(isReference() && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(ptr())))) {
-            assignTypedReference(Z_REF_P(ptr()), src);
-            return;
-        }
-        auto zv = unwrap_ptr();
-        zval tmp = *zv;
-        zval_copy(zv, src);
-        if (Z_REFCOUNTED(tmp)) {
-            zval_ptr_dtor(&tmp);
-        }
-        throwErrorIfOccurred();
+    if (UNEXPECTED(isReference() && ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(ptr())))) {
+        assignTypedReference(Z_REF_P(ptr()), src);
+        return;
     }
+    auto zv = unwrap_ptr();
+    zval tmp = *zv;
+    zval_copy(zv, src);
+    if (Z_REFCOUNTED(tmp)) {
+        zval_ptr_dtor(&tmp);
+    }
+    throwErrorIfOccurred();
 }
 
 void Variant::copyRef(Variant *v) {
@@ -436,6 +428,8 @@ bool Variant::offsetExists(const Variant &key) const {
     }
 }
 
+static constexpr const char *immutable_string_error = "Cannot modify string offsets: strings are immutable";
+
 void Variant::offsetSet(zend_long offset, const Variant &value) {
     auto zvar = unwrap_ptr();
 
@@ -453,8 +447,7 @@ void Variant::offsetSet(zend_long offset, const Variant &value) {
         Object tmp(zvar);
         tmp.offsetSet(offset, NO_CONST_V(value));
     } else if (zval_is_string(zvar)) {
-        String tmp(zvar, Ctor::Indirect);
-        tmp.offsetSet(offset, value);
+        throwError(immutable_string_error);
     } else {
         throwError("Cannot use a scalar value as an array");
     }
@@ -482,11 +475,7 @@ void Variant::offsetSet(const Variant &key, const Variant &value) {
         Object tmp(zvar);
         tmp.offsetSet(key, value);
     } else if (zval_is_string(zvar)) {
-        if (key.isNull()) {
-            throwError("[] operator not supported for strings");
-        }
-        String tmp(zvar, Ctor::Indirect);
-        tmp.offsetSet(key.toInt(), value);
+        throwError(immutable_string_error);
     } else {
         throwError("Cannot use a scalar value as an array");
     }
@@ -1470,19 +1459,10 @@ Variant Variant::item(zend_long offset, bool update) {
         }
     } else if (zval_is_string(zvar)) {
         if (update) {
-            const Int normalized_offset = String::normalizeOffset(offset, Z_STRLEN_P(zvar));
-            if (normalized_offset < 0 || normalized_offset >= UINT_MAX) {
-                throwError("String offset `" ZEND_LONG_FMT "` out of range", offset);
-                return {};
-            }
-            // Z_FE_POS is uint32_t. Store only the checked, non-negative
-            // physical position; casting a PHP negative offset directly here
-            // would turn -1 into a far out-of-bounds write in setByteOfStr().
-            return Variant{zvar, normalized_offset, Ctor::Indirect};
-        } else {
-            String tmp(zvar, Ctor::Indirect);
-            return tmp.offsetGet(offset);
+            throwError(immutable_string_error);
+            return {};
         }
+        return String(zvar, Ctor::Indirect).offsetGet(offset);
     } else {
         if (update) {
             if (!initializeArrayForWrite(*this)) {
@@ -1506,6 +1486,10 @@ Variant Variant::item(const Variant &key, bool update) {
     zval rv;
     ZVAL_UNDEF(&rv);
 
+    if (update && UNEXPECTED(zval_is_string(zvar))) {
+        throwError(immutable_string_error);
+        return {};
+    }
     if (key.isInt() || zval_is_string(zvar)) {
         return item(key.toInt(), update);
     }
