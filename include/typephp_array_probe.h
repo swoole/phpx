@@ -49,19 +49,73 @@ inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback) {
     return sum;
 }
 
-// Validate before invoking the predicate, so a fallback never replays it.
-template <typename Predicate, typename Fallback>
-inline Int countFilteredIntegers(const Array &source, Predicate predicate, Fallback fallback) {
+// Strict integer comparisons cannot invoke user code. Allocate the result
+// on the first match and preserve the original numeric and string keys.
+inline Array keysForIntegerValue(const Array &source, Int needle) {
     if (UNEXPECTED(!source.isArray())) {
-        return fallback();
+        return fn::array_keys_filter(source, needle, true);
+    }
+    zend_array *result = nullptr;
+    zend_ulong index;
+    zend_string *key;
+    zval *entry;
+    ZEND_HASH_FOREACH_KEY_VAL(source.array(), index, key, entry) {
+        ZVAL_DEREF(entry);
+        if (Z_TYPE_P(entry) != IS_LONG || Z_LVAL_P(entry) != needle) {
+            continue;
+        }
+        if (!result) {
+            result = zend_new_array(0);
+        }
+        zval value;
+        if (key) {
+            ZVAL_STR_COPY(&value, key);
+        } else {
+            ZVAL_LONG(&value, static_cast<Int>(index));
+        }
+        zend_hash_next_index_insert_new(result, &value);
+    } ZEND_HASH_FOREACH_END();
+    return result ? Array::adoptArray(result) : Array::emptyValue();
+}
+
+// Validate the entire input before calling user code. Falling back after
+// a partial traversal could replay diagnostics or observe changed references.
+inline zend_array *integerCallbackInput(const Array &source) {
+    if (UNEXPECTED(!source.isArray())) {
+        return nullptr;
     }
     auto *table = source.array();
     zval *entry;
     ZEND_HASH_FOREACH_VAL(table, entry) {
         if (UNEXPECTED(Z_TYPE_P(entry) != IS_LONG)) {
-            return fallback();
+            return nullptr;
         }
     } ZEND_HASH_FOREACH_END();
+    return table;
+}
+
+template <typename Reducer, typename Fallback>
+inline Variant reduceIntegers(const Array &source, Int initial, Reducer reducer, Fallback fallback) {
+    auto *table = integerCallbackInput(source);
+    if (UNEXPECTED(!table)) {
+        return fallback();
+    }
+    Array snapshot(source.unwrap_ptr());
+    Variant carry(initial);
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(table, entry) {
+        carry = reducer(std::move(carry), Variant(Z_LVAL_P(entry)));
+    } ZEND_HASH_FOREACH_END();
+    return carry;
+}
+
+template <typename Predicate, typename Fallback>
+inline Int countFilteredIntegers(const Array &source, Predicate predicate, Fallback fallback) {
+    auto *table = integerCallbackInput(source);
+    if (UNEXPECTED(!table)) {
+        return fallback();
+    }
+    zval *entry;
     // Numeric conversion diagnostics can re-enter PHP and replace source.
     Array snapshot(source.unwrap_ptr());
     Int count = 0;

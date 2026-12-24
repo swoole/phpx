@@ -2717,14 +2717,21 @@ static inline php::Int typephp_count_field(Count count, Args &&...args) {
     }, std::forward<Args>(args)...);
 }
 
+// The compiler has already resolved the literal property name "value".
+// Resolve the member string and property cache only for a regular read.
+template <typename Fallback>
+static zend_always_inline php::Int typephp_enum_value_strlen_or(const php::Variant &receiver, Fallback fallback) {
+    const auto *object = receiver.const_ptr();
+    if (Z_TYPE_P(object) == IS_OBJECT && (Z_OBJCE_P(object)->ce_flags & ZEND_ACC_ENUM)
+        && Z_OBJCE_P(object)->enum_backing_type == IS_STRING) {
+        return static_cast<php::Int>(Z_STRLEN_P(zend_enum_fetch_case_value(Z_OBJ_P(object))));
+    }
+    return fallback();
+}
+
 static zend_always_inline php::Int typephp_property_strlen(TypePhpBuiltinResolver resolve, const php::Variant &receiver,
                                                           const php::String &name, zend_class_entry *scope,
                                                           php::PropertyCacheSlot &cache) {
-    const auto *object = receiver.const_ptr();
-    if (Z_TYPE_P(object) == IS_OBJECT && (Z_OBJCE_P(object)->ce_flags & ZEND_ACC_ENUM)
-        && Z_OBJCE_P(object)->enum_backing_type == IS_STRING && zend_string_equals_literal(name.str(), "value")) {
-        return static_cast<php::Int>(Z_STRLEN_P(zend_enum_fetch_case_value(Z_OBJ_P(object))));
-    }
     return typephp_detail::probeProperty<BP_VAR_R>(receiver, name, scope, cache, [resolve](const zval *value) -> php::Int {
         if (Z_TYPE_P(value) == IS_STRING) {
             return static_cast<php::Int>(Z_STRLEN_P(value));
@@ -2977,11 +2984,11 @@ static inline bool typephp_isset_magic_property_direct(const php::Variant &recei
 }
 
 /** Guarded direct counterpart for a statically proven TypePHP __set(). */
-template <typename Setter>
+template <typename Value, typename Setter>
 static inline void typephp_write_magic_property_direct(
     const php::Variant &object,
     const php::String &member,
-    const php::Variant &value,
+    const Value &value,
     zend_class_entry *scope,
     zend_class_entry *expected_class,
     php::PropertyCacheSlot &cache,
@@ -2991,12 +2998,18 @@ static inline void typephp_write_magic_property_direct(
         const zend_object_handlers *standard_handlers = zend_get_std_object_handlers();
         if (EXPECTED(zobj->ce == expected_class)
             && EXPECTED(zobj->handlers->write_property == standard_handlers->write_property)
+            && EXPECTED(expected_class->__set && !(expected_class->__set->common.fn_flags & ZEND_ACC_DEPRECATED))
             && EXPECTED(!zend_lazy_object_must_init(zobj))
             && EXPECTED(zend_hash_find(&zobj->ce->properties_info, member.str()) == nullptr)
             && EXPECTED(zobj->properties == nullptr || zend_hash_find(zobj->properties, member.str()) == nullptr)) {
             php::MagicPropertyGuard guard{zobj, member.str(), ZEND_GUARD_PROPERTY_SET};
             if (EXPECTED(guard.enter())) {
-                setter();
+                if constexpr (std::is_invocable_v<Setter>) {
+                    setter();
+                } else {
+                    php::Object owner(zobj);
+                    setter(owner, member, value);
+                }
                 return;
             }
         }
