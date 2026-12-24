@@ -481,21 +481,132 @@ static inline php::Array typephp_array_reverse(Resolve resolve, const php::Varia
     return php::callArray(resolve(), php::VarList{input});
 }
 
+namespace typephp_detail {
+struct SliceRange {
+    uint32_t start;
+    uint32_t length;
+};
+
+template <typename... Length>
+static inline SliceRange sliceRange(php::Int size, php::Int offset, Length... limit) {
+    // Clamp before adding, including PHP_INT_MIN and PHP_INT_MAX.
+    const auto start = offset < 0 ? std::max<php::Int>(0, size + offset) : std::min(offset, size);
+    const auto remaining = size - start;
+    php::Int length = remaining;
+    if constexpr (sizeof...(Length) == 1) {
+        length = php::Int{limit...};
+        length = length < 0 ? std::max<php::Int>(0, remaining + length) : std::min(length, remaining);
+    }
+    return {static_cast<uint32_t>(start), static_cast<uint32_t>(length)};
+}
+
+// Never coerce or dereference elements during the probe. A failed operation
+// has no visible effects, so Zend can replay it with its original diagnostics.
+template <bool Product>
+static inline bool reduceIntegers(zend_array *table, SliceRange range, php::Int &total) {
+    for (uint32_t i = range.start; i < range.start + range.length; ++i) {
+        auto *value = &table->arPacked[i];
+        if (Z_TYPE_P(value) != IS_LONG ||
+            (Product ? php::detail::intMulOverflow(total, Z_LVAL_P(value), &total)
+                     : php::detail::intAddOverflow(total, Z_LVAL_P(value), &total))) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace typephp_detail
+
 template <typename Resolve, typename... Length>
 static inline php::Array typephp_array_slice(Resolve resolve, const php::Variant &input, php::Int offset, Length... limit) {
     if (auto *table = typephp_detail::denseList(input)) {
-        const php::Int size = zend_hash_num_elements(table);
-        // Clamp before adding, including PHP_INT_MIN and PHP_INT_MAX.
-        const auto start = offset < 0 ? std::max<php::Int>(0, size + offset) : std::min(offset, size);
-        const auto remaining = size - start;
-        php::Int length = remaining;
-        if constexpr (sizeof...(Length) == 1) {
-            length = php::Int{limit...};
-            length = length < 0 ? std::max<php::Int>(0, remaining + length) : std::min(length, remaining);
-        }
-        return typephp_detail::copyPackedRange<false>(table, static_cast<uint32_t>(start), static_cast<uint32_t>(length));
+        auto range = typephp_detail::sliceRange(zend_hash_num_elements(table), offset, limit...);
+        return typephp_detail::copyPackedRange<false>(table, range.start, range.length);
     }
     return php::callArray(resolve(), php::VarList{input, offset, limit...});
+}
+
+template <bool Product, typename Resolve>
+static inline php::Variant typephp_array_reduce_int(Resolve resolve, const php::Array &input) {
+    if (auto *table = typephp_detail::denseList(input)) {
+        php::Int total = Product ? 1 : 0;
+        if (typephp_detail::reduceIntegers<Product>(table, {0, zend_hash_num_elements(table)}, total)) {
+            return total;
+        }
+    }
+    return php::call(resolve(), php::VarList{input});
+}
+
+template <typename Sum, typename Slice, typename... Length>
+static inline php::Variant typephp_sum_slice(Sum sum, Slice slice, const php::Array &input,
+                                             php::Int offset, Length... limit) {
+    if (auto *table = typephp_detail::denseList(input)) {
+        auto range = typephp_detail::sliceRange(zend_hash_num_elements(table), offset, limit...);
+        php::Int total = 0;
+        if (typephp_detail::reduceIntegers<false>(table, range, total)) {
+            return total;
+        }
+    }
+    return php::call(sum(), php::VarList{php::callArray(slice(), php::VarList{input, offset, limit...})});
+}
+
+template <typename Sum, typename Pad>
+static inline php::Variant typephp_sum_pad(Sum sum, Pad pad, const php::Array &input, php::Int size, php::Int value) {
+    auto *table = typephp_detail::denseList(input);
+    if (table && size >= -static_cast<php::Int>(HT_MAX_SIZE) && size <= static_cast<php::Int>(HT_MAX_SIZE)) {
+        const auto count = zend_hash_num_elements(table);
+        const auto extra = std::max<php::Int>(0, ZEND_ABS(size) - count);
+        php::Int padding;
+        if (!php::detail::intMulOverflow(extra, value, &padding)) {
+            // A left pad must participate before the first input element.
+            php::Int total = size < 0 ? padding : 0;
+            if (typephp_detail::reduceIntegers<false>(table, {0, count}, total)
+                && (size < 0 || !php::detail::intAddOverflow(total, padding, &total))) {
+                return total;
+            }
+        }
+    }
+    return php::call(sum(), php::VarList{php::callArray(pad(), php::VarList{input, size, value})});
+}
+
+// A collision only disables the shortcut. Equal keys, including canonical
+// decimal strings and integer keys, always select the same bit.
+namespace typephp_detail {
+static inline bool distinctKeys(zend_array *keys) {
+    if (zend_hash_num_elements(keys) > 64) {
+        return false;
+    }
+    uint64_t seen = 0;
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(keys, entry) {
+        zend_ulong hash;
+        if (Z_TYPE_P(entry) == IS_LONG) {
+            hash = static_cast<zend_ulong>(Z_LVAL_P(entry));
+        } else if (Z_TYPE_P(entry) == IS_STRING) {
+            if (!ZEND_HANDLE_NUMERIC(Z_STR_P(entry), hash)) {
+                hash = zend_string_hash_val(Z_STR_P(entry));
+            }
+        } else {
+            return false;
+        }
+        const auto bit = uint64_t{1} << (hash & 63);
+        if (seen & bit) {
+            return false;
+        }
+        seen |= bit;
+    } ZEND_HASH_FOREACH_END();
+    return true;
+}
+
+} // namespace typephp_detail
+
+template <typename Sum, typename Fill>
+static inline php::Variant typephp_sum_fill_keys(Sum sum, Fill fill, const php::Array &keys, php::Int value) {
+    php::Int total;
+    if (keys.isArray() && typephp_detail::distinctKeys(keys.array())
+        && !php::detail::intMulOverflow(zend_hash_num_elements(keys.array()), value, &total)) {
+        return total;
+    }
+    return php::call(sum(), php::VarList{php::callArray(fill(), php::VarList{keys, value})});
 }
 
 // A null bucket value still counts. Let Zend handle conversions and

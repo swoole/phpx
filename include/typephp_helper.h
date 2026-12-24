@@ -1471,6 +1471,18 @@ struct TypePhpTraitCountCache {
     }
 };
 
+// A class-name lookup only checks declared properties. Object operands
+// additionally require has_property and stay on the normal Zend path.
+static inline bool typephp_class_property_exists(TypePhpBuiltinResolver resolve, const php::String &name,
+                                                 const php::String &property, TypePhpClassNameCache &cache) {
+    auto *ce = cache.lookupLoaded(name.str());
+    if (UNEXPECTED(!ce || !(ce->ce_flags & ZEND_ACC_LINKED) || EG(exception) || zend_execute_internal)) {
+        return php::call(resolve(), php::VarList{name, property}).toBool();
+    }
+    auto *info = static_cast<zend_property_info *>(zend_hash_find_ptr(&ce->properties_info, property.str()));
+    return info && (!(info->flags & ZEND_ACC_PRIVATE) || info->ce == ce);
+}
+
 static inline bool typephp_class_method_exists(TypePhpBuiltinResolver resolve, const php::String &name,
                                                const php::String &method, TypePhpClassNameCache &cache) {
     auto *ce = cache.lookupLoaded(name.str());

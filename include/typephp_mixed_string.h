@@ -325,6 +325,71 @@ static inline php::Variant typephp_mixed_explode_item(TypePhpBuiltinResolver res
     return php::copyValue(tokens.item(index, false));
 }
 
+// strlen((string) array_key_first/last(...)) does not need to materialize
+// a string key. Zend's external cursor skips holes without moving the array.
+template <bool Last>
+static inline php::Int typephp_array_key_length(const php::Array &array) {
+    auto *table = array.array();
+    HashPosition pos;
+    if constexpr (Last) {
+        zend_hash_internal_pointer_end_ex(table, &pos);
+    } else {
+        zend_hash_internal_pointer_reset_ex(table, &pos);
+    }
+    zend_string *key;
+    zend_ulong index;
+    switch (zend_hash_get_current_key_ex(table, &key, &index, &pos)) {
+    case HASH_KEY_IS_STRING:
+        return ZSTR_LEN(key);
+    case HASH_KEY_IS_LONG:
+        return php::toString(static_cast<php::Int>(index)).length();
+    default:
+        return 0;
+    }
+}
+
+// Only borrow actual strings. Conversion of any other value can produce a
+// warning, throw or mutate the original array, so let implode handle it once.
+static inline php::Int typephp_implode_length(const php::String &glue, const php::Array &pieces) {
+    size_t length = 0;
+    size_t separator = 0;
+    zval *value;
+    ZEND_HASH_FOREACH_VAL(pieces.array(), value) {
+        if (UNEXPECTED(Z_TYPE_P(value) != IS_STRING || separator > ZSTR_MAX_LEN - length
+                       || Z_STRLEN_P(value) > ZSTR_MAX_LEN - length - separator)) {
+            return php::fn::implode(glue, pieces).length();
+        }
+        length += separator + Z_STRLEN_P(value);
+        separator = glue.length();
+    } ZEND_HASH_FOREACH_END();
+    return static_cast<php::Int>(length);
+}
+
+// str_replace with scalar strings uses non-overlapping binary matches.
+static inline php::Int typephp_replace_length(const php::String &search, const php::String &replacement,
+                                              const php::String &subject) {
+    const size_t from = search.length(), to = replacement.length();
+    size_t length = subject.length();
+    if (from == 0 || from == to || from > length) {
+        return static_cast<php::Int>(length);
+    }
+    const char *cursor = subject.data();
+    const char *end = cursor + length;
+    while (static_cast<size_t>(end - cursor) >= from) {
+        auto *match = php_memnstr(cursor, search.data(), from, end);
+        if (!match) {
+            break;
+        }
+        length -= from;
+        if (UNEXPECTED(to > ZSTR_MAX_LEN - length)) {
+            zend_error_noreturn(E_ERROR, "String size overflow");
+        }
+        length += to;
+        cursor = match + from;
+    }
+    return static_cast<php::Int>(length);
+}
+
 // The glue is a literal. Capture the array by value so element conversions
 // can reassign the source without invalidating php_implode's iterator.
 static inline php::String typephp_mixed_implode(TypePhpBuiltinResolver resolve, const php::String &glue,
