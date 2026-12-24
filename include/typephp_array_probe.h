@@ -738,6 +738,16 @@ static zend_always_inline bool typephp_unpack_scalars(const php::Variant &base, 
         && typephp_detail::unpackList<true>(array, targets...);
 }
 
+template <typename... Targets>
+static zend_always_inline bool typephp_try_unpack_next(php::ArraySnapshotIterator &iterator,
+                                                        const php::Variant &previous, Targets &&...targets) {
+    // Replacing a previous slow-path row can invoke a destructor. In that
+    // case the ordinary cursor must assign the new row before destructuring.
+    return Z_TYPE_P(previous.const_ptr()) <= IS_DOUBLE && iterator.tryConsumeArray([&](const zval *row) {
+        return typephp_detail::unpackList<false>(row, targets...) && typephp_detail::unpackList<true>(row, targets...);
+    });
+}
+
 struct TypePhpKeyedTarget {
     zend_string *key;
     php::Variant &target;

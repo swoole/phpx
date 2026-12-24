@@ -3358,6 +3358,25 @@ class ArraySnapshotIterator {
     ArraySnapshotIterator(const ArraySnapshotIterator &) = delete;
     ArraySnapshotIterator &operator=(const ArraySnapshotIterator &) = delete;
     bool next();
+    // A read-only probe may consume a pinned row without taking another
+    // reference. It must not call PHP or keep the bucket beyond this call.
+    template <typename Probe>
+    bool tryConsumeArray(Probe probe) {
+        if (UNEXPECTED(fallback_ || EG(exception))) {
+            return false;
+        }
+        auto *table = Z_ARRVAL_P(array_.ptr());
+        if (position_ >= table->nNumUsed) {
+            return false;
+        }
+        auto *slot = HT_IS_PACKED(table) ? &table->arPacked[position_] : &table->arData[position_].val;
+        if (Z_TYPE_P(slot) != IS_ARRAY || !probe(slot)) {
+            return false;
+        }
+        current_position_ = position_++;
+        value_ = slot;
+        return true;
+    }
     bool nextValue(Variant &value);
     bool nextPackedValue(Variant &target) {
         if (UNEXPECTED(fallback_ != nullptr)) {
