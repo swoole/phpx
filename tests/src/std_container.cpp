@@ -458,6 +458,17 @@ TEST(std_container_init, maps_preserve_keys_and_check_mixed_input) {
     try_call([]() { makeStdContainer<SortedMap, Int>(46, Array{}); }, "int keys");
 }
 
+TEST(std_container_init, narrowed_keys_overwrite_after_conversion) {
+    using Map = StdMap<uint8_t, uint16_t>;
+    Array input;
+    input.set(1, 7);
+    input.set(257, 65539);
+    Var result = makeStdContainer<Map, Int>(50, input);
+    auto &map = toStdContainer<Map>(result, 50);
+    ASSERT_EQ(map.size(), 1u);
+    EXPECT_EQ(map.offsetGet(1), 3);
+}
+
 TEST(std_container_init, bool_vector_preserves_values_when_copied) {
     using Flags = StdVector<Bool>;
     Array input{true, false};

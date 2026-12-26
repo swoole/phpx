@@ -144,11 +144,13 @@ inline void fillStdMap(Container &out, zend_array *values, zend_class_entry *ce)
     if constexpr (!ordered) {
         out.reserve(zend_hash_num_elements(values));
     }
-    // Construction starts with a fresh table. PHP arrays already enforce
-    // unique keys and the key type check below forbids conversions.
+    // Only unchanged PHP keys are known to be unique. Fixed-width key
+    // conversion can merge distinct indices, so later values must overwrite.
     const auto insert = [&](auto key, auto &&item) {
-        if constexpr (ordered || !PHPX_USE_SWISS_MAP) {
-            out.offsetSet(typename Container::key_type(key), std::move(item));
+        using Key = typename Container::key_type;
+        if constexpr (is_std_ordered_map<Container>::value || !PHPX_USE_SWISS_MAP ||
+                      (!std::is_same_v<Key, Int> && !std::is_same_v<Key, Str>)) {
+            out.offsetSet(Key(key), std::move(item));
         } else {
             out.data_.emplaceUnique(key, std::move(item));
         }
