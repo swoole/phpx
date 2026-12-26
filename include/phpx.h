@@ -40,6 +40,7 @@ extern "C" {
 #include "zend_exceptions.h"
 
 #include <ext/standard/php_standard.h>
+#include <ext/spl/spl_exceptions.h>
 }
 
 #include "phpx_types.h"
@@ -749,6 +750,25 @@ class StdVector : public StdContainerIterationState {
     }
     void offsetUnset(Int index) {
         data_[safeIndex(index, data_.size())] = T{};
+    }
+    T pop() {
+        assertStructureMutable();
+        if (UNEXPECTED(data_.empty())) {
+            throwExceptionEx(spl_ce_UnderflowException, 0, "Cannot pop an empty std::vector");
+        }
+        // Materialize T before mutation, including the vector<bool> proxy.
+        T value = std::move(data_.back());
+        data_.pop_back();
+        return value;
+    }
+    T remove(Int index) {
+        assertStructureMutable();
+        if (UNEXPECTED(index < 0 || static_cast<std::size_t>(index) >= data_.size())) {
+            throwExceptionEx(spl_ce_OutOfBoundsException, 0, "std::vector index out of bounds: " ZEND_LONG_FMT, index);
+        }
+        T value = std::move(data_[index]);
+        data_.erase(data_.begin() + index);
+        return value;
     }
     void clear() {
         clearContents<T>(data_);

@@ -26,6 +26,63 @@ static inline T &toStdContainer(Var &var, uint32_t type_id) {
 // type through the reader so a container of Box or stream never accepts any.
 struct StdStreamValue {};
 
+template <typename Container, typename Key>
+inline bool stdKeyExists(const Container &items, const Key &key) {
+    if constexpr (is_std_array<Container>::value || is_std_vector<Container>::value) {
+        return key >= 0 && static_cast<size_t>(key) < items.size();
+    } else {
+        return items.findValue(key) != nullptr;
+    }
+}
+
+// Return a value, never a reference into a temporary container or fallback.
+template <typename T, typename Container, typename Key>
+inline T stdGetOrDefault(const Container &items, const Key &key, const T &fallback) {
+    if constexpr (is_std_array<Container>::value || is_std_vector<Container>::value) {
+        return stdKeyExists(items, key) ? items.offsetGet(key) : fallback;
+    } else {
+        const auto *value = items.findValue(key);
+        return value ? *value : fallback;
+    }
+}
+
+template <typename Key>
+inline Var typedArrayGetOrDefault(const Array &items, const Key &key, const Var &fallback) {
+    return items.exists(key) ? items.get(key) : fallback;
+}
+
+namespace detail {
+template <typename T>
+inline bool sameStdElement(const T &a, const T &b) {
+    if constexpr (is_std_array<T>::value) {
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!sameStdElement(a[i], b[i])) {
+                return false;
+            }
+        }
+        return true;
+    } else if constexpr (std::is_base_of_v<Variant, T>) {
+        return a.same(b);
+    } else {
+        return a == b;
+    }
+}
+}  // namespace detail
+
+template <typename T, typename Container>
+inline bool stdContains(const Container &items, const T &needle) {
+    for (const auto &entry : items) {
+        if constexpr (is_std_array<Container>::value || is_std_vector<Container>::value) {
+            if (detail::sameStdElement<T>(entry, needle)) {
+                return true;
+            }
+        } else if (detail::sameStdElement<T>(entry.second, needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace detail {
 
 template <typename Element>
