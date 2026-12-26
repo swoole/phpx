@@ -51,6 +51,7 @@ extern "C" {
 #endif
 
 #include <string>
+#include <iterator>
 #include <vector>
 #include <functional>
 #include <map>
@@ -751,6 +752,33 @@ class StdVector : public StdContainerIterationState {
     void offsetUnset(Int index) {
         data_[safeIndex(index, data_.size())] = T{};
     }
+    std::size_t capacity() const noexcept {
+        return data_.capacity();
+    }
+    void insert(Int index, T value) {
+        assertStructureMutable();
+        if (UNEXPECTED(index < 0 || static_cast<std::size_t>(index) > data_.size())) {
+            throwExceptionEx(spl_ce_OutOfBoundsException, 0, "std::vector index out of bounds: " ZEND_LONG_FMT, index);
+        }
+        data_.insert(data_.begin() + index, std::move(value));
+    }
+    void resize(Int count) {
+        assertStructureMutable();
+        if (UNEXPECTED(count < 0 || static_cast<uint64_t>(count) > data_.max_size())) {
+            throwExceptionEx(zend_ce_value_error, 0, "Invalid std::vector size");
+        }
+        const auto size = static_cast<std::size_t>(count);
+        if constexpr (!std::is_trivially_destructible_v<T> && !std::is_same_v<T, String>) {
+            if (size < data_.size()) {
+                // Publish the new size before running any reentrant Zend destructors.
+                std::vector<T> retired(std::make_move_iterator(data_.begin() + size),
+                                       std::make_move_iterator(data_.end()));
+                data_.resize(size);
+                return;
+            }
+        }
+        data_.resize(size);
+    }
     T pop() {
         assertStructureMutable();
         if (UNEXPECTED(data_.empty())) {
@@ -786,6 +814,7 @@ class StdVector : public StdContainerIterationState {
         return offsetGet(index);
     }
     void fill(const T &value) {
+        auto guard = iterationGuard();
         std::fill(data_.begin(), data_.end(), value);
     }
     auto begin() noexcept {
@@ -896,11 +925,19 @@ class StdOrderedMap : public StdContainerIterationState {
         assertStructureMutable();
         return data_.emplace(key, std::forward<Factory>(factory)()).first->second;
     }
+    bool insert(const K &key, T value) {
+        assertStructureMutable();
+        return data_.try_emplace(key, std::move(value)).second;
+    }
+    bool remove(const K &key) {
+        assertStructureMutable();
+        // Unlink the node before releasing a value with a Zend destructor.
+        auto retired = data_.extract(key);
+        return !retired.empty();
+    }
     void offsetUnset(const K &key) {
-        auto iterator = data_.find(key);
-        if (iterator != data_.end()) {
-            assertStructureMutable();
-            data_.erase(iterator);
+        if (!isIterating() || data_.find(key) != data_.end()) {
+            remove(key);
         }
     }
     void clear() {
@@ -1051,17 +1088,24 @@ class StdMap : public StdContainerIterationState {
         checkWrite(snapshot);
         return data_.try_emplace(snapshot, std::move(initial)).first->second;
     }
-    void offsetUnset(const K &key) {
-        if (UNEXPECTED(isIterating()) && data_.find(key) != data_.end()) {
-            assertStructureMutable();
-        }
+    bool insert(const K &key, T value) {
+        assertStructureMutable();
+        return data_.try_emplace(key, std::move(value)).second;
+    }
+    bool remove(const K &key) {
+        assertStructureMutable();
 #if PHPX_USE_SWISS_MAP
-        data_.erase(key);
+        return data_.erase(key) != 0;
 #else
-        // A Zend destructor can query or mutate this map. Finish removing
-        // the node, including its contribution to size(), before releasing it.
-        [[maybe_unused]] auto retired = data_.extract(key);
+        // Unlink the node before releasing a value with a Zend destructor.
+        auto retired = data_.extract(key);
+        return !retired.empty();
 #endif
+    }
+    void offsetUnset(const K &key) {
+        if (!isIterating() || data_.find(key) != data_.end()) {
+            remove(key);
+        }
     }
     void clear() {
         clearContents<T>(data_);

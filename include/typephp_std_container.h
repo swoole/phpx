@@ -26,6 +26,40 @@ static inline T &toStdContainer(Var &var, uint32_t type_id) {
 // type through the reader so a container of Box or stream never accepts any.
 struct StdStreamValue {};
 
+template <bool Last, typename Container>
+inline auto stdEndpoint(const Container &items) {
+    if (UNEXPECTED(items.size() == 0)) {
+        throwExceptionEx(spl_ce_UnderflowException, 0, "Cannot read an empty std container");
+    }
+    return items.offsetGet(Last ? static_cast<Int>(items.size() - 1) : 0);
+}
+
+// Evaluate the scalar once and recursively fill the innermost arrays.
+template <typename T, typename Container>
+inline void stdFill(Container &items, T value) {
+    if constexpr (is_std_array<std::decay_t<decltype(*items.begin())>>::value) {
+        for (auto &row : items) {
+            stdFill<T>(row, value);
+        }
+    } else {
+        items.fill(value);
+    }
+}
+
+template <typename Vector, bool Keys, typename Map>
+inline Vector stdMapProjection(const Map &items) {
+    Vector result;
+    result.reserve(static_cast<Int>(items.size()));
+    for (const auto &entry : items) {
+        if constexpr (Keys) {
+            result.push_back(entry.first);
+        } else {
+            result.push_back(entry.second);
+        }
+    }
+    return result;
+}
+
 template <typename Container, typename Key>
 inline bool stdKeyExists(const Container &items, const Key &key) {
     if constexpr (is_std_array<Container>::value || is_std_vector<Container>::value) {
@@ -239,6 +273,12 @@ inline void fillStdMap(Container &out, zend_array *values, zend_class_entry *ce)
 }
 
 }  // namespace detail
+
+// Move a freshly projected vector into the box without copying its elements again.
+template <typename T>
+inline Var copyStdContainer(uint32_t type_id, StdVector<T> &&source) {
+    return Var(new StdContainerBox<StdVector<T>>(type_id, std::move(source)));
+}
 
 template <typename Container>
 inline Var copyStdContainer(uint32_t type_id, const Container &source) {
