@@ -707,6 +707,7 @@ class StdVector : public StdContainerIterationState {
     std::vector<T> data_;
 
   public:
+    using StdContainerIterationState::assertStructureMutable;
     StdVector() = default;
     explicit StdVector(std::size_t size) : data_(size) {}
     StdVector(std::initializer_list<T> init) : data_(init) {}
@@ -778,6 +779,18 @@ class StdVector : public StdContainerIterationState {
             }
         }
         data_.resize(size);
+    }
+    T swapRemove(Int index) {
+        assertStructureMutable();
+        if (UNEXPECTED(index < 0 || static_cast<std::size_t>(index) >= data_.size())) {
+            throwExceptionEx(spl_ce_OutOfBoundsException, 0, "std::vector index out of bounds: " ZEND_LONG_FMT, index);
+        }
+        T value = std::move(data_[index]);
+        if (static_cast<std::size_t>(index) != data_.size() - 1) {
+            data_[index] = std::move(data_.back());
+        }
+        data_.pop_back();
+        return value;
     }
     T pop() {
         assertStructureMutable();

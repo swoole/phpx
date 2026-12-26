@@ -1,6 +1,9 @@
 #pragma once
 
 #include "phpx_helper.h"
+#include <algorithm>
+#include <cmath>
+#include <numeric>
 
 namespace php {
 
@@ -115,6 +118,182 @@ inline bool stdContains(const Container &items, const T &needle) {
         }
     }
     return false;
+}
+
+template <typename T, typename Container>
+inline Int stdIndexOf(const Container &items, const T &needle) {
+    Int index = 0;
+    for (const auto &item : items) {
+        if (detail::sameStdElement<T>(item, needle)) {
+            return index;
+        }
+        ++index;
+    }
+    return -1;
+}
+
+template <typename T, typename Container>
+inline StdVector<T> stdSlice(const Container &items, Int offset, Int length = ZEND_LONG_MAX) {
+    const auto size = static_cast<Int>(items.size());
+    const Int first = offset < 0 ? std::max<Int>(0, size + offset) : std::min(size, offset);
+    const Int end = length < 0 ? std::max(first, size + length) : first + std::min(length, size - first);
+    StdVector<T> result;
+    result.reserve(end - first);
+    for (Int i = first; i < end; ++i) {
+        result.push_back(items.offsetGet(i));
+    }
+    return result;
+}
+
+template <typename Container>
+inline void stdReverse(Container &items) {
+    if constexpr (is_std_vector<Container>::value) {
+        items.assertStructureMutable();
+    }
+    std::reverse(items.begin(), items.end());
+}
+
+template <typename Container>
+inline void stdSort(Container &items) {
+    if constexpr (is_std_vector<Container>::value) {
+        items.assertStructureMutable();
+    }
+    // Read through the const API to avoid comparing vector<bool> proxy objects.
+    using T = std::decay_t<decltype(std::as_const(items).offsetGet(0))>;
+    std::stable_sort(items.begin(), items.end(), [](const T &a, const T &b) {
+        if constexpr (std::is_same_v<T, String>) {
+            return StdStringLess{}(a, b);
+        } else if constexpr (std::is_floating_point_v<T>) {
+            // Place NaNs last so the ordering stays transitive.
+            return !std::isnan(a) && (std::isnan(b) || a < b);
+        } else {
+            return a < b;
+        }
+    });
+}
+
+namespace detail {
+template <typename Container>
+inline auto algorithmGuard(const Container &items) {
+    if constexpr (is_std_array<Container>::value) {
+        return nullptr;
+    } else {
+        return items.iterationGuard();
+    }
+}
+
+// A callback can replace a slot or trigger collection. Keep the old pointer
+// alive independently of its source until we have consumed the result.
+template <typename T, typename Action>
+inline void withStdValueRoot(T &value, Action action) {
+    if constexpr (std::is_pointer_v<T>) {
+        NativeRootSlot slots[] = {&value};
+        NativeRootFrame root(slots, 1);
+        action();
+    } else {
+        action();
+    }
+}
+
+template <typename T, typename Container, typename Visit>
+inline void visitStdValues(const Container &items, Visit visit) {
+    [[maybe_unused]] auto guard = algorithmGuard(items);
+    for (const auto &entry : items) {
+        if constexpr (is_std_vector<Container>::value || is_std_array<Container>::value) {
+            T value = entry;
+            withStdValueRoot(value, [&] { visit(value, 0); });
+        } else {
+            T value = entry.second;
+            withStdValueRoot(value, [&] { visit(value, entry.first); });
+        }
+    }
+}
+}  // namespace detail
+
+// Merge indices instead of exposing the backing storage to a user comparator.
+// A throwing callback leaves the order intact. Even an inconsistent comparator
+// cannot advance either cursor past its run.
+template <typename T, typename Container, typename Compare>
+inline void stdSort(Container &items, Compare compare) {
+    if constexpr (is_std_vector<Container>::value) {
+        items.assertStructureMutable();
+    }
+    [[maybe_unused]] auto guard = detail::algorithmGuard(items);
+    const auto size = items.size();
+    if (size < 2) {
+        return;
+    }
+    std::vector<size_t> order(size), buffer(size);
+    std::iota(order.begin(), order.end(), 0);
+    for (size_t width = 1; width < size; width *= 2) {
+        for (size_t first = 0; first < size; first += 2 * width) {
+            const size_t mid = std::min(first + width, size);
+            const size_t end = std::min(mid + width, size);
+            size_t left = first, right = mid;
+            for (size_t i = first; i < end; ++i) {
+                bool takeRight = left == mid;
+                if (!takeRight && right < end) {
+                    T a = items[order[right]], b = items[order[left]];
+                    detail::withStdValueRoot(a, [&] {
+                        detail::withStdValueRoot(b, [&] { takeRight = compare(a, b) < 0; });
+                    });
+                }
+                buffer[i] = takeRight ? order[right++] : order[left++];
+            }
+        }
+        order.swap(buffer);
+    }
+    for (size_t i = 0; i < size; ++i) {
+        size_t current = i;
+        while (order[current] != i) {
+            const size_t next = order[current];
+            std::iter_swap(items.begin() + current, items.begin() + next);
+            order[current] = current;
+            current = next;
+        }
+        order[current] = current;
+    }
+}
+
+template <typename Output, typename T, bool Filter, bool NativeOutput, typename Container, typename Callback>
+inline Output stdTransform(const Container &items, Callback callback) {
+    Output result;
+    if constexpr (is_std_vector<Output>::value || is_std_map<Output>::value) {
+        result.reserve(static_cast<Int>(items.size()));
+    }
+    auto build = [&] {
+        detail::visitStdValues<T>(items, [&](const T &value, const auto &key) {
+            auto append = [&](auto &&item) {
+                if constexpr (is_std_vector<Output>::value) {
+                    result.push_back(std::forward<decltype(item)>(item));
+                } else {
+                    result.offsetSet(key, std::forward<decltype(item)>(item));
+                }
+            };
+            if constexpr (Filter) {
+                if (callback(value)) {
+                    append(value);
+                }
+            } else {
+                append(callback(value));
+            }
+        });
+    };
+    if constexpr (NativeOutput) {
+        NativeContainerRootFrame<Output> root(result);
+        build();
+    } else {
+        build();
+    }
+    return result;
+}
+
+template <typename T, typename Accumulator, typename Container, typename Callback>
+inline Accumulator stdReduce(const Container &items, Callback callback, Accumulator initial) {
+    detail::withStdValueRoot(initial, [&] {
+        detail::visitStdValues<T>(items, [&](const T &value, const auto &) { initial = callback(initial, value); });
+    });
+    return initial;
 }
 
 namespace detail {
@@ -274,10 +453,10 @@ inline void fillStdMap(Container &out, zend_array *values, zend_class_entry *ce)
 
 }  // namespace detail
 
-// Move a freshly projected vector into the box without copying its elements again.
-template <typename T>
-inline Var copyStdContainer(uint32_t type_id, StdVector<T> &&source) {
-    return Var(new StdContainerBox<StdVector<T>>(type_id, std::move(source)));
+// Move a fresh algorithm result into its box without copying the elements again.
+template <typename Container, std::enable_if_t<!std::is_lvalue_reference_v<Container>, int> = 0>
+inline Var copyStdContainer(uint32_t type_id, Container &&source) {
+    return Var(new StdContainerBox<Container>(type_id, std::move(source)));
 }
 
 template <typename Container>
