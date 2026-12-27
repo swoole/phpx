@@ -288,6 +288,18 @@ inline Output stdTransform(const Container &items, Callback callback) {
     return result;
 }
 
+// The compiler supplies a non-escaping scalar pipeline. An early return
+// rejects just this element. Keep the same source guard as stdTransform.
+template <typename Output, typename T, bool Reserve, typename Container, typename Pipeline>
+inline Output stdTransformFused(const Container &items, Pipeline pipeline) {
+    Output result;
+    if constexpr (Reserve) {
+        result.reserve(static_cast<Int>(items.size()));
+    }
+    detail::visitStdValues<T>(items, [&](const T &value, const auto &) { pipeline(value, result); });
+    return result;
+}
+
 template <typename T, typename Accumulator, typename Container, typename Callback>
 inline Accumulator stdReduce(const Container &items, Callback callback, Accumulator initial) {
     detail::withStdValueRoot(initial, [&] {
