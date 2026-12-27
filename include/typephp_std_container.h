@@ -252,12 +252,62 @@ class StdSliceRange {
         length_ = capacity_ = bounds.length;
     }
 
-    // Only nonnegative limits are streamed after filtering. The exact number
-    // of survivors is unknown, so reserve at most the possible output size.
+    // The counters consume normalized, nonnegative bounds. The exact number
+    // of survivors may be unknown, so reserve at most the possible output size.
     void window(size_t slot, Int offset, Int length = ZEND_LONG_MAX) {
         windows_[slot] = {offset, length};
         capacity_ = stdSliceBounds(capacity_, offset, length).length;
         done_ = capacity_ == 0;
+    }
+
+    // Only pure scalar predicates can be replayed. Locate the boundary
+    // first, then let the normal forward traversal produce values in order.
+    template <typename Matches>
+    void filteredWindow(size_t slot, Matches matches, Int offset, Int length = ZEND_LONG_MAX) {
+        if (capacity_ == 0 || length == 0 || (offset < 0 && length <= offset)) {
+            return window(slot, 0, 0);
+        }
+        if (offset >= 0 && length >= 0) {
+            return window(slot, offset, length);
+        }
+        if constexpr (!is_std_map<Container>::value) {
+            if (slot == 0) {
+                // Walk backwards only as far as the requested tail. Increment
+                // the negative bound instead of negating ZEND_LONG_MIN.
+                [[maybe_unused]] auto guard = algorithmGuard(source_);
+                auto it = seek(first_ + length_);
+                Int remaining = offset < 0 ? offset : length;
+                Int scanned = 0;
+                Int count = 0;
+                while (scanned < length_ && remaining < 0) {
+                    ++scanned;
+                    if (matches(*this, *--it)) {
+                        ++remaining;
+                        ++count;
+                    }
+                }
+                if (offset < 0) {
+                    slice(length_ - scanned);
+                    return window(slot, 0, stdSliceBounds(count, 0, length).length);
+                }
+                // A negative length drops the last matches, not the last
+                // source positions. The positive offset still counts from zero.
+                slice(0, length_ - scanned);
+                return window(slot, offset);
+            }
+        }
+        // Hash maps are forward-only. Earlier windows also require forward
+        // counters. Count on a copy so the real traversal starts untouched.
+        auto scan = *this;
+        Int count = 0;
+        scan.template search<false>([&](const auto &item) {
+            if (matches(scan, item)) {
+                ++count;
+            }
+            return false;
+        });
+        const auto bounds = stdSliceBounds(count, offset, length);
+        window(slot, bounds.offset, bounds.length);
     }
 
     Int size() const {
