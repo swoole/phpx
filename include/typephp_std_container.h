@@ -229,6 +229,19 @@ class StdSliceRange {
     std::array<StdSliceBounds, Windows> windows_{};
     bool done_ = false;
 
+    auto seek(Int distance) const {
+        auto it = source_.begin();
+        if constexpr (is_std_ordered_map<Container>::value) {
+            const auto size = static_cast<Int>(source_.size());
+            if (distance > size / 2) {
+                it = source_.end();
+                distance -= size;
+            }
+        }
+        std::advance(it, distance);
+        return it;
+    }
+
   public:
     explicit StdSliceRange(const Container &source)
         : source_(source), length_(static_cast<Int>(source.size())), capacity_(length_) {}
@@ -256,6 +269,16 @@ class StdSliceRange {
         return source_.offsetGet(first_ + index);
     }
 
+    // A generated foreach owns the loop so PHP break/continue/return
+    // retain their normal targets. Count source positions, not survivors.
+    auto firstIterator() const {
+        return seek(done_ || length_ == 0 ? 0 : first_);
+    }
+
+    bool hasPosition(Int position) const {
+        return !done_ && position < length_;
+    }
+
     bool take(size_t slot) {
         auto &window = windows_[slot];
         if (window.offset > 0) {
@@ -280,16 +303,7 @@ class StdSliceRange {
             using Value = decltype(source_.begin()->second);
             withStdContainerRoot<std::is_pointer_v<Value>>(source_, [&] {
                 // Seek once, then visit only the requested entries in projection order.
-                auto it = source_.begin();
-                Int distance = Reverse ? first_ + length_ : first_;
-                if constexpr (is_std_ordered_map<Container>::value) {
-                    const auto size = static_cast<Int>(source_.size());
-                    if (distance > size / 2) {
-                        it = source_.end();
-                        distance -= size;
-                    }
-                }
-                std::advance(it, distance);
+                auto it = seek(Reverse ? first_ + length_ : first_);
                 for (Int left = length_; left > 0; --left) {
                     if constexpr (Reverse) {
                         --it;
