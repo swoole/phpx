@@ -271,19 +271,51 @@ class StdSliceRange {
     template <bool Reverse, typename Visit>
     bool search(Visit visit) const {
         static_assert(!Reverse || Windows == 0, "filtered slices must scan forward");
-        using Value = std::decay_t<decltype(*source_.begin())>;
+        if (length_ == 0 || done_) {
+            return false;
+        }
         [[maybe_unused]] auto guard = algorithmGuard(source_);
         bool found = false;
-        withStdContainerRoot<std::is_pointer_v<Value>>(source_, [&] {
-            auto first = source_.begin() + first_;
-            auto end = first + length_;
-            while (first != end && !done_) {
-                if (visit(Reverse ? *--end : *first++)) {
-                    found = true;
-                    break;
+        if constexpr (is_std_map<Container>::value || is_std_ordered_map<Container>::value) {
+            using Value = decltype(source_.begin()->second);
+            withStdContainerRoot<std::is_pointer_v<Value>>(source_, [&] {
+                // Seek once, then visit only the requested entries in projection order.
+                auto it = source_.begin();
+                Int distance = Reverse ? first_ + length_ : first_;
+                if constexpr (is_std_ordered_map<Container>::value) {
+                    const auto size = static_cast<Int>(source_.size());
+                    if (distance > size / 2) {
+                        it = source_.end();
+                        distance -= size;
+                    }
                 }
-            }
-        });
+                std::advance(it, distance);
+                for (Int left = length_; left > 0; --left) {
+                    if constexpr (Reverse) {
+                        --it;
+                    }
+                    found = visit(*it);
+                    if (found || done_ || left == 1) {
+                        break;
+                    }
+                    if constexpr (!Reverse) {
+                        ++it;
+                    }
+                }
+            });
+        } else {
+            using Value = std::decay_t<decltype(*source_.begin())>;
+            withStdContainerRoot<std::is_pointer_v<Value>>(source_, [&] {
+                auto first = source_.begin() + first_;
+                auto end = first + length_;
+                while (first != end && !done_) {
+                    if (visit(Reverse ? *--end : *first++)) {
+                        found = true;
+                        break;
+                    }
+                }
+            });
+        }
         return found;
     }
 };
@@ -448,7 +480,7 @@ template <typename Container>
 inline constexpr bool forwardEndpoint = is_std_map<Container>::value;
 
 template <typename Container, size_t Windows>
-inline constexpr bool forwardEndpoint<StdSliceRange<Container, Windows>> = Windows != 0;
+inline constexpr bool forwardEndpoint<StdSliceRange<Container, Windows>> = Windows != 0 || is_std_map<Container>::value;
 
 template <bool Reverse, typename Container, size_t Windows, typename Pipeline, typename Accept>
 inline bool findStdValue(const StdSliceRange<Container, Windows> &items, Pipeline &pipeline, Accept accept) {
