@@ -196,6 +196,35 @@ inline void withStdValueRoot(T &value, Action action) {
     }
 }
 
+template <bool Native, typename Container, typename Action>
+inline void withStdContainerRoot(const Container &items, Action action) {
+    if constexpr (Native) {
+        NativeContainerRootFrame<Container> root(items);
+        action();
+    } else {
+        action();
+    }
+}
+
+// Only the compiler's read-only pipelines may borrow entries for the full
+// traversal. No callback can replace a slot, so rooting the source once keeps
+// every original pointer live. Mutable callbacks still use visitStdValues.
+template <typename Container, typename Visit>
+inline void visitFusedEntries(const Container &items, Visit visit) {
+    if constexpr (is_std_map<Container>::value || is_std_ordered_map<Container>::value) {
+        using Value = decltype(items.begin()->second);
+        withStdContainerRoot<std::is_pointer_v<Value>>(items, [&] { items.forEachEntry(visit); });
+    } else {
+        using Value = std::decay_t<decltype(*items.begin())>;
+        [[maybe_unused]] auto guard = algorithmGuard(items);
+        withStdContainerRoot<std::is_pointer_v<Value>>(items, [&] {
+            for (const auto &entry : items) {
+                visit(entry);
+            }
+        });
+    }
+}
+
 template <typename T, typename Container, typename Visit>
 inline void visitStdValues(const Container &items, Visit visit) {
     [[maybe_unused]] auto guard = algorithmGuard(items);
@@ -280,42 +309,42 @@ inline Output stdTransform(const Container &items, Callback callback) {
             }
         });
     };
-    if constexpr (NativeOutput) {
-        NativeContainerRootFrame<Output> root(result);
-        build();
-    } else {
-        build();
-    }
+    detail::withStdContainerRoot<NativeOutput>(result, build);
     return result;
 }
 
-// The compiler supplies a non-escaping scalar pipeline. An early return
+// The compiler supplies a non-escaping pipeline. An early return
 // rejects just this element. Keep the same source guard as stdTransform.
-template <typename Output, typename T, bool Reserve, typename Container, typename Pipeline>
+template <typename Output, typename T, bool Reserve, bool NativeOutput = false, typename Container, typename Pipeline>
 inline Output stdTransformFused(const Container &items, Pipeline pipeline) {
     Output result;
     if constexpr (Reserve) {
         result.reserve(static_cast<Int>(items.size()));
     }
-    detail::visitStdValues<T>(items, [&](const T &value, const auto &) { pipeline(value, result); });
+    detail::withStdContainerRoot<NativeOutput>(result, [&] {
+        detail::visitFusedEntries(items, [&](const T &value) { pipeline(value, result); });
+    });
     return result;
 }
 
-// A scalar map pipeline borrows the entire entry. It can project either
+// A map pipeline borrows the entire entry. It can project either
 // component or keep the key when constructing an OrderedMap.
-template <typename Output, bool Reserve, typename Map, typename Pipeline>
+template <typename Output, bool Reserve, bool NativeOutput = false, typename Map, typename Pipeline>
 inline Output stdTransformEntries(const Map &items, Pipeline pipeline) {
     Output result;
     if constexpr (Reserve) {
         result.reserve(static_cast<Int>(items.size()));
     }
-    items.forEachEntry([&](const auto &entry) { pipeline(entry, result); });
+    detail::withStdContainerRoot<NativeOutput>(result, [&] {
+        detail::visitFusedEntries(items, [&](const auto &entry) { pipeline(entry, result); });
+    });
     return result;
 }
 
-template <typename Accumulator, typename Map, typename Pipeline>
-inline Accumulator stdReduceEntries(const Map &items, Pipeline pipeline, Accumulator initial) {
-    items.forEachEntry([&](const auto &entry) { initial = pipeline(initial, entry); });
+template <typename Accumulator, typename Container, typename Pipeline>
+inline Accumulator stdReduceEntries(const Container &items, Pipeline pipeline, Accumulator initial) {
+    static_assert(!std::is_pointer_v<Accumulator>, "fused reductions require scalar accumulators");
+    detail::visitFusedEntries(items, [&](const auto &entry) { initial = pipeline(initial, entry); });
     return initial;
 }
 
