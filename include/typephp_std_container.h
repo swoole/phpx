@@ -3,6 +3,7 @@
 #include "phpx_helper.h"
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <numeric>
 
 namespace php {
@@ -298,6 +299,53 @@ inline Output stdTransformFused(const Container &items, Pipeline pipeline) {
     }
     detail::visitStdValues<T>(items, [&](const T &value, const auto &) { pipeline(value, result); });
     return result;
+}
+
+namespace detail {
+// Only pure scalar pipelines may skip elements or visit them in reverse.
+// A filter returns false without calling accept, so rejected elements never
+// advance the index of the transformed sequence.
+template <bool Reverse, typename Container, typename Pipeline, typename Accept>
+inline bool findStdValue(const Container &items, Pipeline &pipeline, Accept accept) {
+    [[maybe_unused]] auto guard = algorithmGuard(items);
+    auto matches = [&](const auto &value) { return pipeline(value, accept); };
+    if constexpr (Reverse) {
+        return std::any_of(std::make_reverse_iterator(items.end()), std::make_reverse_iterator(items.begin()), matches);
+    } else {
+        return std::any_of(items.begin(), items.end(), matches);
+    }
+}
+}  // namespace detail
+
+template <bool Last, typename Output, typename Container, typename Pipeline>
+inline Output stdEndpointFused(const Container &items, Pipeline pipeline) {
+    Output result{};
+    const bool found = detail::findStdValue<Last>(items, pipeline, [&](const Output &value) {
+        result = value;
+        return true;
+    });
+    if (UNEXPECTED(!found)) {
+        throwExceptionEx(spl_ce_UnderflowException, 0, "Cannot read an empty std container");
+    }
+    return result;
+}
+
+template <typename Container, typename Pipeline>
+inline bool stdEmptyFused(const Container &items, Pipeline pipeline) {
+    return !detail::findStdValue<false>(items, pipeline, [](const auto &) { return true; });
+}
+
+template <typename Output, typename Container, typename Pipeline>
+inline Int stdIndexOfFused(const Container &items, Pipeline pipeline, const Output &needle) {
+    Int index = 0;
+    const bool found = detail::findStdValue<false>(items, pipeline, [&](const Output &value) {
+        if (detail::sameStdElement<Output>(value, needle)) {
+            return true;
+        }
+        ++index;
+        return false;
+    });
+    return found ? index : -1;
 }
 
 template <typename T, typename Accumulator, typename Container, typename Callback>
