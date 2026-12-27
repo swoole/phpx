@@ -704,7 +704,7 @@ static void generator_read(php::Object &obj, zval *result, const php::Str &name,
 
 ZEND_METHOD(FiberGenerator, __construct) {
     typephp_fiber_generator_zend_boundary(
-        [&] { php::throwException(zend_ce_error, "FiberGenerator cannot be directly constructed"); });
+        [&] { php::throwException(zend_ce_error, "Std\\FiberGenerator cannot be directly constructed"); });
 }
 
 ZEND_METHOD(FiberGenerator, rewind) {
@@ -861,7 +861,7 @@ void typephp_register_fiber_generator_class() {
 
     static zend_object_handlers object_handlers;
     zend_class_entry ce;
-    INIT_CLASS_ENTRY(ce, "FiberGenerator", typephp_fiber_generator_methods);
+    INIT_CLASS_ENTRY(ce, "Std\\FiberGenerator", typephp_fiber_generator_methods);
     typephp_fiber_generator_ce = zend_register_internal_class_with_flags(
         &ce, nullptr, ZEND_ACC_FINAL | ZEND_ACC_NO_DYNAMIC_PROPERTIES | ZEND_ACC_NOT_SERIALIZABLE);
     object_handlers = *zend_get_std_object_handlers();

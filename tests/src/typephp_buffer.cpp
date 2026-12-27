@@ -4,6 +4,7 @@
 TEST(typephp_buffer, readers_share_storage_and_clone_the_cursor) {
     php::String source("abcd");
     auto r = php::buffer::createReader(source);
+    EXPECT_STREQ(ZSTR_VAL(r.ce()->name), "Std\\ReadBuffer");
     ASSERT_EQ(source.str(), php::buffer::toString(r).str());
     EXPECT_EQ(source.str(), php::buffer::readBytes(r).str());
     EXPECT_TRUE(php::buffer::eof(r));
@@ -17,6 +18,7 @@ TEST(typephp_buffer, readers_share_storage_and_clone_the_cursor) {
 
 TEST(typephp_buffer, initial_capacity_preallocates_storage_without_writing) {
     auto w = php::buffer::createWriter(32);
+    EXPECT_STREQ(ZSTR_VAL(w.ce()->name), "Std\\WriteBuffer");
     EXPECT_EQ(php::buffer::capacity(w), 32);
     EXPECT_EQ(php::buffer::length(w), 0);
     EXPECT_EQ(php::buffer::tell(w), 0);

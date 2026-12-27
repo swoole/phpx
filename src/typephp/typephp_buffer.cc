@@ -120,7 +120,7 @@ void moveCursor(Stream *b, zend_long offset, zend_long whence) {
 
 const char *take(Stream *b, size_t count) {
     if (UNEXPECTED(count > reader(b)->length - b->position)) {
-        zend_throw_exception(spl_ce_UnderflowException, "Not enough bytes in ReadBuffer", 0);
+        zend_throw_exception(spl_ce_UnderflowException, "Not enough bytes in Std\\ReadBuffer", 0);
         return nullptr;
     }
     const char *p = ZSTR_VAL(b->data) + reader(b)->offset + b->position;
@@ -299,7 +299,7 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(read_bytes_info, 0, 0, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, length, IS_LONG, 1, "null")
 ZEND_END_ARG_INFO()
-ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(slice_info, 0, 1, ReadBuffer, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(slice_info, 0, 1, Std\\ReadBuffer, 0)
     ZEND_ARG_TYPE_INFO(0, length, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(truncate_info, 0, 1, IS_VOID, 0)
@@ -480,15 +480,15 @@ zend_result typephp_register_buffer_class() {
         ++registrations;
         return SUCCESS;
     }
-    for (const char *name : {"readbuffer", "writebuffer"}) {
+    for (const char *name : {"std\\readbuffer", "std\\writebuffer"}) {
         if (zend_hash_str_exists(CG(class_table), name, strlen(name))) {
             zend_error(E_WARNING, "Cannot register %s: class already exists", name);
             return FAILURE;
         }
     }
-    reader_ce = registerStream("ReadBuffer", reader_methods, reader_handlers,
+    reader_ce = registerStream("Std\\ReadBuffer", reader_methods, reader_handlers,
                                XtOffsetOf(Reader, stream) + XtOffsetOf(Stream, object));
-    writer_ce = registerStream("WriteBuffer", writer_methods, writer_handlers,
+    writer_ce = registerStream("Std\\WriteBuffer", writer_methods, writer_handlers,
                                XtOffsetOf(Writer, stream) + XtOffsetOf(Stream, object));
     ++registrations;
     return SUCCESS;

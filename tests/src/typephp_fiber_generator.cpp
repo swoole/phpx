@@ -5,6 +5,7 @@ using namespace php;
 
 TEST(typephp_fiber_generator, class_is_registered_by_test_module) {
     ASSERT_NE(typephp_fiber_generator_ce, nullptr);
+    ASSERT_STREQ(ZSTR_VAL(typephp_fiber_generator_ce->name), "Std\\FiberGenerator");
     ASSERT_TRUE(instanceof_function(typephp_fiber_generator_ce, zend_ce_iterator));
 
     auto *registered_class = typephp_fiber_generator_ce;
@@ -15,8 +16,8 @@ TEST(typephp_fiber_generator, class_is_registered_by_test_module) {
 }
 
 TEST(typephp_fiber_generator, direct_construction_is_rejected) {
-    try_call([]() { (void) newObject("FiberGenerator", {"phpx_test_generator_sequence"}); },
-             "FiberGenerator cannot be directly constructed");
+    try_call([]() { (void) newObject("Std\\FiberGenerator", {"phpx_test_generator_sequence"}); },
+             "Std\\FiberGenerator cannot be directly constructed");
 }
 
 TEST(typephp_fiber_generator, sequence_supports_current_key_send_and_return) {
