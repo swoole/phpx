@@ -46,8 +46,10 @@ String normalized = name.lower().trim();
 `toStdString()` 创建独立的 `std::string`，适合跨 PHPX 值修改保存。
 
 字符串下标只读。`offsetGet()` 可以读取单个字节。需要修改内容时，请生成新字符串并重新赋值。
-不要直接修改 `data()` 指向的内存。TypePHP 程序可使用 `std::buffer()` 批量编辑字节，
-再用 `toString()` 得到不可变的字符串快照。
+不要直接修改 `data()` 指向的内存。TypePHP 程序可用 `std::readBuffer($str)` 解析已有数据，
+用 `std::writeBuffer()` 组装字节，再用 `toString()` 得到不可变的字符串快照。
+已知数据包大小时，可用 `std::writeBuffer($capacity)` 预留指定字节数。写入超过预留容量时自动扩容。
+`clear()` 将长度和游标归零并保留当前容量。独占时复用原内存，共享时分配同容量的空存储，无需复制旧数据。
 
 ## Array
 

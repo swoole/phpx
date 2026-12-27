@@ -1,48 +1,88 @@
 #include "phpx_test.h"
 #include "typephp_buffer.h"
 
-TEST(typephp_buffer, snapshots_share_storage_until_mutation) {
+TEST(typephp_buffer, readers_share_storage_and_clone_the_cursor) {
     php::String source("abcd");
-    const auto hash = source.hashCode();
-    auto value = php::buffer::create(source);
-    auto snapshot = php::buffer::toString(value);
-    ASSERT_EQ(source.str(), snapshot.str());
-    php::buffer::write(value, 1, php::String("xy!"), 2);
-    auto updated = php::buffer::toString(value);
-    EXPECT_NE(updated.str(), source.str());
-    EXPECT_EQ(updated.toStdString(), "axyd");
-    EXPECT_EQ(source.hashCode(), hash);
-    EXPECT_EQ(snapshot.toStdString(), "abcd");
-    EXPECT_EQ(php::buffer::toString(value).str(), updated.str());
-    php::buffer::append(value, updated);
-    EXPECT_EQ(php::buffer::toString(value).toStdString(), "axydaxyd");
-    EXPECT_EQ(updated.toStdString(), "axyd");
+    auto r = php::buffer::createReader(source);
+    ASSERT_EQ(source.str(), php::buffer::toString(r).str());
+    EXPECT_EQ(source.str(), php::buffer::readBytes(r).str());
+    EXPECT_TRUE(php::buffer::eof(r));
+    php::buffer::seek(r, -3, SEEK_END);
+    php::Object copy(r.object()->handlers->clone_obj(r.object()), php::Ctor::Move);
+    EXPECT_EQ(php::buffer::readByte(copy), 'b');
+    EXPECT_EQ(php::buffer::tell(r), 1);
+    EXPECT_EQ(php::buffer::readBytes(r, 2).toStdString(), "bc");
+    EXPECT_EQ(php::buffer::remaining(r), 1);
 }
 
-TEST(typephp_buffer, reuse_invalidates_cached_hash_and_utf8) {
-    auto value = php::buffer::create();
-    php::buffer::reserve(value, 256);
-    php::buffer::append(value, php::String("abc"));
-    auto *data = php::buffer::toString(value).str();
+TEST(typephp_buffer, initial_capacity_preallocates_storage_without_writing) {
+    auto w = php::buffer::createWriter(32);
+    EXPECT_EQ(php::buffer::capacity(w), 32);
+    EXPECT_EQ(php::buffer::length(w), 0);
+    EXPECT_EQ(php::buffer::tell(w), 0);
+    auto *data = php::buffer::toString(w).str();
+    php::buffer::writeByte(w, 'A');
+    php::buffer::fill(w, 'B', 31);
+    EXPECT_EQ(php::buffer::toString(w).str(), data);
+    EXPECT_EQ(php::buffer::capacity(w), 32);
+    php::buffer::writeByte(w, 'C');
+    EXPECT_GE(php::buffer::capacity(w), 33);
+    EXPECT_EQ(php::buffer::toString(w).toStdString(), "A" + std::string(31, 'B') + "C");
+}
+
+TEST(typephp_buffer, writers_keep_snapshots_and_overwrite_without_truncating) {
+    auto w = php::buffer::createWriter();
+    php::buffer::reserve(w, 256);
+    php::buffer::writeBytes(w, php::String("abcd"));
+    auto snapshot = php::buffer::toString(w);
+    const auto hash = snapshot.hashCode();
+    php::buffer::seek(w, 1);
+    php::buffer::fill(w, 'x', 2);
+    EXPECT_NE(php::buffer::toString(w).str(), snapshot.str());
+    EXPECT_EQ(snapshot.hashCode(), hash);
+    EXPECT_EQ(snapshot.toStdString(), "abcd");
+    EXPECT_EQ(php::buffer::toString(w).toStdString(), "axxd");
+    auto *data = php::buffer::toString(w).str();
     zend_string_hash_val(data);
     GC_ADD_FLAGS(data, IS_STR_VALID_UTF8);
-    php::buffer::write(value, 0, php::String("\xff", 1));
-    EXPECT_EQ(php::buffer::toString(value).str(), data);
+    php::buffer::writeByte(w, 255);
+    EXPECT_EQ(php::buffer::toString(w).str(), data);
     EXPECT_EQ(ZSTR_H(data), 0u);
     EXPECT_FALSE(GC_FLAGS(data) & IS_STR_VALID_UTF8);
-    php::buffer::clear(value);
-    EXPECT_EQ(php::buffer::capacity(value), 256);
-    php::buffer::resize(value, 3);
-    EXPECT_EQ(php::buffer::toString(value).toStdString(), std::string(3, '\0'));
-    EXPECT_EQ(ZSTR_VAL(data)[3], '\0');
+    php::buffer::clear(w);
+    EXPECT_EQ(php::buffer::toString(w).str(), data);
+    EXPECT_EQ(php::buffer::length(w), 0);
+    EXPECT_EQ(php::buffer::capacity(w), 256);
+    EXPECT_EQ(php::buffer::tell(w), 0);
 }
 
-TEST(typephp_buffer, clone_shares_storage_but_not_the_object) {
-    auto a = php::buffer::create(php::String("A"));
-    php::Object b(a.object()->handlers->clone_obj(a.object()), php::Ctor::Move);
-    ASSERT_NE(a.object(), b.object());
-    ASSERT_EQ(php::buffer::toString(a).str(), php::buffer::toString(b).str());
-    b.offsetSet(0, "Z");
-    EXPECT_EQ(php::buffer::toString(a).toStdString(), "A");
-    EXPECT_EQ(php::buffer::toString(b).toStdString(), "Z");
+TEST(typephp_buffer, clear_detaches_shared_storage_and_reuses_the_full_capacity) {
+    auto w = php::buffer::createWriter(64);
+    php::buffer::writeBytes(w, php::String("first"));
+    auto snapshot = php::buffer::toString(w);
+    const auto hash = snapshot.hashCode();
+    php::buffer::clear(w);
+    auto *empty = php::buffer::toString(w).str();
+    ASSERT_NE(empty, snapshot.str());
+    ASSERT_EQ(php::buffer::capacity(w), 64);
+    EXPECT_EQ(php::buffer::length(w), 0);
+    EXPECT_EQ(php::buffer::tell(w), 0);
+    EXPECT_EQ(ZSTR_VAL(empty)[0], '\0');
+    php::buffer::fill(w, 'x', 64);
+    EXPECT_EQ(php::buffer::toString(w).str(), empty);
+    EXPECT_EQ(php::buffer::toString(w).toStdString(), std::string(64, 'x'));
+    EXPECT_EQ(snapshot.toStdString(), "first");
+    EXPECT_EQ(snapshot.hashCode(), hash);
+    php::buffer::clear(w);
+    EXPECT_EQ(php::buffer::toString(w).str(), empty);
+}
+
+TEST(typephp_buffer, sparse_seek_only_allocates_when_writing) {
+    auto w = php::buffer::createWriter();
+    php::buffer::seek(w, 1024);
+    php::buffer::fill(w, 0, 0);
+    EXPECT_EQ(php::buffer::capacity(w), 0);
+    EXPECT_EQ(php::buffer::length(w), 0);
+    php::buffer::writeByte(w, 255);
+    EXPECT_EQ(php::buffer::toString(w).toStdString(), std::string(1024, '\0') + "\xff");
 }
