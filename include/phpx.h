@@ -968,6 +968,13 @@ class StdOrderedMap : public StdContainerIterationState {
     const T &operator[](const K &key) const {
         return offsetGet(key);
     }
+    template <typename Visit>
+    void forEachEntry(Visit &&visit) const {
+        auto guard = iterationGuard();
+        for (const auto &entry : data_) {
+            visit(entry);
+        }
+    }
     auto begin() noexcept {
         return data_.begin();
     }
@@ -1134,6 +1141,17 @@ class StdMap : public StdContainerIterationState {
     }
     const T &operator[](const K &key) const {
         return offsetGet(key);
+    }
+    template <typename Visit>
+    void forEachEntry(Visit &&visit) const {
+        auto guard = iterationGuard();
+#if PHPX_USE_SWISS_MAP
+        data_.forEachEntry(std::forward<Visit>(visit));
+#else
+        for (const auto &entry : data_) {
+            visit(entry);
+        }
+#endif
     }
     auto begin() noexcept {
         return data_.begin();

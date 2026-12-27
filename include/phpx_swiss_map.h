@@ -514,6 +514,23 @@ class SwissMap {
         return const_iterator(this, endIndex());
     }
 
+    // A full scan can consume every live bit of each group in one loop.
+    // Keep the same slot order as Iterator, including after erasures.
+    template <typename Visit>
+    void forEachEntry(Visit &&visit) const {
+        if constexpr (Dense) {
+            for (Index i = 0; i < size_; ++i) {
+                visit(std::as_const(slots_[i]));
+            }
+        } else {
+            for (Index base = 0; base < mask_; base += Group::width) {
+                for (unsigned live = Group(ctrl_ + base).full(); live; live &= live - 1) {
+                    visit(std::as_const(slots_[base + Group::first(live)]));
+                }
+            }
+        }
+    }
+
     iterator find(const K &key) {
         return iterator(this, findPosition(key));
     }

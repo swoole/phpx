@@ -301,6 +301,24 @@ inline Output stdTransformFused(const Container &items, Pipeline pipeline) {
     return result;
 }
 
+// A scalar map pipeline borrows the entire entry. It can project either
+// component or keep the key when constructing an OrderedMap.
+template <typename Output, bool Reserve, typename Map, typename Pipeline>
+inline Output stdTransformEntries(const Map &items, Pipeline pipeline) {
+    Output result;
+    if constexpr (Reserve) {
+        result.reserve(static_cast<Int>(items.size()));
+    }
+    items.forEachEntry([&](const auto &entry) { pipeline(entry, result); });
+    return result;
+}
+
+template <typename Accumulator, typename Map, typename Pipeline>
+inline Accumulator stdReduceEntries(const Map &items, Pipeline pipeline, Accumulator initial) {
+    items.forEachEntry([&](const auto &entry) { initial = pipeline(initial, entry); });
+    return initial;
+}
+
 namespace detail {
 // Only pure scalar pipelines may skip elements or visit them in reverse.
 // A filter returns false without calling accept, so rejected elements never
@@ -320,9 +338,14 @@ inline bool findStdValue(const Container &items, Pipeline &pipeline, Accept acce
 template <bool Last, typename Output, typename Container, typename Pipeline>
 inline Output stdEndpointFused(const Container &items, Pipeline pipeline) {
     Output result{};
-    const bool found = detail::findStdValue<Last>(items, pipeline, [&](const Output &value) {
+    // A hash map only has forward iterators. Retain the last accepted
+    // projection in the same order as keys() or values() would produce.
+    constexpr bool forwardLast = Last && is_std_map<Container>::value;
+    bool found = false;
+    detail::findStdValue<Last && !forwardLast>(items, pipeline, [&](const Output &value) {
         result = value;
-        return true;
+        found = true;
+        return !forwardLast;
     });
     if (UNEXPECTED(!found)) {
         throwExceptionEx(spl_ce_UnderflowException, 0, "Cannot read an empty std container");
