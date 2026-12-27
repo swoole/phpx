@@ -251,6 +251,11 @@ class StdSliceRange {
         return capacity_;
     }
 
+    auto offsetGet(Int index) const {
+        static_assert(Windows == 0, "filtered windows require sequential lookup");
+        return source_.offsetGet(first_ + index);
+    }
+
     bool take(size_t slot) {
         auto &window = windows_[slot];
         if (window.offset > 0) {
@@ -464,6 +469,51 @@ inline bool findStdValue(const Container &items, Pipeline &pipeline, Accept acce
     }
 }
 }  // namespace detail
+
+enum class StdLookup { Index, Sequence, Key };
+
+namespace detail {
+// A key-preserving map pipeline can test just the original entry. A
+// projection or filter instead numbers only values accepted by the pipeline.
+template <StdLookup Mode, typename Container, typename Pipeline, typename Key, typename Accept>
+inline bool lookupStdValue(const Container &items, Pipeline &pipeline, const Key &key, Accept accept) {
+    if constexpr (Mode == StdLookup::Key) {
+        const auto *value = items.findValue(key);
+        return value && pipeline(*value, accept);
+    } else {
+        // A filtered slice reports an upper bound, sufficient to reject misses.
+        if (key < 0 || key >= static_cast<Int>(items.size())) {
+            return false;
+        }
+        if constexpr (Mode == StdLookup::Index) {
+            return pipeline(items.offsetGet(key), accept);
+        } else {
+            Int remaining = key;
+            return findStdValue<false>(items, pipeline, [&](const auto &value) {
+                return remaining-- == 0 && accept(value);
+            });
+        }
+    }
+}
+}  // namespace detail
+
+template <StdLookup Mode, typename Container, typename Pipeline, typename Key>
+inline bool stdKeyExistsFused(const Container &items, Pipeline pipeline, const Key &key) {
+    if constexpr (Mode == StdLookup::Index) {
+        return key >= 0 && key < static_cast<Int>(items.size());
+    } else {
+        return detail::lookupStdValue<Mode>(items, pipeline, key, [](const auto &) { return true; });
+    }
+}
+
+template <StdLookup Mode, typename Output, typename Container, typename Pipeline, typename Key>
+inline Output stdGetOrDefaultFused(const Container &items, Pipeline pipeline, const Key &key, Output fallback) {
+    detail::lookupStdValue<Mode>(items, pipeline, key, [&](const Output &value) {
+        fallback = value;
+        return true;
+    });
+    return fallback;
+}
 
 template <bool Last, typename Output, typename Container, typename Pipeline>
 inline Output stdEndpointFused(const Container &items, Pipeline pipeline) {
