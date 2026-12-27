@@ -2,6 +2,7 @@
 
 #include "phpx_helper.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 #include <numeric>
@@ -133,14 +134,25 @@ inline Int stdIndexOf(const Container &items, const T &needle) {
     return -1;
 }
 
-template <typename T, typename Container>
-inline StdVector<T> stdSlice(const Container &items, Int offset, Int length = ZEND_LONG_MAX) {
-    const auto size = static_cast<Int>(items.size());
+namespace detail {
+struct StdSliceBounds {
+    Int offset;
+    Int length;
+};
+
+inline StdSliceBounds stdSliceBounds(Int size, Int offset, Int length) {
     const Int first = offset < 0 ? std::max<Int>(0, size + offset) : std::min(size, offset);
     const Int end = length < 0 ? std::max(first, size + length) : first + std::min(length, size - first);
+    return {first, end - first};
+}
+}  // namespace detail
+
+template <typename T, typename Container>
+inline StdVector<T> stdSlice(const Container &items, Int offset, Int length = ZEND_LONG_MAX) {
+    const auto bounds = detail::stdSliceBounds(static_cast<Int>(items.size()), offset, length);
     StdVector<T> result;
-    result.reserve(end - first);
-    for (Int i = first; i < end; ++i) {
+    result.reserve(bounds.length);
+    for (Int i = bounds.offset; i < bounds.offset + bounds.length; ++i) {
         result.push_back(items.offsetGet(i));
     }
     return result;
@@ -206,6 +218,79 @@ inline void withStdContainerRoot(const Container &items, Action action) {
     }
 }
 
+// Bounds before the first filter refer directly to source positions. After a
+// filter, only elements that reach a slice consume its skip/take counters.
+template <typename Container, size_t Windows>
+class StdSliceRange {
+    const Container &source_;
+    Int first_ = 0;
+    Int length_;
+    Int capacity_;
+    std::array<StdSliceBounds, Windows> windows_{};
+    bool done_ = false;
+
+  public:
+    explicit StdSliceRange(const Container &source)
+        : source_(source), length_(static_cast<Int>(source.size())), capacity_(length_) {}
+
+    void slice(Int offset, Int length = ZEND_LONG_MAX) {
+        const auto bounds = stdSliceBounds(length_, offset, length);
+        first_ += bounds.offset;
+        length_ = capacity_ = bounds.length;
+    }
+
+    // Only nonnegative limits are streamed after filtering. The exact number
+    // of survivors is unknown, so reserve at most the possible output size.
+    void window(size_t slot, Int offset, Int length = ZEND_LONG_MAX) {
+        windows_[slot] = {offset, length};
+        capacity_ = stdSliceBounds(capacity_, offset, length).length;
+        done_ = capacity_ == 0;
+    }
+
+    Int size() const {
+        return capacity_;
+    }
+
+    bool take(size_t slot) {
+        auto &window = windows_[slot];
+        if (window.offset > 0) {
+            --window.offset;
+            return false;
+        }
+        if (--window.length == 0) {
+            done_ = true;
+        }
+        return true;
+    }
+
+    template <bool Reverse, typename Visit>
+    bool search(Visit visit) const {
+        static_assert(!Reverse || Windows == 0, "filtered slices must scan forward");
+        using Value = std::decay_t<decltype(*source_.begin())>;
+        [[maybe_unused]] auto guard = algorithmGuard(source_);
+        bool found = false;
+        withStdContainerRoot<std::is_pointer_v<Value>>(source_, [&] {
+            auto first = source_.begin() + first_;
+            auto end = first + length_;
+            while (first != end && !done_) {
+                if (visit(Reverse ? *--end : *first++)) {
+                    found = true;
+                    break;
+                }
+            }
+        });
+        return found;
+    }
+};
+
+template <typename Container, size_t Windows, typename Visit>
+inline void visitFusedEntries(const StdSliceRange<Container, Windows> &items, Visit visit) {
+    items.template search<false>([&](const auto &value) {
+        visit(value);
+        return false;
+    });
+}
+
 // Only the compiler's read-only pipelines may borrow entries for the full
 // traversal. No callback can replace a slot, so rooting the source once keeps
 // every original pointer live. Mutable callbacks still use visitStdValues.
@@ -239,6 +324,11 @@ inline void visitStdValues(const Container &items, Visit visit) {
     }
 }
 }  // namespace detail
+
+template <size_t Windows, typename Container>
+inline auto stdSliceRange(const Container &items) {
+    return detail::StdSliceRange<Container, Windows>(items);
+}
 
 // Merge indices instead of exposing the backing storage to a user comparator.
 // A throwing callback leaves the order intact. Even an inconsistent comparator
@@ -349,6 +439,17 @@ inline Accumulator stdReduceEntries(const Container &items, Pipeline pipeline, A
 }
 
 namespace detail {
+template <typename Container>
+inline constexpr bool forwardEndpoint = is_std_map<Container>::value;
+
+template <typename Container, size_t Windows>
+inline constexpr bool forwardEndpoint<StdSliceRange<Container, Windows>> = Windows != 0;
+
+template <bool Reverse, typename Container, size_t Windows, typename Pipeline, typename Accept>
+inline bool findStdValue(const StdSliceRange<Container, Windows> &items, Pipeline &pipeline, Accept accept) {
+    return items.template search<Reverse>([&](const auto &value) { return pipeline(value, accept); });
+}
+
 // Only pure scalar pipelines may skip elements or visit them in reverse.
 // A filter returns false without calling accept, so rejected elements never
 // advance the index of the transformed sequence.
@@ -367,9 +468,8 @@ inline bool findStdValue(const Container &items, Pipeline &pipeline, Accept acce
 template <bool Last, typename Output, typename Container, typename Pipeline>
 inline Output stdEndpointFused(const Container &items, Pipeline pipeline) {
     Output result{};
-    // A hash map only has forward iterators. Retain the last accepted
-    // projection in the same order as keys() or values() would produce.
-    constexpr bool forwardLast = Last && is_std_map<Container>::value;
+    // Hash maps and filtered slice counters require forward traversal.
+    constexpr bool forwardLast = Last && detail::forwardEndpoint<Container>;
     bool found = false;
     detail::findStdValue<Last && !forwardLast>(items, pipeline, [&](const Output &value) {
         result = value;
