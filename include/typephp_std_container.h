@@ -521,27 +521,57 @@ enum class StdLookup { Index, Sequence, Key };
 namespace detail {
 // A key-preserving map pipeline can test just the original entry. A
 // projection or filter instead numbers only values accepted by the pipeline.
-template <StdLookup Mode, typename Container, typename Pipeline, typename Key, typename Accept>
+template <StdLookup Mode, bool Checked = false, typename Container, typename Pipeline, typename Key, typename Accept>
 inline bool lookupStdValue(const Container &items, Pipeline &pipeline, const Key &key, Accept accept) {
     if constexpr (Mode == StdLookup::Key) {
         const auto *value = items.findValue(key);
-        return value && pipeline(*value, accept);
+        const bool found = value && pipeline(*value, accept);
+        if constexpr (Checked) {
+            if (UNEXPECTED(!found)) {
+                throwError("Undefined std container key");
+            }
+        }
+        return found;
     } else {
-        // A filtered slice reports an upper bound, sufficient to reject misses.
-        if (key < 0 || key >= static_cast<Int>(items.size())) {
-            return false;
+        if constexpr (!Checked) {
+            // A filtered slice reports an upper bound, sufficient to reject misses.
+            if (key < 0 || key >= static_cast<Int>(items.size())) {
+                return false;
+            }
         }
         if constexpr (Mode == StdLookup::Index) {
+            if constexpr (Checked) {
+                // A slice must validate against its own length before translating the index.
+                safeIndex(key, static_cast<Int>(items.size()));
+            }
             return pipeline(items.offsetGet(key), accept);
         } else {
-            Int remaining = key;
-            return findStdValue<false>(items, pipeline, [&](const auto &value) {
-                return remaining-- == 0 && accept(value);
+            Int size = 0;
+            const bool found = findStdValue<false>(items, pipeline, [&](const auto &value) {
+                return size++ == key && accept(value);
             });
+            if constexpr (Checked) {
+                // On a miss the error reports the exact number of survivors,
+                // including for negative indices and empty windows.
+                if (UNEXPECTED(!found)) {
+                    safeIndex(key, size);
+                }
+            }
+            return found;
         }
     }
 }
 }  // namespace detail
+
+template <StdLookup Mode, typename Output, typename Container, typename Pipeline, typename Key>
+inline Output stdOffsetGetFused(const Container &items, Pipeline pipeline, const Key &key) {
+    Output result{};
+    detail::lookupStdValue<Mode, true>(items, pipeline, key, [&](const Output &value) {
+        result = value;
+        return true;
+    });
+    return result;
+}
 
 template <StdLookup Mode, typename Container, typename Pipeline, typename Key>
 inline bool stdKeyExistsFused(const Container &items, Pipeline pipeline, const Key &key) {
