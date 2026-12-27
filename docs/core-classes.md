@@ -50,6 +50,8 @@ String normalized = name.lower().trim();
 用 `std::writeBuffer()` 组装字节，再用 `toString()` 得到不可变的字符串快照。
 已知数据包大小时，可用 `std::writeBuffer($capacity)` 预留指定字节数。写入超过预留容量时自动扩容。
 `clear()` 将长度和游标归零并保留当前容量。独占时复用原内存，共享时分配同容量的空存储，无需复制旧数据。
+`truncate($length)` 保留指定长度的前缀和当前容量。`ReadBuffer::slice($length)` 消费父缓冲区中的字节并共享底层字符串，子视图独立定位。
+整数读写支持 `Bin::UVarInt`（无符号 LEB128）和 `Bin::VarInt`（ZigZag 加无符号 LEB128）。
 
 ## Array
 

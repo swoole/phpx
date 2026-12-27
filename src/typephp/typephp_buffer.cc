@@ -6,11 +6,16 @@
 
 namespace {
 // Both handlers locate Stream at the same offset relative to zend_object.
-// Only a writer owns spare capacity.
 struct Stream {
     zend_string *data;
     size_t position;
     zend_object object;
+};
+
+struct Reader {
+    size_t offset;
+    size_t length;
+    Stream stream;
 };
 
 struct Writer {
@@ -28,6 +33,23 @@ Stream *stream(zend_object *obj) {
     return reinterpret_cast<Stream *>(reinterpret_cast<char *>(obj) - XtOffsetOf(Stream, object));
 }
 
+Reader *reader(Stream *b) {
+    ZEND_ASSERT(b->object.ce == reader_ce);
+    return reinterpret_cast<Reader *>(reinterpret_cast<char *>(b) - XtOffsetOf(Reader, stream));
+}
+
+size_t lengthOf(Stream *b) {
+    return b->object.ce == reader_ce ? reader(b)->length : ZSTR_LEN(b->data);
+}
+
+zend_string *snapshot(Stream *b) {
+    size_t length = lengthOf(b);
+    if (length == ZSTR_LEN(b->data)) {
+        return zend_string_copy(b->data);
+    }
+    return zend_string_init(ZSTR_VAL(b->data) + reader(b)->offset, length, false);
+}
+
 Writer *writer(Stream *b) {
     ZEND_ASSERT(b->object.ce == writer_ce);
     return reinterpret_cast<Writer *>(reinterpret_cast<char *>(b) - XtOffsetOf(Writer, stream));
@@ -40,7 +62,9 @@ zend_object *allocate(zend_class_entry *ce) {
         w->capacity = 0;
         b = &w->stream;
     } else {
-        b = static_cast<Stream *>(zend_object_alloc(sizeof(Stream), ce));
+        auto *r = static_cast<Reader *>(zend_object_alloc(sizeof(Reader), ce));
+        r->offset = r->length = 0;
+        b = &r->stream;
     }
     zend_object_std_init(&b->object, ce);
     object_properties_init(&b->object, ce);
@@ -61,13 +85,16 @@ zend_object *duplicate(zend_object *obj) {
     copy->position = b->position;
     if (obj->ce == writer_ce) {
         writer(copy)->capacity = writer(b)->capacity;
+    } else {
+        reader(copy)->offset = reader(b)->offset;
+        reader(copy)->length = reader(b)->length;
     }
     zend_objects_clone_members(&copy->object, obj);
     return &copy->object;
 }
 
 void moveCursor(Stream *b, zend_long offset, zend_long whence) {
-    size_t end = ZSTR_LEN(b->data);
+    size_t end = lengthOf(b);
     size_t base;
     switch (whence) {
     case SEEK_SET:
@@ -92,25 +119,41 @@ void moveCursor(Stream *b, zend_long offset, zend_long whence) {
 }
 
 const char *take(Stream *b, size_t count) {
-    if (UNEXPECTED(count > ZSTR_LEN(b->data) - b->position)) {
+    if (UNEXPECTED(count > reader(b)->length - b->position)) {
         zend_throw_exception(spl_ce_UnderflowException, "Not enough bytes in ReadBuffer", 0);
         return nullptr;
     }
-    const char *p = ZSTR_VAL(b->data) + b->position;
+    const char *p = ZSTR_VAL(b->data) + reader(b)->offset + b->position;
     b->position += count;
     return p;
 }
 
-zend_string *readString(Stream *b, zend_long length) {
+const char *takeBytes(Stream *b, zend_long length) {
     if (length < 0) {
         zend_value_error("Buffer read length must be non-negative");
         return nullptr;
     }
-    size_t count = static_cast<size_t>(length);
-    const char *p = take(b, count);
+    return take(b, static_cast<size_t>(length));
+}
+
+zend_object *sliceBytes(Stream *b, zend_long length) {
+    const size_t start = reader(b)->offset + b->position;
+    if (!takeBytes(b, length)) {
+        return nullptr;
+    }
+    auto *view = stream(allocate(reader_ce));
+    view->data = zend_string_copy(b->data);
+    reader(view)->offset = start;
+    reader(view)->length = length;
+    return &view->object;
+}
+
+zend_string *readString(Stream *b, zend_long length) {
+    const char *p = takeBytes(b, length);
     if (!p) {
         return nullptr;
     }
+    const size_t count = static_cast<size_t>(length);
     return count == ZSTR_LEN(b->data) ? zend_string_copy(b->data) : zend_string_init(p, count, false);
 }
 
@@ -152,21 +195,29 @@ void reserveBytes(Stream *b, zend_long size) {
     }
 }
 
-void clearBytes(Stream *b) {
-    b->position = 0;
+void truncateBytes(Stream *b, zend_long length) {
+    if (length < 0 || static_cast<size_t>(length) > ZSTR_LEN(b->data)) {
+        zend_value_error("Buffer truncation length is out of range");
+        return;
+    }
+    const size_t keep = static_cast<size_t>(length);
+    b->position = std::min(b->position, keep);
     const size_t capacity = writer(b)->capacity;
-    if (capacity == 0) {
+    if (capacity == 0 || (keep && keep == ZSTR_LEN(b->data))) {
         return;
     }
     if (shared(b->data)) {
-        // Detach without copying the bytes being discarded.
+        // Only the retained prefix needs to survive separation.
         auto *old = b->data;
         b->data = zend_string_alloc(capacity, false);
+        if (keep) {
+            memcpy(ZSTR_VAL(b->data), ZSTR_VAL(old), keep);
+        }
         zend_string_release(old);
     } else {
         zend_string_forget_hash_val(b->data);
     }
-    commit(b, 0);
+    commit(b, keep);
 }
 
 // Only a non-empty write materializes a gap left by seek().
@@ -248,13 +299,19 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(read_bytes_info, 0, 0, IS_STRING, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, length, IS_LONG, 1, "null")
 ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(slice_info, 0, 1, ReadBuffer, 0)
+    ZEND_ARG_TYPE_INFO(0, length, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(truncate_info, 0, 1, IS_VOID, 0)
+    ZEND_ARG_TYPE_INFO(0, length, IS_LONG, 0)
+ZEND_END_ARG_INFO()
 
 PHP_METHOD(TypePhpBuffer, __construct) {
     zend_throw_error(nullptr, "Use std::readBuffer($str) or std::writeBuffer() to create a buffer");
 }
 PHP_METHOD(TypePhpBuffer, length) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_LONG(ZSTR_LEN(stream(Z_OBJ_P(ZEND_THIS))->data));
+    RETURN_LONG(lengthOf(stream(Z_OBJ_P(ZEND_THIS))));
 }
 PHP_METHOD(TypePhpBuffer, tell) {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -275,17 +332,17 @@ PHP_METHOD(TypePhpBuffer, seek) {
 }
 PHP_METHOD(TypePhpBuffer, toString) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_STR_COPY(stream(Z_OBJ_P(ZEND_THIS))->data);
+    RETURN_STR(snapshot(stream(Z_OBJ_P(ZEND_THIS))));
 }
 PHP_METHOD(TypePhpBuffer, remaining) {
     ZEND_PARSE_PARAMETERS_NONE();
     auto *b = stream(Z_OBJ_P(ZEND_THIS));
-    RETURN_LONG(ZSTR_LEN(b->data) - b->position);
+    RETURN_LONG(reader(b)->length - b->position);
 }
 PHP_METHOD(TypePhpBuffer, eof) {
     ZEND_PARSE_PARAMETERS_NONE();
     auto *b = stream(Z_OBJ_P(ZEND_THIS));
-    RETURN_BOOL(b->position == ZSTR_LEN(b->data));
+    RETURN_BOOL(b->position == reader(b)->length);
 }
 PHP_METHOD(TypePhpBuffer, readBytes) {
     zend_long length = 0;
@@ -295,9 +352,18 @@ PHP_METHOD(TypePhpBuffer, readBytes) {
         Z_PARAM_LONG_OR_NULL(length, all)
     ZEND_PARSE_PARAMETERS_END();
     auto *b = stream(Z_OBJ_P(ZEND_THIS));
-    auto *str = readString(b, all ? static_cast<zend_long>(ZSTR_LEN(b->data) - b->position) : length);
+    auto *str = readString(b, all ? static_cast<zend_long>(reader(b)->length - b->position) : length);
     if (str) {
         RETURN_STR(str);
+    }
+}
+PHP_METHOD(TypePhpBuffer, slice) {
+    zend_long length;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_LONG(length)
+    ZEND_PARSE_PARAMETERS_END();
+    if (auto *view = sliceBytes(stream(Z_OBJ_P(ZEND_THIS)), length)) {
+        RETURN_OBJ(view);
     }
 }
 PHP_METHOD(TypePhpBuffer, readByte) {
@@ -312,7 +378,14 @@ PHP_METHOD(TypePhpBuffer, capacity) {
 }
 PHP_METHOD(TypePhpBuffer, clear) {
     ZEND_PARSE_PARAMETERS_NONE();
-    clearBytes(stream(Z_OBJ_P(ZEND_THIS)));
+    truncateBytes(stream(Z_OBJ_P(ZEND_THIS)), 0);
+}
+PHP_METHOD(TypePhpBuffer, truncate) {
+    zend_long length;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_LONG(length)
+    ZEND_PARSE_PARAMETERS_END();
+    truncateBytes(stream(Z_OBJ_P(ZEND_THIS)), length);
 }
 PHP_METHOD(TypePhpBuffer, reserve) {
     zend_long size;
@@ -356,6 +429,7 @@ const zend_function_entry reader_methods[] = {
     PHP_ME(TypePhpBuffer, eof, eof_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, readByte, size_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, readBytes, read_bytes_info, ZEND_ACC_PUBLIC)
+    PHP_ME(TypePhpBuffer, slice, slice_info, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
@@ -369,6 +443,7 @@ const zend_function_entry writer_methods[] = {
     PHP_MALIAS(TypePhpBuffer, __toString, toString, string_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, capacity, size_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, clear, void_info, ZEND_ACC_PUBLIC)
+    PHP_ME(TypePhpBuffer, truncate, truncate_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, reserve, reserve_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, writeByte, write_byte_info, ZEND_ACC_PUBLIC)
     PHP_ME(TypePhpBuffer, writeBytes, write_bytes_info, ZEND_ACC_PUBLIC)
@@ -411,7 +486,8 @@ zend_result typephp_register_buffer_class() {
             return FAILURE;
         }
     }
-    reader_ce = registerStream("ReadBuffer", reader_methods, reader_handlers, XtOffsetOf(Stream, object));
+    reader_ce = registerStream("ReadBuffer", reader_methods, reader_handlers,
+                               XtOffsetOf(Reader, stream) + XtOffsetOf(Stream, object));
     writer_ce = registerStream("WriteBuffer", writer_methods, writer_handlers,
                                XtOffsetOf(Writer, stream) + XtOffsetOf(Stream, object));
     ++registrations;
@@ -446,19 +522,24 @@ Object createReader(const Variant &value) {
     }
     auto *b = stream(allocate(reader_ce));
     b->data = zend_string_copy(Z_STR_P(value.unwrap_ptr()));
+    reader(b)->length = ZSTR_LEN(b->data);
     return Object(&b->object, Ctor::Move);
 }
 Int length(const Variant &self) {
-    return ZSTR_LEN(checked(self)->data);
+    return lengthOf(checked(self));
 }
 Int capacity(const Variant &self) {
     return writer(checked(self, writer_ce))->capacity;
 }
 String toString(const Variant &self) {
-    return String(zend_string_copy(checked(self)->data), Ctor::Move);
+    return String(snapshot(checked(self)), Ctor::Move);
 }
 void clear(const Variant &self) {
-    clearBytes(checked(self, writer_ce));
+    truncateBytes(checked(self, writer_ce), 0);
+}
+void truncate(const Variant &self, Int length) {
+    truncateBytes(checked(self, writer_ce), length);
+    throwErrorIfOccurred();
 }
 void reserve(const Variant &self, Int size) {
     reserveBytes(checked(self, writer_ce), size);
@@ -476,19 +557,73 @@ void rewind(const Variant &self) {
 }
 Int remaining(const Variant &self) {
     auto *b = checked(self, reader_ce);
-    return ZSTR_LEN(b->data) - b->position;
+    return reader(b)->length - b->position;
 }
 bool eof(const Variant &self) {
     return remaining(self) == 0;
 }
 String readBytes(const Variant &self) {
     auto *b = checked(self, reader_ce);
-    return String(readString(b, ZSTR_LEN(b->data) - b->position), Ctor::Move);
+    return String(readString(b, reader(b)->length - b->position), Ctor::Move);
 }
 String readBytes(const Variant &self, Int length) {
     auto *str = readString(checked(self, reader_ce), length);
     throwErrorIfOccurred();
     return String(str, Ctor::Move);
+}
+Object slice(const Variant &self, Int length) {
+    auto *view = sliceBytes(checked(self, reader_ce), length);
+    throwErrorIfOccurred();
+    return Object(view, Ctor::Move);
+}
+void transfer(const Variant &dst, const Variant &src) {
+    transfer(dst, src, remaining(src));
+}
+void transfer(const Variant &dst, const Variant &src, Int length) {
+    // Match writeBytes(readBytes(n)): consume the read even if the write fails.
+    const char *data = takeBytes(checked(src, reader_ce), length);
+    throwErrorIfOccurred();
+    auto *out = checked(dst, writer_ce);
+    if (length) {
+        // The reader owns the source string even when put() separates an alias.
+        char *dest = put(out, length);
+        throwErrorIfOccurred();
+        memcpy(dest, data, length);
+    }
+}
+Int readUVarInt(const Variant &self) {
+    auto *b = checked(self, reader_ce);
+    const auto *r = reader(b);
+    const auto *data = reinterpret_cast<const unsigned char *>(ZSTR_VAL(b->data) + r->offset + b->position);
+    const size_t available = r->length - b->position;
+    uint64_t bits = 0;
+    // Commit the cursor only after the terminator and the 64-bit bound are checked.
+    for (size_t i = 0; i < 10 && i < available; ++i) {
+        const uint8_t byte = data[i];
+        if (i == 9 && byte > 1) {
+            throwExceptionEx(zend_ce_value_error, 0, "Variable-length integer exceeds 64 bits");
+        }
+        bits |= static_cast<uint64_t>(byte & 0x7f) << (i * 7);
+        if (!(byte & 0x80)) {
+            b->position += i + 1;
+            Int result;
+            memcpy(&result, &bits, sizeof(result));
+            return result;
+        }
+    }
+    throwExceptionEx(spl_ce_UnderflowException, 0, "Incomplete variable-length integer");
+    return 0;
+}
+void writeUVarInt(const Variant &self, Int value) {
+    auto bits = static_cast<uint64_t>(value);
+    unsigned char encoded[10];
+    size_t count = 0;
+    while (bits >= 0x80) {
+        encoded[count++] = static_cast<unsigned char>(bits | 0x80);
+        bits >>= 7;
+    }
+    encoded[count++] = static_cast<unsigned char>(bits);
+    memcpy(detail::writeField(self, count), encoded, count);
 }
 void writeBytes(const Variant &self, const String &data) {
     writeString(checked(self, writer_ce), data.str());

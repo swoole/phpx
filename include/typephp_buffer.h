@@ -16,6 +16,7 @@ PHPX_API Int length(const Variant &self);
 PHPX_API Int capacity(const Variant &self);
 PHPX_API void reserve(const Variant &self, Int size);
 PHPX_API void clear(const Variant &self);
+PHPX_API void truncate(const Variant &self, Int length);
 PHPX_API void seek(const Variant &self, Int offset, Int whence = SEEK_SET);
 PHPX_API Int tell(const Variant &self);
 PHPX_API void rewind(const Variant &self);
@@ -24,6 +25,11 @@ PHPX_API bool eof(const Variant &self);
 PHPX_API String toString(const Variant &self);
 PHPX_API String readBytes(const Variant &self);
 PHPX_API String readBytes(const Variant &self, Int length);
+PHPX_API Object slice(const Variant &self, Int length);
+PHPX_API void transfer(const Variant &dst, const Variant &src);
+PHPX_API void transfer(const Variant &dst, const Variant &src, Int length);
+PHPX_API Int readUVarInt(const Variant &self);
+PHPX_API void writeUVarInt(const Variant &self, Int value);
 PHPX_API void writeBytes(const Variant &self, const String &data);
 PHPX_API void fill(const Variant &self, Int value, Int length);
 
@@ -67,6 +73,20 @@ inline Float readFloat(const Variant &self) {
 template <typename T, binary::Order Order>
 inline void writeFloat(const Variant &self, Float value) {
     binary::writeFloat<T, Order>(detail::writeField(self, sizeof(T)), value);
+}
+
+inline Int readVarInt(const Variant &self) {
+    const auto bits = static_cast<uint64_t>(readUVarInt(self));
+    const Int magnitude = static_cast<Int>(bits >> 1);
+    return (bits & 1) ? -1 - magnitude : magnitude;
+}
+
+inline void writeVarInt(const Variant &self, Int value) {
+    // Shift unsigned bits so that INT64_MIN is well defined.
+    const uint64_t bits = (static_cast<uint64_t>(value) << 1) ^ (uint64_t{0} - (value < 0));
+    Int encoded;
+    memcpy(&encoded, &bits, sizeof(encoded));
+    writeUVarInt(self, encoded);
 }
 
 inline Int readByte(const Variant &self) {

@@ -77,6 +77,40 @@ TEST(typephp_buffer, clear_detaches_shared_storage_and_reuses_the_full_capacity)
     EXPECT_EQ(php::buffer::toString(w).str(), empty);
 }
 
+TEST(typephp_buffer, slices_share_bytes_with_independent_bounds) {
+    php::String source("01234567");
+    auto parent = php::buffer::createReader(source);
+    php::buffer::seek(parent, 2);
+    auto view = php::buffer::slice(parent, 4);
+    EXPECT_EQ(php::buffer::tell(parent), 6);
+    EXPECT_EQ(php::buffer::tell(view), 0);
+    EXPECT_EQ(php::buffer::length(view), 4);
+    EXPECT_EQ(php::buffer::detail::readField(view, 1), ZSTR_VAL(source.str()) + 2);
+    auto child = php::buffer::slice(view, 2);
+    EXPECT_EQ(php::buffer::detail::readField(child, 1), ZSTR_VAL(source.str()) + 3);
+    EXPECT_EQ(php::buffer::toString(child).toStdString(), "34");
+    EXPECT_EQ(php::buffer::readBytes(child).toStdString(), "4");
+    EXPECT_TRUE(php::buffer::eof(child));
+    EXPECT_EQ(php::buffer::readBytes(view).toStdString(), "5");
+    EXPECT_EQ(php::buffer::readBytes(parent).toStdString(), "67");
+}
+
+TEST(typephp_buffer, truncate_preserves_capacity_and_only_detaches_shared_writes) {
+    auto w = php::buffer::createWriter(32);
+    php::buffer::writeBytes(w, php::String("abcde"));
+    auto *data = php::buffer::toString(w).str();
+    php::buffer::truncate(w, 4);
+    EXPECT_EQ(php::buffer::toString(w).str(), data);
+    EXPECT_EQ(php::buffer::tell(w), 4);
+    auto snapshot = php::buffer::toString(w);
+    php::buffer::seek(w, 1);
+    php::buffer::truncate(w, 2);
+    EXPECT_EQ(php::buffer::tell(w), 1);
+    EXPECT_EQ(php::buffer::capacity(w), 32);
+    EXPECT_EQ(php::buffer::toString(w).toStdString(), "ab");
+    EXPECT_EQ(snapshot.toStdString(), "abcd");
+}
+
 TEST(typephp_buffer, sparse_seek_only_allocates_when_writing) {
     auto w = php::buffer::createWriter();
     php::buffer::seek(w, 1024);
