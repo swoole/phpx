@@ -403,3 +403,45 @@ TEST(array_hotpaths, key_length_reduction_retries_on_integer_keys_and_overflow) 
     EXPECT_EQ(key.toStdString(), "original");
     EXPECT_EQ(last.toInt(), 91);
 }
+
+TEST(array_hotpaths, counted_offsets_use_element_count_and_preserve_holes) {
+    Array values(ArrayList{4, 9, 3});
+    values.offsetUnset(Variant(1));
+    auto *slot = typephp_probe_count_offset(values, values, 1);
+    ASSERT_NE(slot, nullptr);
+    EXPECT_EQ(slot, php::undef());
+    Int sum = 10;
+    Int cursor = 0;
+    EXPECT_FALSE(typephp_try_sum_range(values, cursor, values, sum));
+    EXPECT_EQ(cursor, 0);
+    EXPECT_EQ(sum, 10);
+
+    Array sparse;
+    sparse.assignInteger(-1L, 5);
+    sparse.assignInteger(8L, 12);
+    slot = typephp_probe_count_offset(sparse, sparse, 3);
+    ASSERT_NE(slot, nullptr);
+    ASSERT_EQ(Z_TYPE_P(slot), IS_LONG);
+    EXPECT_EQ(Z_LVAL_P(slot), 5);
+}
+
+TEST(array_hotpaths, cast_lengths_commit_only_after_success) {
+    Variant minimum(ZEND_LONG_MIN);
+    auto length = typephp_cast_length(minimum.const_ptr());
+    EXPECT_TRUE(length.valid);
+    EXPECT_EQ(length.value, static_cast<Int>(std::to_string(ZEND_LONG_MIN).size()));
+    Array values(ArrayList{-11, 0, String("a\0b", 3)});
+    Int total = ZEND_LONG_MAX - 4;
+    Variant last("original");
+    EXPECT_FALSE(typephp_try_sum_lengths(values, total, last));
+    EXPECT_EQ(total, ZEND_LONG_MAX - 4);
+    EXPECT_EQ(last.toStdString(), "original");
+    total = 4;
+    EXPECT_TRUE(typephp_try_sum_lengths(values, total, last));
+    EXPECT_EQ(total, 11);
+    EXPECT_EQ(last.toStdString(), std::string("a\0b", 3));
+    values.append(false);
+    EXPECT_FALSE(typephp_try_sum_lengths(values, total, last));
+    EXPECT_EQ(total, 11);
+    EXPECT_EQ(last.toStdString(), std::string("a\0b", 3));
+}

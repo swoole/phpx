@@ -332,9 +332,8 @@ static zend_always_inline bool typephp_try_read_integer(php::Int &out, const php
 // The step touches only the temporary accumulator. On a guard miss the
 // original loop starts with all bindings intact, even after a continue.
 template <typename Step>
-static zend_always_inline bool typephp_try_fold_integers(const php::Variant &source, php::Int &sum,
+static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::Int &sum,
                                                          php::Variant &target, Step step, php::Variant *key = nullptr) {
-    const auto *base = source.const_ptr();
     if (Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
         (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_DOUBLE))) {
         return false;
@@ -367,6 +366,12 @@ static zend_always_inline bool typephp_try_fold_integers(const php::Variant &sou
         sum = total;
     }
     return true;
+}
+
+template <typename Step>
+static zend_always_inline bool typephp_try_fold_integers(const php::Variant &source, php::Int &sum,
+                                                         php::Variant &target, Step step, php::Variant *key = nullptr) {
+    return typephp_try_fold_integers(source.const_ptr(), sum, target, step, key);
 }
 
 // Bounds and the last binding become observable together. A later mixed
@@ -416,9 +421,9 @@ static inline bool typephp_try_sum_counted(const php::Array &source, php::Int &s
     return true;
 }
 
-static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source, php::Int &sum,
+static zend_always_inline bool typephp_try_sum_packed(const zval *source, php::Int &sum,
                                                      php::Variant &target, php::Variant *key = nullptr) {
-    if (!source.isArray() || source.array()->nNumUsed > 64) {
+    if (!source || Z_TYPE_P(source) != IS_ARRAY || Z_ARRVAL_P(source)->nNumUsed > 64) {
         return false;
     }
     return typephp_try_fold_integers(source, sum, target, [](php::Int &total, php::Int value) {
@@ -427,10 +432,16 @@ static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source
     }, key);
 }
 
+static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source, php::Int &sum,
+                                                     php::Variant &target, php::Variant *key = nullptr) {
+    return typephp_try_sum_packed(source.const_ptr(), sum, target, key);
+}
+
 // No assignment is observable during a pure property reduction. Only replace
 // an existing object if it cannot be destroyed by the first iteration.
-static inline bool typephp_try_sum_property(const php::Array &source, php::Int &sum, php::Object &target,
-                                             zend_class_entry *expected, uint32_t offset) {
+template <typename Step>
+static inline bool typephp_try_each_property(const php::Array &source, php::Object &target,
+                                              zend_class_entry *expected, uint32_t offset, Step step) {
     if (!source.isArray() || EG(exception)) {
         return false;
     }
@@ -442,17 +453,73 @@ static inline bool typephp_try_sum_property(const php::Array &source, php::Int &
     if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table)) {
         return false;
     }
-    php::Int total = sum;
     for (uint32_t i = 0; i < table->nNumUsed; ++i) {
         const auto *field = php::detail::plainProperty<false>(&table->arPacked[i], expected, offset);
-        if (!field || Z_TYPE_P(field) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(field), &total)) {
+        if (!field || Z_TYPE_P(field) != IS_LONG || !step(&table->arPacked[i], field)) {
             return false;
         }
     }
     if (table->nNumUsed) {
         php::detail::tryAssignPlainValue(out, &table->arPacked[table->nNumUsed - 1]);
-        sum = total;
     }
+    return true;
+}
+
+static inline bool typephp_try_sum_property(const php::Array &source, php::Int &sum, php::Object &target,
+                                             zend_class_entry *expected, uint32_t offset) {
+    auto total = sum;
+    if (!typephp_try_each_property(source, target, expected, offset, [&](const zval *, const zval *field) {
+            return !php::detail::intAddOverflow(total, Z_LVAL_P(field), &total);
+        })) {
+        return false;
+    }
+    sum = total;
+    return true;
+}
+
+template <typename Predicate>
+static inline bool typephp_try_count_property(const php::Array &source, php::Int &count, php::Object &target,
+                                               zend_class_entry *expected, uint32_t offset, Predicate test) {
+    auto total = count;
+    if (!typephp_try_each_property(source, target, expected, offset, [&](const zval *, const zval *field) {
+            return !test(Z_LVAL_P(field)) || !php::detail::intAddOverflow(total, 1, &total);
+        })) {
+        return false;
+    }
+    count = total;
+    return true;
+}
+
+// Build privately. A late hook, reference or subclass must see the original
+// destination and iteration variable when the ordinary loop is replayed.
+static inline bool typephp_try_project_property(
+    const php::Array &source, php::Array &dest, php::Object &target, zend_class_entry *expected,
+    uint32_t offset, zend_class_entry *keyClass = nullptr, uint32_t keyOffset = 0) {
+    if (!source.isArray() || !dest.isArray() || source.array() == dest.array() ||
+        !HT_IS_PACKED(source.array()) || source.array()->nNumUsed == 0 || source.array()->nNumUsed > 4096 ||
+        dest.array()->nNumUsed || (dest.array()->nNextFreeElement != ZEND_LONG_MIN && dest.array()->nNextFreeElement != 0)) {
+        return false;
+    }
+    auto *result = zend_new_array(source.array()->nNumUsed);
+    bool ok = typephp_try_each_property(source, target, expected, offset, [&](const zval *object, const zval *field) {
+        zval value;
+        ZVAL_LONG(&value, Z_LVAL_P(field));
+        if (!keyClass) {
+            zend_hash_next_index_insert_new(result, &value);
+            return true;
+        }
+        const auto *key = php::detail::plainProperty<false>(object, keyClass, keyOffset);
+        if (!key || Z_TYPE_P(key) != IS_LONG) {
+            return false;
+        }
+        zend_hash_index_update(result, Z_LVAL_P(key), &value);
+        return true;
+    });
+    if (!ok) {
+        zend_array_destroy(result);
+        return false;
+    }
+    dest = php::Array::adoptArray(result);
     return true;
 }
 
@@ -511,6 +578,56 @@ struct TypePhpIntegerTerm {
     php::Int value;
     bool valid;
 };
+
+// strlen((string) $value) can consume integers and strings without
+// allocating a temporary zend_string. Magnitude is unsigned for LONG_MIN.
+static zend_always_inline TypePhpIntegerTerm typephp_cast_length(
+    const zval *value, TypePhpIntegerTerm missing = {0, false}) {
+    if (!value) {
+        return {0, false};
+    }
+    if (Z_TYPE_P(value) <= IS_NULL) {
+        return missing;
+    }
+    if (Z_TYPE_P(value) == IS_STRING) {
+        return {static_cast<php::Int>(Z_STRLEN_P(value)), true};
+    }
+    if (Z_TYPE_P(value) != IS_LONG) {
+        return {0, false};
+    }
+    const auto number = Z_LVAL_P(value);
+    zend_ulong magnitude = static_cast<zend_ulong>(number);
+    if (number < 0) {
+        magnitude = 0 - magnitude;
+    }
+    php::Int length = 1 + (number < 0);
+    while (magnitude >= 10) {
+        magnitude /= 10;
+        ++length;
+    }
+    return {length, true};
+}
+
+static inline bool typephp_try_sum_lengths(const php::Array &source, php::Int &sum, php::Variant &target) {
+    if (!source.isArray() || Z_TYPE_P(target.ptr()) > IS_STRING || EG(exception)) {
+        return false;
+    }
+    php::Int total = sum;
+    zval *last = nullptr;
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(source.array(), entry) {
+        const auto term = typephp_cast_length(entry);
+        if (!term.valid || php::detail::intAddOverflow(total, term.value, &total)) {
+            return false;
+        }
+        last = entry;
+    } ZEND_HASH_FOREACH_END();
+    if (last) {
+        php::detail::tryAssignPlainValue(target.ptr(), last);
+        sum = total;
+    }
+    return true;
+}
 
 template <typename... Keys>
 static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, Keys... keys) {
@@ -1122,6 +1239,59 @@ static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cur
     sum = total;
     cursor = end;
     return true;
+}
+
+template <typename... Keys>
+static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, const php::Array &limit,
+                                         php::Int &sum, const Keys &...keys) {
+    const auto end = typephp_array_count_term(limit);
+    return end.valid && typephp_try_sum_range(source, cursor, end.value, sum, keys...);
+}
+
+// count($a) - n is a numeric offset, even on sparse or associative tables.
+static zend_always_inline const zval *typephp_probe_count_offset(const php::Array &source,
+                                                                 const php::Array &base, php::Int distance) {
+    if (&source == &base && source.isArray() && HT_IS_PACKED(source.array()) && distance > 0) {
+        auto *table = source.array();
+        const auto index = static_cast<php::Int>(table->nNumOfElements) - distance;
+        if (index >= 0 && Z_TYPE(table->arPacked[index]) == IS_LONG) {
+            return &table->arPacked[index];
+        }
+    }
+    const auto end = typephp_array_count_term(base);
+    php::Int index;
+    return end.valid && !php::detail::intSubOverflow(end.value, distance, &index)
+        ? typephp_probe_integer_dim(source, index) : nullptr;
+}
+
+// Missing fields can make the two column arrays differ in length or shift
+// their alignment. Replay both calls before attempting any conversion.
+template <typename Key, typename Value, typename Fallback>
+static inline php::Array typephp_combine_columns(const php::Array &rows, Key index, Value field, Fallback fallback) {
+    if (!rows.isArray() || EG(exception)) {
+        return fallback();
+    }
+    auto *table = rows.array();
+    auto result = php::Array::adoptArray(zend_new_array(zend_hash_num_elements(table)));
+    zval *row;
+    ZEND_HASH_FOREACH_VAL(table, row) {
+        const auto *key = php::detail::probeDim(row, index);
+        const auto *value = php::detail::probeDim(row, field);
+        // EG(uninitialized_zval) is null too. Distinguish its address from
+        // an actual null field, which array_column must include.
+        if (!key || !value || value == php::undef() || Z_TYPE_P(value) > IS_STRING ||
+            (Z_TYPE_P(key) != IS_LONG && Z_TYPE_P(key) != IS_STRING)) {
+            return fallback();
+        }
+        zval copy;
+        ZVAL_COPY(&copy, value);
+        if (Z_TYPE_P(key) == IS_LONG) {
+            zend_hash_index_update(result.array(), Z_LVAL_P(key), &copy);
+        } else {
+            zend_symtable_update(result.array(), Z_STR_P(key), &copy);
+        }
+    } ZEND_HASH_FOREACH_END();
+    return result;
 }
 
 template <bool KeepNull, typename Key>
