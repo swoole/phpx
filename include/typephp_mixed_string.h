@@ -179,6 +179,27 @@ static inline php::Int typephp_mixed_strlen(TypePhpBuiltinResolver resolve, cons
     return php::call(resolve(), php::VarList{value}).toInt();
 }
 
+// No decoded bytes escape a length consumer. Invalid input must still
+// produce hex2bin's warning and pass its result to the original strlen.
+static inline php::Int typephp_hex2bin_length(TypePhpBuiltinResolver decode, TypePhpBuiltinResolver length,
+                                              const php::String &input) {
+    const size_t size = input.length();
+    if ((size & 1) == 0) {
+        const auto *bytes = reinterpret_cast<const unsigned char *>(input.data());
+        size_t i = 0;
+        for (; i < size; ++i) {
+            const unsigned c = bytes[i];
+            if (c - '0' > 9 && (c | 32u) - 'a' > 5) {
+                break;
+            }
+        }
+        if (i == size) {
+            return static_cast<php::Int>(size / 2);
+        }
+    }
+    return typephp_mixed_strlen(length, php::call(decode(), php::VarList{input}));
+}
+
 // The compiler supplies a nonempty literal byte set. A match starts a
 // suffix, while a miss must preserve the original strlen(false) behavior.
 static inline php::Int typephp_strpbrk_length(TypePhpBuiltinResolver resolve, const php::String &subject,

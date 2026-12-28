@@ -173,7 +173,7 @@ Array explode(const String &delimiter, const String &string, Int limit) {
 // implode
 // ========================
 
-String implode(const String &glue, const Array &pieces) {
+static String implodeWithConversions(const String &glue, const Array &pieces) {
     Variant result;
     {
         // Element conversion may invoke user code that replaces either input.
@@ -184,6 +184,49 @@ String implode(const String &glue, const Array &pieces) {
     // Include exceptions raised while releasing the last reference to an element.
     throwErrorIfOccurred();
     return String(result);
+}
+
+// A packed string list cannot invoke PHP between measuring and copying.
+// Leave conversions and references to php_implode with stable operands.
+String implode(const String &glue, const Array &pieces) {
+    if (UNEXPECTED(!pieces.isArray() || !glue.isString() || EG(exception))) {
+        return implodeWithConversions(glue, pieces);
+    }
+    auto *table = pieces.array();
+    if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || table->nNumUsed < 2) {
+        return implodeWithConversions(glue, pieces);
+    }
+    const size_t separator = glue.length();
+    size_t length = 0;
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        const auto &value = table->arPacked[i];
+        const size_t gap = i ? separator : 0;
+        if (Z_TYPE(value) != IS_STRING || gap > ZSTR_MAX_LEN - length || Z_STRLEN(value) > ZSTR_MAX_LEN - length - gap) {
+            return implodeWithConversions(glue, pieces);
+        }
+        length += gap + Z_STRLEN(value);
+    }
+    auto *result = zend_string_alloc(length, false);
+    auto *out = ZSTR_VAL(result);
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        if (i && separator) {
+            if (separator == 1) {
+                *out++ = glue.data()[0];
+            } else {
+                memcpy(out, glue.data(), separator);
+                out += separator;
+            }
+        }
+        const auto &value = table->arPacked[i];
+        if (Z_STRLEN(value) == 1) {
+            *out++ = Z_STRVAL(value)[0];
+        } else {
+            memcpy(out, Z_STRVAL(value), Z_STRLEN(value));
+            out += Z_STRLEN(value);
+        }
+    }
+    *out = '\0';
+    return String(result, Ctor::Move);
 }
 
 // ========================

@@ -2473,6 +2473,8 @@ static zend_always_inline auto consumeValue(Consume consume, php::Variant &base,
         php::Variant result;
         const bool found = php::exists(base, {{php::ArrayDimFetch, php::Variant(key)}}, result);
         return consume(found ? result.unwrap_ptr() : php::undef());
+    } else if constexpr (std::is_same_v<Key, zend_string *>) {
+        return consume(php::copyValue(base.item(php::String(key), false)).unwrap_ptr());
     } else {
         return consume(php::copyValue(base.item(key, false)).unwrap_ptr());
     }

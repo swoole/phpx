@@ -518,6 +518,18 @@ TEST(std_string, implode_propagates_error_handler_exceptions) {
     EXPECT_TRUE(caught);
 }
 
+TEST(std_string, bin2hex_binary_bytes) {
+    ASSERT_TRUE(fn::bin2hex(empty_string).empty());
+    ASSERT_EQ(fn::bin2hex(String("\0\x0f\x80\xff", 4)).toStdString(), "000f80ff");
+}
+
+TEST(std_string, implode_binary_strings) {
+    Array parts{String("A\0", 2), "", "x"};
+    ASSERT_EQ(fn::implode(String("\0:", 2), parts).toStdString(), std::string("A\0\0:\0:x", 7));
+    ASSERT_EQ(fn::implode(empty_string, parts).toStdString(), std::string("A\0x", 3));
+    ASSERT_TRUE(fn::implode(empty_string, Array{"", ""}).empty());
+}
+
 TEST(std_string, explode_implode) {
     auto parts = fn::explode(",", "a,b,c");
     ASSERT_EQ(parts.length(), 3);

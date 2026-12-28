@@ -201,30 +201,41 @@ static zend_always_inline zval *plainProperty(const zval *value, zend_class_entr
     return Z_PROP_FLAG_P(property) ? nullptr : property;
 }
 
+enum class IntegerStep { Next, Stop, Retry };
+
 } // namespace php::detail
 
-// A mixed local may contain a short packed row. Borrow it only while
-// every operation is pure. On failure replay the loop with its real cursor.
-static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source, php::Int &sum,
-                                                     php::Variant &target, php::Variant *key = nullptr) {
+// The step touches only the temporary accumulator. On a guard miss the
+// original loop starts with all bindings intact, even after a continue.
+template <typename Step>
+static zend_always_inline bool typephp_try_fold_integers(const php::Variant &source, php::Int &sum,
+                                                         php::Variant &target, Step step, php::Variant *key = nullptr) {
     const auto *base = source.const_ptr();
     if (Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
         (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_DOUBLE))) {
         return false;
     }
     const auto *table = Z_ARRVAL_P(base);
-    if (!HT_IS_PACKED(table) || table->nNumUsed > 64) {
+    if (!HT_IS_PACKED(table)) {
         return false;
     }
     php::Int total = sum;
+    uint32_t last = 0;
     for (uint32_t i = 0; i < table->nNumUsed; ++i) {
         const auto *slot = &table->arPacked[i];
-        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+        if (Z_TYPE_P(slot) != IS_LONG) {
             return false;
+        }
+        last = i;
+        auto result = step(total, Z_LVAL_P(slot));
+        if (result == php::detail::IntegerStep::Retry) {
+            return false;
+        }
+        if (result == php::detail::IntegerStep::Stop) {
+            break;
         }
     }
     if (table->nNumUsed) {
-        const auto last = table->nNumUsed - 1;
         if (key) {
             ZVAL_LONG(key->ptr(), last);
         }
@@ -232,6 +243,17 @@ static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source
         sum = total;
     }
     return true;
+}
+
+static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source, php::Int &sum,
+                                                     php::Variant &target, php::Variant *key = nullptr) {
+    if (!source.isArray() || source.array()->nNumUsed > 64) {
+        return false;
+    }
+    return typephp_try_fold_integers(source, sum, target, [](php::Int &total, php::Int value) {
+        using Step = php::detail::IntegerStep;
+        return php::detail::intAddOverflow(total, value, &total) ? Step::Retry : Step::Next;
+    }, key);
 }
 
 // No assignment is observable during a pure property reduction. Only replace
