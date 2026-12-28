@@ -1,6 +1,9 @@
 #pragma once
 
 #include <phpx.h>
+#ifndef PHPX_NANO
+#include <phpx_big_int.h>
+#endif
 #include <std/float16.h>
 #include <std/pack.h>
 #include <limits>
@@ -70,6 +73,60 @@ inline void writeInt(const Variant &self, Int value) {
     }
     binary::writeInteger<std::make_unsigned_t<T>, Order, Width>(detail::writeField(self, Width), value);
 }
+
+#ifndef PHPX_NANO
+// A single GMP word spans the entire field, including leading zero bytes.
+template <binary::Order Order>
+inline constexpr int bigIntEndian = Order == binary::Order::Big ? 1 : (Order == binary::Order::Little ? -1 : 0);
+
+template <size_t Width, bool Signed, binary::Order Order>
+inline Variant readBigInt(const Variant &self) {
+    static_assert((Width == 8 && !Signed) || Width == 16);
+    constexpr size_t bits = Width * CHAR_BIT;
+    const char *field = detail::readField(self, Width);
+    auto *number = new BigInt();
+    mpz_ptr value = number->value.get_mpz_t();
+    mpz_import(value, 1, 1, Width, bigIntEndian<Order>, 0, field);
+    if constexpr (Signed) {
+        if (mpz_tstbit(value, bits - 1)) {
+            mpz_class modulus;
+            mpz_setbit(modulus.get_mpz_t(), bits);
+            mpz_sub(value, value, modulus.get_mpz_t());
+        }
+    }
+    return Variant(number);
+}
+
+template <size_t Width, bool Signed, binary::Order Order>
+inline void writeBigInt(const Variant &self, Variant number) {
+    static_assert((Width == 8 && !Signed) || Width == 16);
+    constexpr size_t bits = Width * CHAR_BIT;
+    mpz_srcptr value = number.toBox<BigInt>()->value.get_mpz_t();
+    const int sign = mpz_sgn(value);
+    const size_t magnitude = mpz_sizeinbase(value, 2);
+    // The only signed value with a full-width magnitude is -2^(bits - 1).
+    const bool minimum = Signed && sign < 0 && magnitude == bits && mpz_divisible_2exp_p(value, bits - 1);
+    if (UNEXPECTED((!Signed && sign < 0) || (magnitude > bits - Signed && !minimum))) {
+        throwExceptionEx(zend_ce_value_error, 0, "BigInt is out of range for the binary format");
+    }
+
+    char *field = detail::writeField(self, Width);
+    if (sign == 0) {
+        // GMP exports zero words for zero, including when overwriting an existing field.
+        memset(field, 0, Width);
+        return;
+    }
+    if constexpr (Signed) {
+        if (sign < 0) {
+            mpz_class encoded;
+            mpz_fdiv_r_2exp(encoded.get_mpz_t(), value, bits);
+            mpz_export(field, nullptr, 1, Width, bigIntEndian<Order>, 0, encoded.get_mpz_t());
+            return;
+        }
+    }
+    mpz_export(field, nullptr, 1, Width, bigIntEndian<Order>, 0, value);
+}
+#endif
 
 template <typename T, binary::Order Order>
 inline Float readFloat(const Variant &self) {

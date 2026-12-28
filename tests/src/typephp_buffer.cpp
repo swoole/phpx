@@ -122,3 +122,30 @@ TEST(typephp_buffer, sparse_seek_only_allocates_when_writing) {
     php::buffer::writeByte(w, 255);
     EXPECT_EQ(php::buffer::toString(w).toStdString(), std::string(1024, '\0') + "\xff");
 }
+
+#ifndef PHPX_NANO
+TEST(typephp_buffer, bigint_fields_keep_unsigned_magnitudes_and_twos_complement) {
+    using php::binary::Order;
+    auto w = php::buffer::createWriter();
+    php::buffer::writeByte(w, 42);
+    auto x = php::BigInt::newInstance(php::Variant("18446744073709551615"));
+    php::buffer::writeBigInt<8, false, Order::Little>(w, x);
+    php::buffer::writeBigInt<16, false, Order::Big>(w, x);
+    auto y = php::toBigInt(php::Int{-2});
+    php::buffer::writeBigInt<16, true, Order::Little>(w, y);
+    EXPECT_EQ(y.toBox<php::BigInt>()->value.get_str(), "-2");
+    auto bytes = php::buffer::toString(w);
+    EXPECT_EQ(bytes.toStdString(), "*" + std::string(8, '\xff') + std::string(8, '\0') +
+                                       std::string(8, '\xff') + '\xfe' + std::string(15, '\xff'));
+
+    auto r = php::buffer::createReader(bytes);
+    php::buffer::seek(r, 1);
+    auto first = php::buffer::readBigInt<8, false, Order::Little>(r);
+    auto second = php::buffer::readBigInt<16, false, Order::Big>(r);
+    auto third = php::buffer::readBigInt<16, true, Order::Little>(r);
+    EXPECT_EQ(first.toBox<php::BigInt>()->value.get_str(), "18446744073709551615");
+    EXPECT_EQ(second.toBox<php::BigInt>()->value.get_str(), "18446744073709551615");
+    EXPECT_EQ(third.toBox<php::BigInt>()->value.get_str(), "-2");
+    EXPECT_TRUE(php::buffer::eof(r));
+}
+#endif

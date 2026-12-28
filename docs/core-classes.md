@@ -52,6 +52,7 @@ String normalized = name.lower().trim();
 `clear()` 将长度和游标归零并保留当前容量。独占时复用原内存，共享时分配同容量的空存储，无需复制旧数据。
 `truncate($length)` 保留指定长度的前缀和当前容量。`Std\ReadBuffer::slice($length)` 消费父缓冲区中的字节并共享底层字符串，子视图独立定位。
 24 位和 48 位整数分别使用 3 字节和 6 字节，支持有符号和无符号、本机序、大端序及小端序。
+大整数方法 `readBigInt()`、`writeBigInt()` 支持 `UInt64`、`Int128`、`UInt128`。GMP 直接导入、导出 8 或 16 字节，按字段范围检查写入值。
 整数读写支持 `Bin::UVarInt`（无符号 LEB128）和 `Bin::VarInt`（ZigZag 加无符号 LEB128）。
 `Bin::VLQ` 以高位组优先编码 64 位无符号整数。`Bin::BCD8` 至 `Bin::BCD64` 每字节保存两位十进制数字，字节序只影响字节排列。
 浮点读写还支持 `Float16` 和 `BFloat16`，从双精度直接舍入到目标格式，采用就近舍入、中点取偶。
