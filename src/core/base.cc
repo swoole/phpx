@@ -15,6 +15,7 @@
 */
 
 #include "phpx.h"
+#include "phpx_helper.h"
 #include "phpx_fake_scope_guard.h"
 #include "exception_state.h"
 #include "runtime_init.h"
@@ -345,6 +346,58 @@ static void box_dtor(zend_resource *res) {
 }
 
 THREAD_LOCAL static bool request_active = false;
+
+namespace detail {
+static constexpr size_t builtinCount = static_cast<size_t>(Builtin::Count);
+static PersistentCacheSlot<zend_function *> builtins[builtinCount]{};
+static constexpr const char *names[] = {"array_filter", "array_merge", "hash", "json_last_error_msg"};
+static_assert(sizeof(names) / sizeof(names[0]) == builtinCount);
+
+// Several compiled modules can share one PHPX library. Only permanent
+// modules participate, before request threads start and after they finish.
+static unsigned int builtinCacheOwners = 0;
+
+void registerBuiltinCache(int moduleType) noexcept {
+    if (moduleType == MODULE_PERSISTENT) {
+        ++builtinCacheOwners;
+    }
+}
+
+void unregisterBuiltinCache(int moduleType) noexcept {
+    if (moduleType == MODULE_PERSISTENT && builtinCacheOwners && --builtinCacheOwners == 0) {
+        for (auto &slot : builtins) {
+            resetPersistentCache(slot);
+        }
+    }
+}
+
+zend_function *findBuiltin(Builtin id) {
+    const auto index = static_cast<size_t>(id);
+    if (UNEXPECTED(index >= builtinCount)) {
+        return nullptr;
+    }
+    auto resolve = [index]() { return zend_fetch_function_str(names[index], strlen(names[index])); };
+    // Standalone embedders without a shutdown hook must not retain pointers.
+    // Cache only the function: Swoole can replace its handler and arg_info.
+    if (UNEXPECTED(!request_active || !builtinCacheOwners)) {
+        return resolve();
+    }
+    return getPersistentCache(builtins[index], resolve);
+}
+
+Variant callBuiltin(Builtin id, FixedArgs args) {
+    if (auto *fn = findBuiltin(id)) {
+        return call(fn, args);
+    }
+    // Keep the dynamic callback diagnostic for missing functions.
+    if (static_cast<size_t>(id) >= builtinCount) {
+        throwError("Invalid builtin function id");
+        return {};
+    }
+    return call(names[static_cast<size_t>(id)], args);
+}
+}  // namespace detail
+
 static int box_res_id = 0;
 #ifdef ZTS
 static std::once_flag process_init_once;

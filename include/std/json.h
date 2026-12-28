@@ -34,7 +34,12 @@ inline void clearJsonLastError() {
 }
 
 inline void throwJsonException(php_json_error_code code) {
-    Variant message = php::call(php::getFunction(String("json_last_error_msg")), {});
+    auto *function = php::detail::findBuiltin(php::detail::Builtin::JsonLastErrorMsg);
+    if (UNEXPECTED(!function)) {
+        throwError("function 'json_last_error_msg' is undefined.");
+        return;
+    }
+    Variant message = php::call(function);
     php::throwException(php::getClassEntrySafe(String("JsonException")), message.toCString(), code);
 }
 }  // namespace detail

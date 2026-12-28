@@ -15,6 +15,7 @@
 */
 
 #include "phpx_ext.h"
+#include "phpx_helper.h"
 #include "runtime_init.h"
 
 #include <mutex>
@@ -423,6 +424,7 @@ zend_result extension_startup(int type, int module_number) {
     }
     guard.committed = true;
     extension->phase = Extension::Phase::Started;
+    detail::registerBuiltinCache(type);
     return SUCCESS;
 }
 
@@ -452,6 +454,7 @@ zend_result extension_shutdown(int type, int module_number) {
     }
     extension->unregisterIniEntries(module_number);
     extension->phase = Extension::Phase::Stopped;
+    detail::unregisterBuiltinCache(type);
     return EG(exception) ? FAILURE : result;
 }
 

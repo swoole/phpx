@@ -46,7 +46,7 @@ String hashParts(const String &algorithm, std::initializer_list<String> parts, b
         for (const auto &part : parts) {
             joined = concat(joined, part);
         }
-        return String(call("hash", {algorithm, joined, Variant(raw)}));
+        return String(php::detail::callBuiltin(php::detail::Builtin::Hash, VarList{algorithm, joined, Variant(raw)}));
     }
     void *context = php_hash_alloc_context(ops);
     ops->hash_init(context, nullptr);

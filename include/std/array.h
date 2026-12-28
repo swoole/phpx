@@ -98,6 +98,7 @@ Variant array_key_last(const Array &array);
 namespace detail {
 // Both operands have already been dereferenced and checked for IS_ARRAY.
 PHPX_API Array mergeArrayPair(const zval *left, const zval *right);
+PHPX_API Array mergeArrayFallback(FixedArgs args);
 
 // Copy a value into a new array, retaining only shared references. The
 // caller transfers this added reference directly into the destination.
@@ -121,7 +122,7 @@ inline Array array_merge(const Array &array, const Array &other, const Rest &...
     // The two-array overload's empty-input shortcut must not apply to a larger call.
     const uint64_t size = static_cast<uint64_t>(array.count()) + other.count() + (arrays.count() + ... + 0ULL);
     if (UNEXPECTED(size >= HT_MAX_SIZE)) {
-        return callArray(getFunction(String("array_merge")), VarList{array, other, arrays...});
+        return detail::mergeArrayFallback(VarList{array, other, arrays...});
     }
     auto result = Array::adoptArray(zend_new_array(static_cast<uint32_t>(size)));
     php_array_merge(result.array(), array.array());

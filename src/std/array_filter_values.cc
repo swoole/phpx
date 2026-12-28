@@ -23,7 +23,7 @@ Array filterValuesImpl(Array source, uint32_t types = 0, const String *callback 
         }
         if constexpr (TypePredicate) {
             if (UNEXPECTED(Z_TYPE_P(plain) == IS_INDIRECT)) {
-                Array filtered(call("array_filter", {source, *callback}));
+                Array filtered(php::detail::callBuiltin(php::detail::Builtin::ArrayFilter, VarList{source, *callback}));
                 source.unset();
                 throwErrorIfOccurred();
                 return array_values(filtered);
@@ -43,7 +43,7 @@ Array filterValuesImpl(Array source, uint32_t types = 0, const String *callback 
                                 Z_OBJ_HT_P(plain)->cast_object != zend_std_cast_object_tostring) ||
                                Z_TYPE_P(plain) == IS_INDIRECT ||
                                (Z_TYPE_P(plain) == IS_DOUBLE && zend_isnan(Z_DVAL_P(plain))))) {
-                    Array filtered(call("array_filter", {source}));
+                    Array filtered(php::detail::callBuiltin(php::detail::Builtin::ArrayFilter, VarList{source}));
                     source.unset();
                     return array_values(filtered);
                 }

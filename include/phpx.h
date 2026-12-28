@@ -3058,6 +3058,12 @@ static inline Variant callStaticMethod(zend_class_entry *class_entry,
 }
 
 PHPX_API extern zend_function *getFunction(const String &name);
+
+namespace detail {
+enum class Builtin { ArrayFilter, ArrayMerge, Hash, JsonLastErrorMsg, Count };
+PHPX_API zend_function *findBuiltin(Builtin id);
+PHPX_API Variant callBuiltin(Builtin id, FixedArgs args);
+}  // namespace detail
 PHPX_API extern zend_function *getMethod(const String &class_name, const String &name);
 PHPX_API extern zend_function *getMethod(zend_class_entry *ce, const String &name);
 
@@ -3423,6 +3429,42 @@ class ForeachIterator {
         if (!next()) {
             return false;
         }
+        bindCurrentReference(target);
+        return true;
+    }
+
+    bool nextKeyValueRef(Variant &keyTarget, Variant &valueTarget) {
+        // Only plain integer key writes can precede binding without invoking
+        // user code. Consult Zend's live position on every iteration.
+        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && Z_TYPE_P(keyTarget.ptr()) <= IS_DOUBLE &&
+            hash_iterator_ != UINT32_MAX && EG(ht_iterators)[hash_iterator_].ht == hash_table_ && HT_IS_PACKED(hash_table_) && !EG(exception)) {
+            auto &pos = EG(ht_iterators)[hash_iterator_].pos;
+            while (pos < hash_table_->nNumUsed) {
+                auto *slot = &hash_table_->arPacked[pos];
+                if (UNEXPECTED(Z_ISUNDEF_P(slot))) {
+                    ++pos;
+                    continue;
+                }
+                key_ready_ = false;
+                current_position_ = pos++;
+                value_ = slot;
+                ZVAL_LONG(keyTarget.ptr(), current_position_);
+                bindCurrentReference(valueTarget);
+                return true;
+            }
+            value_ = nullptr;
+            return false;
+        }
+        if (!next()) {
+            return false;
+        }
+        keyTarget = key();
+        bindCurrentReference(valueTarget);
+        return true;
+    }
+
+  private:
+    void bindCurrentReference(Variant &target) {
         // Repeated array traversals often find both slots already bound.
         // Only bypass rebindReference if dropping the old reference cannot
         // destroy a value. Other iterators still need property validation.
@@ -3435,7 +3477,6 @@ class ForeachIterator {
         } else {
             assignValueRef(target);
         }
-        return true;
     }
 };
 

@@ -26,9 +26,6 @@
 #include <type_traits>
 #include <utility>
 #include <string_view>
-#ifdef ZTS
-#include <atomic>
-#endif
 
 // Generic Zend/PHPX wrappers belong to namespace php. Helpers implementing
 // TypePHP-only semantics use the typephp_ prefix. A global php_* helper can
@@ -727,49 +724,6 @@ static inline Int safeArrayIndex(Int index, const Variant &array) {
         return -1;
     }
     return index;
-}
-
-/**
- * One module-lifetime cache slot for a symbol resolved after PHP startup.
- * ZTS publishes the value atomically; NTS deliberately remains a plain value.
- */
-#ifdef ZTS
-template <typename T>
-using PersistentCacheSlot = std::atomic<T>;
-#else
-template <typename T>
-using PersistentCacheSlot = T;
-#endif
-
-template <typename T, typename Resolver>
-static inline T getPersistentCache(PersistentCacheSlot<T> &slot, Resolver &&resolver) {
-#ifdef ZTS
-    T value = slot.load(std::memory_order_acquire);
-    if (UNEXPECTED(value == T{})) {
-        T resolved = resolver();
-        T expected{};
-        if (slot.compare_exchange_strong(expected, resolved, std::memory_order_release, std::memory_order_acquire)) {
-            value = resolved;
-        } else {
-            value = expected;
-        }
-    }
-    return value;
-#else
-    if (UNEXPECTED(slot == T{})) {
-        slot = resolver();
-    }
-    return slot;
-#endif
-}
-
-template <typename T>
-static inline void resetPersistentCache(PersistentCacheSlot<T> &slot) {
-#ifdef ZTS
-    slot.store(T{}, std::memory_order_relaxed);
-#else
-    slot = T{};
-#endif
 }
 
 /**

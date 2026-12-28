@@ -207,7 +207,14 @@ static zend_always_inline zval *plainProperty(const zval *value, zend_class_entr
         return nullptr;
     }
     auto *property = OBJ_PROP(object, offset);
-    return Z_PROP_FLAG_P(property) ? nullptr : property;
+    return Z_ISUNDEF_P(property) || Z_PROP_FLAG_P(property) ? nullptr : property;
+}
+
+template <bool Write>
+static zend_always_inline zval *probeChildProperty(const Variant &receiver, zend_class_entry *owner,
+                                                    uint32_t linkOffset, zend_class_entry *child, uint32_t offset) {
+    auto *link = plainProperty<false>(receiver.const_ptr(), owner, linkOffset);
+    return link ? plainProperty<Write>(link, child, offset) : nullptr;
 }
 
 // A borrowed link never survives a callback. Failed checks leave the
@@ -216,8 +223,7 @@ template <bool Write>
 static zend_always_inline bool tryChildInteger(
     const Variant &receiver, zend_class_entry *owner, uint32_t linkOffset,
     zend_class_entry *child, uint32_t offset, std::conditional_t<Write, Int, Int &> value) {
-    auto *link = plainProperty<false>(receiver.const_ptr(), owner, linkOffset);
-    auto *slot = link ? plainProperty<Write>(link, child, offset) : nullptr;
+    auto *slot = probeChildProperty<Write>(receiver, owner, linkOffset, child, offset);
     if (UNEXPECTED(!slot || Z_TYPE_P(slot) != IS_LONG || EG(exception))) {
         return false;
     }
@@ -509,6 +515,14 @@ struct TypePhpIntegerTerm {
 template <typename... Keys>
 static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, Keys... keys) {
     return php::detail::probeDim(base.const_ptr(), keys...);
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php::Array &array) {
+    auto *slot = array.const_ptr();
+    if (Z_TYPE_P(slot) != IS_ARRAY || HT_FLAGS(Z_ARRVAL_P(slot)) & HASH_FLAG_HAS_EMPTY_IND) {
+        return {0, false};
+    }
+    return {static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(slot))), true};
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slot,
@@ -1084,11 +1098,17 @@ static inline php::Int typephp_count_common_keys(const php::Array &first, const 
     return count;
 }
 
-static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, php::Int end, php::Int &sum) {
-    if (!source.isArray() || &cursor == &sum || cursor < 0 || cursor >= end || EG(exception)) {
+template <typename... Keys>
+static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, php::Int end, php::Int &sum,
+                                         const Keys &...keys) {
+    const auto *value = source.const_ptr();
+    if constexpr (sizeof...(Keys)) {
+        value = php::detail::probeDim(value, keys...);
+    }
+    if (!value || Z_TYPE_P(value) != IS_ARRAY || &cursor == &sum || cursor < 0 || cursor >= end || EG(exception)) {
         return false;
     }
-    auto *table = source.array();
+    auto *table = Z_ARRVAL_P(value);
     if (!HT_IS_PACKED(table) || static_cast<zend_ulong>(end) > table->nNumUsed) {
         return false;
     }

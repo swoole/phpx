@@ -28,9 +28,74 @@ extern "C" {
 }
 
 #include <array>
+#ifdef ZTS
+#include <atomic>
+#endif
 #include <type_traits>
 
 namespace php {
+
+namespace detail {
+// Pair these calls in MINIT and MSHUTDOWN. No symbol is resolved at startup.
+PHPX_API void registerBuiltinCache(int moduleType) noexcept;
+PHPX_API void unregisterBuiltinCache(int moduleType) noexcept;
+
+// Compile-time reflection describes the build host. A disabled function
+// can have a user definition under the same name in the running request.
+static inline bool isPersistentFunction(const zend_function *fn) {
+    constexpr uint32_t excluded = ZEND_ACC_CALL_VIA_TRAMPOLINE | ZEND_ACC_NEVER_CACHE | ZEND_ACC_CLOSURE;
+    return fn && fn->type == ZEND_INTERNAL_FUNCTION && !(fn->common.fn_flags & excluded) &&
+           fn->internal_function.module && fn->internal_function.module->type == MODULE_PERSISTENT &&
+           (!fn->common.scope || fn->common.scope->type == ZEND_INTERNAL_CLASS);
+}
+}  // namespace detail
+
+/**
+ * One module-lifetime cache slot for a symbol resolved after PHP startup.
+ * ZTS publishes the value atomically; NTS deliberately remains a plain value.
+ */
+#ifdef ZTS
+template <typename T>
+using PersistentCacheSlot = std::atomic<T>;
+#else
+template <typename T>
+using PersistentCacheSlot = T;
+#endif
+
+template <typename T, typename Resolver>
+static inline T getPersistentCache(PersistentCacheSlot<T> &slot, Resolver &&resolver) {
+#ifdef ZTS
+    T value = slot.load(std::memory_order_acquire);
+#else
+    T value = slot;
+#endif
+    if (EXPECTED(value != T{})) {
+        return value;
+    }
+    T resolved = resolver();
+    if constexpr (std::is_same_v<T, zend_function *>) {
+        if (!detail::isPersistentFunction(resolved)) {
+            return resolved;
+        }
+    }
+#ifdef ZTS
+    if (!slot.compare_exchange_strong(value, resolved, std::memory_order_release, std::memory_order_acquire)) {
+        return value;
+    }
+#else
+    slot = resolved;
+#endif
+    return resolved;
+}
+
+template <typename T>
+static inline void resetPersistentCache(PersistentCacheSlot<T> &slot) {
+#ifdef ZTS
+    slot.store(T{}, std::memory_order_relaxed);
+#else
+    slot = T{};
+#endif
+}
 
 // Capture a borrowed Zend slot directly, resolving references and indirect
 // buckets exactly as copyValue(const Variant &) does.

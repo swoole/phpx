@@ -330,6 +330,17 @@ Array array_merge(const Array &array, const Array &other) {
     return detail::mergeArrayPair(array.unwrap_ptr(), other.unwrap_ptr());
 }
 
+// Only oversized merges need Zend's version-specific diagnostic. Resolve
+// against this request's function table without allocating a function name.
+Array detail::mergeArrayFallback(FixedArgs args) {
+    auto *function = php::detail::findBuiltin(php::detail::Builtin::ArrayMerge);
+    if (UNEXPECTED(!function)) {
+        throwError("function 'array_merge' is undefined.");
+        return {};
+    }
+    return callArray(function, args);
+}
+
 Array detail::mergeArrayPair(const zval *left, const zval *right) {
     auto *first = Z_ARRVAL_P(left);
     auto *second = Z_ARRVAL_P(right);
@@ -344,7 +355,7 @@ Array detail::mergeArrayPair(const zval *left, const zval *right) {
     const auto count = static_cast<uint64_t>(zend_hash_num_elements(first)) + zend_hash_num_elements(second);
     if (UNEXPECTED(count >= HT_MAX_SIZE)) {
         // The element limit and its diagnostic depend on the PHP version.
-        return callArray(getFunction(String("array_merge")), VarList{Array(left), Array(right)});
+        return mergeArrayFallback(VarList{Array(left), Array(right)});
     }
 
     // As in php_array_merge_wrapper, the first input has unique keys. Reserve

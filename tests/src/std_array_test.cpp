@@ -1,4 +1,5 @@
 #include "phpx_test.h"
+#include "phpx_scope_guard.h"
 #include "phpx_std.h"
 #include "typephp_array_write.h"
 
@@ -472,6 +473,39 @@ TEST(std_array, array_merge) {
     // No args
     auto m3 = fn::array_merge();
     ASSERT_EQ(m3.length(), 0);
+}
+
+#ifndef ZTS
+// Never change the handler of a shared function table in a threaded test.
+static ZEND_NAMED_FUNCTION(phpx_test_merge_hook) {
+    (void) execute_data;
+    array_init(return_value);
+    add_next_index_long(return_value, 42);
+}
+
+TEST(std_array, cached_builtin_tracks_handler_changes) {
+    auto *fn = detail::findBuiltin(detail::Builtin::ArrayMerge);
+    ASSERT_EQ(fn, zend_fetch_function_str(ZEND_STRL("array_merge")));
+    ASSERT_NE(fn, nullptr);
+    Array input{1, 2};
+    {
+        auto original = fn->internal_function.handler;
+        auto restore = make_scope_guard([&]() noexcept { fn->internal_function.handler = original; });
+        fn->internal_function.handler = phpx_test_merge_hook;
+        ASSERT_TRUE(same(fn::detail::mergeArrayFallback(VarList{input, input}), Array{42}));
+    }
+    ASSERT_TRUE(same(fn::detail::mergeArrayFallback(VarList{input, input}), Array{1, 2, 1, 2}));
+}
+#endif
+
+TEST(std_array, array_merge_fallback_dispatch) {
+    Array a, b, c;
+    a.set(String("color"), "red");
+    b.set(Variant(5), 10);
+    c.set(String("color"), "green");
+    // Exercise the slow dispatch without constructing HT_MAX_SIZE buckets.
+    ASSERT_TRUE(same(fn::detail::mergeArrayFallback(VarList{a, b}), call("array_merge", {a, b})));
+    ASSERT_TRUE(same(fn::detail::mergeArrayFallback(VarList{a, b, c}), call("array_merge", {a, b, c})));
 }
 
 TEST(std_array, array_merge_reindexes_numeric_keys_in_first_array) {

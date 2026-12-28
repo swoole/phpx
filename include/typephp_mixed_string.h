@@ -415,9 +415,9 @@ static inline php::Int typephp_implode_length(const php::String &glue, const php
     return static_cast<php::Int>(length);
 }
 
-// str_replace with scalar strings uses non-overlapping binary matches.
+// Scalar replacements consume non-overlapping matches, including embedded NUL bytes.
 static inline php::Int typephp_replace_length(const php::String &search, const php::String &replacement,
-                                              const php::String &subject) {
+                                              const php::String &subject, bool insensitive = false) {
     const size_t from = search.length(), to = replacement.length();
     size_t length = subject.length();
     if (from == 0 || from == to || from > length) {
@@ -426,7 +426,8 @@ static inline php::Int typephp_replace_length(const php::String &search, const p
     const char *cursor = subject.data();
     const char *end = cursor + length;
     while (static_cast<size_t>(end - cursor) >= from) {
-        auto *match = php_memnstr(cursor, search.data(), from, end);
+        const auto *match = insensitive ? zend_memnistr(cursor, search.data(), from, end)
+                                        : php_memnstr(cursor, search.data(), from, end);
         if (!match) {
             break;
         }
