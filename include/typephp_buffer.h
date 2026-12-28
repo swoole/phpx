@@ -1,6 +1,7 @@
 #pragma once
 
 #include <phpx.h>
+#include <std/float16.h>
 #include <std/pack.h>
 #include <limits>
 
@@ -28,6 +29,8 @@ PHPX_API String readBytes(const Variant &self, Int length);
 PHPX_API Object slice(const Variant &self, Int length);
 PHPX_API void transfer(const Variant &dst, const Variant &src);
 PHPX_API void transfer(const Variant &dst, const Variant &src, Int length);
+PHPX_API Int readVLQ(const Variant &self);
+PHPX_API void writeVLQ(const Variant &self, Int value);
 PHPX_API Int readUVarInt(const Variant &self);
 PHPX_API void writeUVarInt(const Variant &self, Int value);
 PHPX_API void writeBytes(const Variant &self, const String &data);
@@ -70,12 +73,66 @@ inline void writeInt(const Variant &self, Int value) {
 
 template <typename T, binary::Order Order>
 inline Float readFloat(const Variant &self) {
-    return binary::readFloat<T, Order>(detail::readField(self, sizeof(T)));
+    if constexpr (std::is_floating_point_v<T>) {
+        return binary::readFloat<T, Order>(detail::readField(self, sizeof(T)));
+    } else {
+        return T::decode(static_cast<uint16_t>(readInt<uint16_t, Order>(self)));
+    }
 }
 
 template <typename T, binary::Order Order>
 inline void writeFloat(const Variant &self, Float value) {
-    binary::writeFloat<T, Order>(detail::writeField(self, sizeof(T)), value);
+    if constexpr (std::is_floating_point_v<T>) {
+        binary::writeFloat<T, Order>(detail::writeField(self, sizeof(T)), value);
+    } else {
+        binary::writeInteger<uint16_t, Order>(detail::writeField(self, 2), T::encode(value));
+    }
+}
+
+// Packed BCD stores the tens digit in the high nibble in both byte orders.
+template <size_t Width, binary::Order Order>
+inline Int readBCD(const Variant &self) {
+    static_assert(Width >= 1 && Width <= 8);
+    constexpr bool little = (Order == binary::Order::Native ? binary::nativeOrder : Order) == binary::Order::Little;
+    const auto *data = reinterpret_cast<const unsigned char *>(detail::readField(self, Width));
+    uint64_t result = 0;
+    for (size_t i = 0; i < Width; ++i) {
+        const auto byte = data[little ? Width - 1 - i : i];
+        const unsigned high = byte >> 4;
+        const unsigned low = byte & 0xf;
+        if (UNEXPECTED(high > 9 || low > 9)) {
+            // No user code runs between readField and restoring the original cursor.
+            seek(self, -static_cast<Int>(Width), SEEK_CUR);
+            throwExceptionEx(zend_ce_value_error, 0, "Invalid packed BCD digit");
+        }
+        result = result * 100 + high * 10 + low;
+    }
+    if constexpr (sizeof(Int) < 8) {
+        if (UNEXPECTED(result > ZEND_LONG_MAX)) {
+            seek(self, -static_cast<Int>(Width), SEEK_CUR);
+            throwExceptionEx(zend_ce_value_error, 0, "BCD value exceeds the PHP integer range");
+        }
+    }
+    return static_cast<Int>(result);
+}
+
+template <size_t Width, binary::Order Order>
+inline void writeBCD(const Variant &self, Int value) {
+    static_assert(Width >= 1 && Width <= 8);
+    constexpr bool little = (Order == binary::Order::Native ? binary::nativeOrder : Order) == binary::Order::Little;
+    if (UNEXPECTED(value < 0)) {
+        throwExceptionEx(zend_ce_value_error, 0, "BCD value must be non-negative");
+    }
+    unsigned char encoded[Width];
+    for (size_t i = 0; i < Width; ++i) {
+        const auto pair = value % 100;
+        encoded[little ? i : Width - 1 - i] = static_cast<unsigned char>((pair / 10) * 16 + pair % 10);
+        value /= 100;
+    }
+    if (UNEXPECTED(value != 0)) {
+        throwExceptionEx(zend_ce_value_error, 0, "BCD value exceeds field width");
+    }
+    memcpy(detail::writeField(self, Width), encoded, Width);
 }
 
 inline Int readVarInt(const Variant &self) {

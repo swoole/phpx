@@ -53,6 +53,8 @@ String normalized = name.lower().trim();
 `truncate($length)` 保留指定长度的前缀和当前容量。`Std\ReadBuffer::slice($length)` 消费父缓冲区中的字节并共享底层字符串，子视图独立定位。
 24 位和 48 位整数分别使用 3 字节和 6 字节，支持有符号和无符号、本机序、大端序及小端序。
 整数读写支持 `Bin::UVarInt`（无符号 LEB128）和 `Bin::VarInt`（ZigZag 加无符号 LEB128）。
+`Bin::VLQ` 以高位组优先编码 64 位无符号整数。`Bin::BCD8` 至 `Bin::BCD64` 每字节保存两位十进制数字，字节序只影响字节排列。
+浮点读写还支持 `Float16` 和 `BFloat16`，从双精度直接舍入到目标格式，采用就近舍入、中点取偶。
 
 ## Array
 

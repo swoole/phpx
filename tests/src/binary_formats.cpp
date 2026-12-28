@@ -1,5 +1,6 @@
 #include "phpx_test.h"
 #include "std/pack.h"
+#include "std/float16.h"
 #include <cmath>
 #include <limits>
 
@@ -38,6 +39,45 @@ void checkFloat(char code) {
         else { EXPECT_EQ(read, decoded); EXPECT_EQ(std::signbit(read), std::signbit(decoded)); }
     }
 }
+
+template <typename Codec, int FractionBits, int Bias>
+void checkShortFloat() {
+    constexpr int unit = 1 << FractionBits;
+    for (unsigned raw = 0; raw <= 0xffff; ++raw) {
+        const int exponent = (raw & 0x7fff) >> FractionBits;
+        const int fraction = raw & (unit - 1);
+        const double decoded = Codec::decode(static_cast<uint16_t>(raw));
+        if (exponent == 2 * Bias + 1 && fraction != 0) {
+            ASSERT_TRUE(std::isnan(decoded)) << raw;
+            ASSERT_TRUE(std::isnan(Codec::decode(Codec::encode(decoded)))) << raw;
+            continue;
+        }
+        ASSERT_EQ(std::signbit(decoded), (raw & 0x8000) != 0) << raw;
+        if (exponent == 2 * Bias + 1) {
+            ASSERT_TRUE(std::isinf(decoded)) << raw;
+        } else {
+            const double expected = std::ldexp(exponent ? unit + fraction : fraction,
+                                               (exponent ? exponent : 1) - Bias - FractionBits);
+            ASSERT_EQ(std::abs(decoded), expected) << raw;
+        }
+        ASSERT_EQ(Codec::encode(decoded), raw) << raw;
+    }
+
+    // Check midpoint ties in both directions, including the zero/subnormal boundary.
+    const double step = std::ldexp(1.0, -FractionBits);
+    const double tie = 1.0 + step / 2;
+    EXPECT_EQ(Codec::encode(tie), Bias * unit);
+    EXPECT_EQ(Codec::encode(std::nextafter(tie, 2.0)), Bias * unit + 1);
+    EXPECT_EQ(Codec::encode(tie + step), Bias * unit + 2);
+    const double tiny = std::ldexp(1.0, -Bias - FractionBits);
+    EXPECT_EQ(Codec::encode(tiny), 0);
+    EXPECT_EQ(Codec::encode(-tiny), 0x8000);
+    EXPECT_EQ(Codec::encode(std::nextafter(tiny, 1.0)), 1);
+    EXPECT_EQ(Codec::encode((unit - 0.5) * tiny * 2), unit);
+    const double overflow = std::ldexp(2.0 - step / 2, Bias);
+    EXPECT_EQ(Codec::encode(std::nextafter(overflow, 0.0)), (2 * Bias + 1) * unit - 1);
+    EXPECT_EQ(Codec::encode(overflow), (2 * Bias + 1) * unit);
+}
 }  // namespace
 
 TEST(binary_formats, integer_codecs_match_zend_at_signed_boundaries) {
@@ -73,6 +113,11 @@ TEST(binary_formats, narrow_fields_preserve_adjacent_bytes_and_extend_the_wire_s
     EXPECT_EQ((binary::readInteger<uint64_t, Order::Little, true, 6>(bytes + 4)), -0x7fffffffffff);
     EXPECT_EQ((binary::readInteger<uint64_t, Order::Little, false, 6>(bytes + 4)), 0x800000000001);
 #endif
+}
+
+TEST(binary_formats, short_floats_match_all_bit_patterns_and_round_to_nearest_even) {
+    checkShortFloat<binary::Float16, 10, 15>();
+    checkShortFloat<binary::BFloat16, 7, 127>();
 }
 
 TEST(binary_formats, floating_codecs_match_zend_including_nan_and_signed_zero) {

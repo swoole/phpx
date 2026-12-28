@@ -591,6 +591,39 @@ void transfer(const Variant &dst, const Variant &src, Int length) {
         memcpy(dest, data, length);
     }
 }
+Int readVLQ(const Variant &self) {
+    auto *b = checked(self, reader_ce);
+    const auto *r = reader(b);
+    const auto *data = reinterpret_cast<const unsigned char *>(ZSTR_VAL(b->data) + r->offset + b->position);
+    const size_t available = r->length - b->position;
+    uint64_t bits = 0;
+    for (size_t i = 0; i < 10 && i < available; ++i) {
+        const uint8_t byte = data[i];
+        if (i == 9 && ((byte & 0x80) || bits > (UINT64_MAX >> 7))) {
+            throwExceptionEx(zend_ce_value_error, 0, "VLQ exceeds 64 bits");
+        }
+        bits = (bits << 7) | (byte & 0x7f);
+        if (!(byte & 0x80)) {
+            b->position += i + 1;
+            Int result;
+            memcpy(&result, &bits, sizeof(result));
+            return result;
+        }
+    }
+    throwExceptionEx(spl_ce_UnderflowException, 0, "Incomplete VLQ");
+    return 0;
+}
+void writeVLQ(const Variant &self, Int value) {
+    auto bits = static_cast<uint64_t>(value);
+    unsigned char encoded[10];
+    size_t start = sizeof(encoded);
+    encoded[--start] = static_cast<unsigned char>(bits & 0x7f);
+    while ((bits >>= 7) != 0) {
+        encoded[--start] = static_cast<unsigned char>(bits | 0x80);
+    }
+    const size_t count = sizeof(encoded) - start;
+    memcpy(detail::writeField(self, count), encoded + start, count);
+}
 Int readUVarInt(const Variant &self) {
     auto *b = checked(self, reader_ce);
     const auto *r = reader(b);
