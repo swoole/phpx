@@ -1886,28 +1886,35 @@ static inline T promotionValue(const zval *value) {
     }
 }
 
-template <typename... T, size_t... I>
+template <typename... T, size_t... I, typename... Defaults>
 static inline php::Object newPromotedObject(zend_class_entry *ce,
                                              void (*construct)(php::Object &, T...),
                                              php::FixedArgs args,
-                                             std::index_sequence<I...>) {
-    const auto *ctor = ce->constructor;
-    // Let Zend perform conversions, dispatch observers and handle custom
-    // creation. Arguments already own their values and are never re-evaluated.
-    if (UNEXPECTED(!ctor || ctor->type != ZEND_INTERNAL_FUNCTION || ctor->common.scope != ce ||
-                   (ctor->common.fn_flags & ZEND_ACC_DEPRECATED) || ce->create_object ||
-                   !ce->default_object_handlers || ce->default_object_handlers->write_property != zend_std_write_property ||
-                   zend_execute_internal || ZEND_OBSERVER_ENABLED || EG(exception) ||
-                   !(promotionMatches<T>(args.ptr() + I) && ...))) {
-        return php::newObject(ce, args);
-    }
+                                             std::index_sequence<I...>, Defaults... defaults) {
+    using Params = std::tuple<T...>;
     php::Object result;
     if (UNEXPECTED(object_init_ex(result.ptr(), ce) != SUCCESS)) {
         php::throwErrorIfOccurred();
         return result;
     }
+    // Array defaults can install a create_object callback. Run it first,
+    // then guard the actual object and dispatch the original arguments on a miss.
     PHPX_TRY {
-        construct(result, promotionValue<T>(args.ptr() + I)...);
+        php::throwErrorIfOccurred();
+        auto *ctor = ce->constructor;
+        auto *object = result.object();
+        if (UNEXPECTED(!ctor || ctor->type != ZEND_INTERNAL_FUNCTION || ctor->common.scope != ce ||
+                       (ctor->common.fn_flags & ZEND_ACC_DEPRECATED) || object->ce != ce ||
+                       object->handlers != ce->default_object_handlers ||
+                       object->handlers->write_property != zend_std_write_property ||
+                       zend_execute_internal || ZEND_OBSERVER_ENABLED ||
+                       !(promotionMatches<std::tuple_element_t<I, Params>>(args.ptr() + I) && ...))) {
+            if (ctor) {
+                zend_call_known_function(ctor, object, ce, nullptr, args.count(), args.ptr(), nullptr);
+            }
+        } else {
+            construct(result, promotionValue<std::tuple_element_t<I, Params>>(args.ptr() + I)..., defaults...);
+        }
         php::throwErrorIfOccurred();
     } PHPX_CATCH_ALL {
         zend_object_store_ctor_failed(result.object());
@@ -1918,11 +1925,12 @@ static inline php::Object newPromotedObject(zend_class_entry *ce,
 
 }  // namespace typephp_detail
 
-template <typename... T>
+template <typename... T, size_t N, typename... Defaults>
 static inline php::Object typephp_new_promoted_object(zend_class_entry *ce,
                                                       void (*construct)(php::Object &, T...),
-                                                      php::VarList<sizeof...(T)> &&args) {
-    return typephp_detail::newPromotedObject(ce, construct, args, std::index_sequence_for<T...>{});
+                                                      php::VarList<N> &&args, Defaults... defaults) {
+    static_assert(N + sizeof...(Defaults) == sizeof...(T));
+    return typephp_detail::newPromotedObject(ce, construct, args, std::make_index_sequence<N>{}, defaults...);
 }
 
 /** Known Closure::__invoke call: no method-name lookup or request-local cache. */
@@ -2482,6 +2490,9 @@ static zend_always_inline php::Variant copyOffsetOperand(php::Variant &input, co
         return php::copyValue(nullptr);
     }
     if (slot) {
+        if (Z_TYPE_P(slot) == IS_LONG) {
+            return php::copyValue(Z_LVAL_P(slot));
+        }
         return php::copyValue(*slot);
     }
     if constexpr (std::is_same_v<Key, zend_string *>) {
@@ -2788,6 +2799,9 @@ namespace typephp_detail {
 template <typename Result>
 static zend_always_inline Result castFieldValue(const zval *value) {
     if constexpr (std::is_same_v<Result, php::Bool>) {
+        if (Z_TYPE_P(value) == IS_LONG) {
+            return Z_LVAL_P(value) != 0;
+        }
         if (Z_TYPE_P(value) <= IS_TRUE) {
             return Z_TYPE_P(value) == IS_TRUE;
         }
@@ -2827,6 +2841,15 @@ static zend_always_inline Result castFieldValue(const zval *value) {
 template <typename Result, typename... Args>
 static zend_always_inline Result typephp_cast_field(Args &&...args) {
     return typephp_detail::consumeValue(typephp_detail::castFieldValue<Result>, std::forward<Args>(args)...);
+}
+
+template <typename Key>
+static zend_always_inline bool typephp_array_truth(php::Array &array, const Key &key) {
+    auto *slot = php::detail::findDim(array.array(), key);
+    if (EXPECTED(slot && Z_TYPE_P(slot) == IS_LONG)) {
+        return Z_LVAL_P(slot) != 0;
+    }
+    return typephp_cast_field<php::Bool>(array, key);
 }
 
 static inline php::Int typephp_property_int(const php::Variant &receiver, const php::String &name,

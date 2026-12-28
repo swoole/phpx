@@ -165,6 +165,21 @@ static inline bool typephp_try_index_rows(const php::Array &source, php::Variant
     return true;
 }
 
+// Sequential indexing and foreach visit the same rows only on a dense list.
+template <typename Key, typename Field>
+static inline bool typephp_try_index_range(const php::Array &source, php::Int &cursor, php::Array &output,
+                                           Key key, Field field) {
+    if (cursor != 0 || !source.isArray() || !HT_IS_PACKED(source.array()) || !HT_IS_WITHOUT_HOLES(source.array())) {
+        return false;
+    }
+    php::Variant last;
+    if (!typephp_try_index_rows(source, last, output, key, field)) {
+        return false;
+    }
+    cursor = source.array()->nNumUsed;
+    return true;
+}
+
 // Rebinding an existing reference must replace the bucket, not a temporary
 // copy of its reference wrapper. Only borrow the slot for this assignment.
 static inline php::Variant typephp_array_reference_slot(php::Variant &base, const php::Variant &key) {
@@ -178,8 +193,21 @@ static inline php::Variant typephp_array_reference_slot(php::Variant &base, cons
     return php::Variant(slot, php::Ctor::Indirect);
 }
 
-static zend_always_inline void typephp_assign_string_dim(php::Variant &base, php::detail::ArrayDimAssignment operands) {
+static zend_always_inline TypePhpIntegerTerm typephp_assign_string_dim(php::Variant &base, php::detail::ArrayDimAssignment operands) {
+    const auto *key = operands.key.get().const_ptr();
+    const auto *value = operands.rhs.get().const_ptr();
+    if (Z_TYPE_P(base.ptr()) == IS_ARRAY && Z_TYPE_P(value) == IS_LONG) {
+        auto *table = Z_ARRVAL_P(base.ptr());
+        if (GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)) {
+            auto *slot = php::detail::findDim(table, Z_STR_P(key));
+            if (slot && Z_TYPE_P(slot) == IS_LONG) {
+                Z_LVAL_P(slot) = Z_LVAL_P(value);
+                return {Z_LVAL_P(slot), true};
+            }
+        }
+    }
     php::detail::assignDim<true>(base, operands.key.get(), operands.rhs.value);
+    return {0, false};
 }
 
 // Only an effect-free native integer RHS can be evaluated before the probe.
@@ -238,17 +266,44 @@ static inline String arrayPropertyName(zend_class_entry *expected, uint32_t offs
 
 } // namespace php::detail
 
+template <typename Fallback>
+static zend_always_inline php::Int typephp_count_array_property(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, Fallback fallback) {
+    const auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    return property ? static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(property))) : fallback();
+}
+
+// A variable string may denote an integer index. Always normalize it in
+// exactly the same way for reads, insertion and deletion.
+static zend_always_inline bool typephp_try_coalesce_property_index(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
+    const php::detail::ArrayDimAssignment &operands) {
+    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+    if (!property) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(property);
+    const auto &key = operands.key.get();
+    auto *slot = php::detail::lookupWritableDim(table, key.const_ptr());
+    if (UNEXPECTED(Z_TYPE_P(slot) >= IS_REFERENCE)) {
+        return false;
+    }
+    if (Z_TYPE_P(slot) <= IS_NULL) {
+        ZVAL_LONG(slot, Z_LVAL_P(operands.rhs.get().const_ptr()));
+    }
+    return true;
+}
+
 static zend_always_inline TypePhpIntegerTerm typephp_store_property_index(
     const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
     const php::detail::ArrayDimAssignment &operands) {
-    // The key is a native index or an exact, non-numeric string literal.
     const auto &key = operands.key.get();
     const auto &value = operands.rhs.get();
     auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
     if (property && value.isInt() && (key.isInt() || key.isString())) {
         auto *table = Z_ARRVAL_P(property);
         auto *slot = key.isInt() ? php::detail::findDim(table, Z_LVAL_P(key.const_ptr()))
-                                 : php::detail::findDim(table, Z_STR_P(key.const_ptr()));
+                                 : zend_symtable_find(table, Z_STR_P(key.const_ptr()));
         if (EXPECTED(slot && Z_TYPE_P(slot) == IS_LONG)) {
             Z_LVAL_P(slot) = Z_LVAL_P(value.const_ptr());
             return {Z_LVAL_P(slot), true};
@@ -256,13 +311,19 @@ static zend_always_inline TypePhpIntegerTerm typephp_store_property_index(
         if (!slot && key.isString()) {
             zval inserted;
             ZVAL_LONG(&inserted, Z_LVAL_P(value.const_ptr()));
-            zend_hash_add_new(table, Z_STR_P(key.const_ptr()), &inserted);
+            zend_symtable_update(table, Z_STR_P(key.const_ptr()), &inserted);
             return {Z_LVAL_P(value.const_ptr()), true};
         }
     }
     auto owner = php::copyValue(receiver);
     owner.attr(php::detail::arrayPropertyName(expected, offset), php::AttrMode::Update).item(key, true) = value;
     return {0, false};
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_store_property_index_cv(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
+    php::detail::ValueCapture &&value, const php::String &key) {
+    return typephp_store_property_index(receiver, expected, offset, {{php::copyValue(key)}, {std::move(value.value)}});
 }
 
 // Do not destroy user values while borrowing an unpinned property slot.
@@ -274,13 +335,111 @@ static zend_always_inline bool typephp_try_unset_property_key(const php::Variant
         return false;
     }
     auto *table = Z_ARRVAL_P(property);
-    const auto *slot = php::detail::findDim(table, key);
+    const auto *slot = zend_symtable_find(table, key);
     if (slot && Z_TYPE_P(slot) > IS_DOUBLE) {
         return false;
     }
     if (slot) {
-        zend_hash_del(table, key);
+        zend_symtable_del(table, key);
     }
+    return true;
+}
+
+// Capture CV keys after evaluating the RHS. The all-integer path is
+// deliberately separate so neither a destructor nor a callback can run
+// while borrowing an array bucket.
+static zend_always_inline void typephp_assign_index(php::Array &array, php::detail::ValueCapture &&rhs,
+                                                     const php::Int &index) {
+    php::detail::ValueCapture key{php::copyValue(index)};
+    auto *root = array.ptr();
+    if (Z_TYPE_P(root) == IS_ARRAY && rhs.get().isInt()) {
+        auto *table = Z_ARRVAL_P(root);
+        if (HT_IS_PACKED(table) && GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE) &&
+            static_cast<zend_ulong>(index) < table->nNumUsed && Z_TYPE(table->arPacked[index]) == IS_LONG) {
+            Z_LVAL(table->arPacked[index]) = Z_LVAL_P(rhs.get().const_ptr());
+            return;
+        }
+    }
+    php::detail::assignDim<false>(array, key.get(), rhs.value);
+}
+
+namespace php::detail {
+
+// All participants are checked before the first assignment. A sequence
+// of integer copies cannot invalidate a slot, change an index or invoke PHP.
+struct PackedIntegerTransfers {
+    zend_array *table;
+
+    bool valid(Int index) const {
+        return static_cast<zend_ulong>(index) < table->nNumUsed && Z_TYPE(table->arPacked[index]) == IS_LONG;
+    }
+    bool valid(const Variant &local) const {
+        return Z_TYPE_P(local.const_ptr()) == IS_LONG;
+    }
+    Int &slot(Int index) const {
+        return Z_LVAL(table->arPacked[index]);
+    }
+    Int &slot(Variant &local) const {
+        return Z_LVAL_P(local.ptr());
+    }
+    template <typename Dest, typename Source>
+    void copy(Dest &&dest, Source &&source) const {
+        ValueCapture value{php::copyValue(slot(source))};
+        if constexpr (std::is_integral_v<std::decay_t<Dest>>) {
+            ValueCapture key{php::copyValue(dest)};
+            slot(Z_LVAL_P(key.get().const_ptr())) = Z_LVAL_P(value.get().const_ptr());
+        } else {
+            slot(dest) = Z_LVAL_P(value.get().const_ptr());
+        }
+    }
+};
+
+}  // namespace php::detail
+
+template <typename Copy, typename... Slots>
+static zend_always_inline bool typephp_try_packed_transfers(php::Array &array, Copy copy, const Slots &...slots) {
+    if (!array.isArray() || EG(exception)) {
+        return false;
+    }
+    auto *table = array.array();
+    php::detail::PackedIntegerTransfers transfers{table};
+    if (!HT_IS_PACKED(table) || GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE) ||
+        !(transfers.valid(slots) && ...)) {
+        return false;
+    }
+    copy(transfers);
+    return true;
+}
+
+// No references or conversions may intervene between a coalescing read
+// and a write to the same index. A missing offset is inserted only after
+// the arithmetic is known to have succeeded.
+template <bool Subtract>
+static zend_always_inline bool typephp_try_update_index(php::Array &array, const php::Int &index,
+                                                        php::Int fallback, php::Int amount) {
+    if (!array.isArray() || EG(exception)) {
+        return false;
+    }
+    auto *table = array.array();
+    if (GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)) {
+        return false;
+    }
+    auto *slot = php::detail::findDim(table, index);
+    if (slot && Z_TYPE_P(slot) != IS_LONG && Z_TYPE_P(slot) != IS_NULL) {
+        return false;
+    }
+    const auto left = slot && Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : fallback;
+    php::Int result;
+    if (Subtract ? php::detail::intSubOverflow(left, amount, &result)
+                 : php::detail::intAddOverflow(left, amount, &result)) {
+        return false;
+    }
+    php::detail::ValueCapture value{php::copyValue(result)};
+    php::detail::ValueCapture key{php::copyValue(index)};
+    if (!slot) {
+        slot = php::detail::lookupWritableDim(table, key.get().const_ptr());
+    }
+    ZVAL_LONG(slot, Z_LVAL_P(value.get().const_ptr()));
     return true;
 }
 

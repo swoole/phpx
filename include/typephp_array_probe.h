@@ -20,9 +20,7 @@ static inline zval *findDim(HashTable *table, Int key) {
     return zend_hash_index_find(table, static_cast<zend_ulong>(key));
 }
 
-static inline zval *findDim(HashTable *table, const String &key) {
-    return zend_symtable_find(table, key.str());
-}
+static inline zval *findDim(HashTable *table, const String &key);
 
 // A failed probe has not invoked any user code. Let Zend handle objects,
 // conversions, warnings and overflow in the original two calls.
@@ -150,6 +148,17 @@ static inline zval *findDim(HashTable *table, zend_string *key) {
     return zend_hash_find_known_hash(table, key);
 }
 
+// Preserve symtable semantics before using the same first-bucket probe
+// as a literal. Only canonical decimal strings become integer offsets.
+static inline zval *findDim(HashTable *table, const String &key) {
+    zend_ulong index;
+    auto *name = key.str();
+    if (ZEND_HANDLE_NUMERIC(name, index)) {
+        return findDim(table, static_cast<Int>(index));
+    }
+    return findDim(table, name);
+}
+
 // A missing bucket is a definitive miss. A non-array requires the original
 // walker (string offsets, ArrayAccess), before any user code has executed.
 template <typename Key, typename... Rest>
@@ -199,6 +208,29 @@ static zend_always_inline zval *plainProperty(const zval *value, zend_class_entr
     }
     auto *property = OBJ_PROP(object, offset);
     return Z_PROP_FLAG_P(property) ? nullptr : property;
+}
+
+// A borrowed link never survives a callback. Failed checks leave the
+// complete expression (including a possible virtual getter) to the caller.
+template <bool Write>
+static zend_always_inline bool tryChildInteger(
+    const Variant &receiver, zend_class_entry *owner, uint32_t linkOffset,
+    zend_class_entry *child, uint32_t offset, std::conditional_t<Write, Int, Int &> value) {
+    auto *link = plainProperty<false>(receiver.const_ptr(), owner, linkOffset);
+    auto *slot = link ? plainProperty<Write>(link, child, offset) : nullptr;
+    if (UNEXPECTED(!slot || Z_TYPE_P(slot) != IS_LONG || EG(exception))) {
+        return false;
+    }
+    if constexpr (Write) {
+        Z_LVAL_P(slot) = value;
+    } else {
+        Int result;
+        if (intAddOverflow(value, Z_LVAL_P(slot), &result)) {
+            return false;
+        }
+        value = result;
+    }
+    return true;
 }
 
 enum class IntegerStep { Next, Stop, Retry };
@@ -327,6 +359,32 @@ static zend_always_inline bool typephp_try_fold_integers(const php::Variant &sou
         }
         ZVAL_LONG(target.ptr(), Z_LVAL(table->arPacked[last]));
         sum = total;
+    }
+    return true;
+}
+
+// Bounds and the last binding become observable together. A later mixed
+// value must restart comparisons with the original seeds.
+static zend_always_inline bool typephp_try_integer_bounds(const php::Array &source, php::Variant &target,
+                                                           php::Int *lower, php::Int *upper) {
+    php::Int lo = lower ? *lower : 0;
+    php::Int hi = upper ? *upper : 0;
+    if (!typephp_try_fold_integers(source, lo, target, [&](php::Int &minimum, php::Int value) {
+            if (lower && value < minimum) {
+                minimum = value;
+            }
+            if (upper && value > hi) {
+                hi = value;
+            }
+            return php::detail::IntegerStep::Next;
+        })) {
+        return false;
+    }
+    if (lower) {
+        *lower = lo;
+    }
+    if (upper) {
+        *upper = hi;
     }
     return true;
 }
@@ -991,6 +1049,76 @@ static zend_always_inline php::Variant typephp_truthy_dim(const php::Array &base
     return fallback();
 }
 
+// PHP compares array_intersect values as strings. Only canonical PHP keys
+// have the same equality as a hash lookup. Extension-created tables may
+// contain raw decimal strings or indirect buckets.
+template <typename Fallback>
+static inline php::Int typephp_count_common_keys(const php::Array &first, const php::Array &second, Fallback fallback) {
+    auto *keys = first.array();
+    auto *candidates = second.array();
+    php::Int count = 0;
+    zend_ulong index;
+    zend_string *key;
+    zval *value;
+    ZEND_HASH_FOREACH_KEY_VAL(keys, index, key, value) {
+        zend_ulong numeric;
+        if (Z_TYPE_P(value) == IS_INDIRECT || (key && ZEND_HANDLE_NUMERIC(key, numeric))) {
+            return fallback();
+        }
+        auto *other = key ? zend_hash_find(candidates, key) : zend_hash_index_find(candidates, index);
+        if (other) {
+            if (Z_TYPE_P(other) == IS_INDIRECT) {
+                return fallback();
+            }
+            ++count;
+        } else if (!key && !HT_IS_PACKED(candidates)) {
+            // The second table might store the decimal spelling literally.
+            auto *text = zend_long_to_str(static_cast<zend_long>(index));
+            bool ambiguous = zend_hash_exists(candidates, text);
+            zend_string_release(text);
+            if (ambiguous) {
+                return fallback();
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
+    return count;
+}
+
+static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, php::Int end, php::Int &sum) {
+    if (!source.isArray() || &cursor == &sum || cursor < 0 || cursor >= end || EG(exception)) {
+        return false;
+    }
+    auto *table = source.array();
+    if (!HT_IS_PACKED(table) || static_cast<zend_ulong>(end) > table->nNumUsed) {
+        return false;
+    }
+    auto total = sum;
+    for (auto i = cursor; i < end; ++i) {
+        const auto *slot = &table->arPacked[i];
+        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+            return false;
+        }
+    }
+    sum = total;
+    cursor = end;
+    return true;
+}
+
+template <bool KeepNull, typename Key>
+static zend_always_inline php::Variant typephp_select_dim(const php::Array &base, const Key &key, php::Int fallback) {
+    auto *slot = php::detail::findDim(base.array(), key);
+    if (slot) {
+        if (Z_TYPE_P(slot) == IS_INDIRECT) {
+            slot = Z_INDIRECT_P(slot);
+        }
+        ZVAL_DEREF(slot);
+        if (Z_TYPE_P(slot) > (KeepNull ? IS_UNDEF : IS_NULL)) {
+            return php::copyValue(*slot);
+        }
+    }
+    return php::copyValue(fallback);
+}
+
 // Array::get owns the read value, unlike a mixed receiver's item() view.
 static inline php::Variant typephp_read_array_string(const php::Array &base, zend_string *key) {
     return {php::detail::findDim(Z_ARRVAL_P(base.unwrap_ptr()), key), php::Ctor::CopyRef};
@@ -1139,6 +1267,10 @@ static zend_always_inline void typephp_read_dim_into(php::Variant &target, php::
     }
     if constexpr (php::is_integral_non_bool_v<Key>) {
         php::throwErrorIfOccurred();
+        if (Z_TYPE_P(value) == IS_LONG && Z_TYPE_P(target.ptr()) <= IS_DOUBLE) {
+            ZVAL_LONG(target.ptr(), Z_LVAL_P(value));
+            return;
+        }
     }
     php::detail::tryAssignPlainValue(target.ptr(), value);
 }

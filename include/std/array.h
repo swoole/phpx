@@ -119,8 +119,12 @@ template <typename... Rest>
 inline Array array_merge(const Array &array, const Array &other, const Rest &...arrays) {
     static_assert((std::is_same_v<Array, std::decay_t<Rest>> && ...), "array_merge only accepts Array arguments");
     // The two-array overload's empty-input shortcut must not apply to a larger call.
-    Array result = array_merge(array);
-    SEPARATE_ARRAY(result.ptr());
+    const uint64_t size = static_cast<uint64_t>(array.count()) + other.count() + (arrays.count() + ... + 0ULL);
+    if (UNEXPECTED(size >= HT_MAX_SIZE)) {
+        return callArray(getFunction(String("array_merge")), VarList{array, other, arrays...});
+    }
+    auto result = Array::adoptArray(zend_new_array(static_cast<uint32_t>(size)));
+    php_array_merge(result.array(), array.array());
     php_array_merge(result.array(), other.array());
     (php_array_merge(result.array(), arrays.array()), ...);
     return result;

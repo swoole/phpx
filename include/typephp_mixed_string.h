@@ -13,6 +13,16 @@ extern "C" {
 #include <ext/standard/php_string.h>
 }
 
+static zend_always_inline bool typephp_byte_equals(const php::String &source, php::Int offset, unsigned char byte) {
+    auto index = php::String::normalizeOffset(offset, source.length());
+    if (UNEXPECTED(index < 0)) {
+        zend_error(E_WARNING, "Uninitialized string offset " ZEND_LONG_FMT, offset);
+        php::throwErrorIfOccurred();
+        return false;
+    }
+    return static_cast<unsigned char>(source.data()[index]) == byte;
+}
+
 // The compiler only borrows from stable string storage for one concat.
 static zend_always_inline php::detail::ConcatPart typephp_substr_part(
     const php::String &source, php::Int offset, std::optional<php::Int> length = std::nullopt) {
