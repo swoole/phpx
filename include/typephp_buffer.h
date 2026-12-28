@@ -39,10 +39,13 @@ namespace detail {
 PHPX_API const char *readField(const Variant &self, size_t width);
 PHPX_API char *writeField(const Variant &self, size_t width);
 
-template <typename T>
+template <typename T, size_t Width = sizeof(T)>
 inline bool fits(Int value) {
-    // Both 64-bit formats transport the complete bit pattern of a PHP int.
-    if constexpr (sizeof(T) == sizeof(Int)) {
+    if constexpr (Width < sizeof(T)) {
+        constexpr int64_t limit = int64_t{1} << (Width * CHAR_BIT - std::is_signed_v<T>);
+        return value >= (std::is_signed_v<T> ? -limit : 0) && value < limit;
+    } else if constexpr (sizeof(T) == sizeof(Int)) {
+        // Both 64-bit formats transport the complete bit pattern of a PHP int.
         return true;
     } else {
         return value >= static_cast<Int>((std::numeric_limits<T>::min)()) &&
@@ -51,18 +54,18 @@ inline bool fits(Int value) {
 }
 }  // namespace detail
 
-template <typename T, binary::Order Order>
+template <typename T, binary::Order Order, size_t Width = sizeof(T)>
 inline Int readInt(const Variant &self) {
-    return binary::readInteger<std::make_unsigned_t<T>, Order, std::is_signed_v<T>>(
-        detail::readField(self, sizeof(T)));
+    return binary::readInteger<std::make_unsigned_t<T>, Order, std::is_signed_v<T>, Width>(
+        detail::readField(self, Width));
 }
 
-template <typename T, binary::Order Order>
+template <typename T, binary::Order Order, size_t Width = sizeof(T)>
 inline void writeInt(const Variant &self, Int value) {
-    if (UNEXPECTED(!detail::fits<T>(value))) {
+    if (UNEXPECTED((!detail::fits<T, Width>(value)))) {
         throwExceptionEx(zend_ce_value_error, 0, "Integer is out of range for the binary format");
     }
-    binary::writeInteger<std::make_unsigned_t<T>, Order>(detail::writeField(self, sizeof(T)), value);
+    binary::writeInteger<std::make_unsigned_t<T>, Order, Width>(detail::writeField(self, Width), value);
 }
 
 template <typename T, binary::Order Order>

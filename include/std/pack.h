@@ -26,32 +26,48 @@ PHPX_API size_t writeHexLow(char *output, size_t nibbles, const String &input);
 PHPX_API zend_string *numberedKey(zend_string *prefix, size_t index);
 PHPX_API String numberedKey(const String &prefix, size_t index);
 
+#if defined(WORDS_BIGENDIAN)
+inline constexpr Order nativeOrder = Order::Big;
+#else
+inline constexpr Order nativeOrder = Order::Little;
+#endif
+
 // Specialized by the generated C++ compiler, with no format-code dispatch.
 template <typename Unsigned, Order Endian>
 inline Unsigned ordered(Unsigned value) {
-#if defined(WORDS_BIGENDIAN)
-    constexpr bool swap = Endian == Order::Little;
-#else
-    constexpr bool swap = Endian == Order::Big;
-#endif
+    constexpr bool swap = Endian != Order::Native && Endian != nativeOrder;
     if constexpr (swap && sizeof(Unsigned) == 2) { return static_cast<Unsigned>((value >> 8) | (value << 8)); }
     if constexpr (swap && sizeof(Unsigned) == 4) { return ZEND_BYTES_SWAP32(value); }
     if constexpr (swap && sizeof(Unsigned) == 8) { return ZEND_BYTES_SWAP64(value); }
     return value;
 }
 
-template <typename Unsigned, Order Endian>
-inline void writeInteger(char *output, Int value) {
-    auto bits = ordered<Unsigned, Endian>(static_cast<Unsigned>(value));
-    memcpy(output, &bits, sizeof(bits));
+// After byte ordering, narrow fields occupy the low bytes of the wire representation.
+template <typename Unsigned, Order Endian, size_t Width>
+constexpr size_t integerOffset() {
+    static_assert(Width > 0 && Width <= sizeof(Unsigned));
+    constexpr Order wire = Endian == Order::Native ? nativeOrder : Endian;
+    return wire == Order::Big ? sizeof(Unsigned) - Width : 0;
 }
 
-template <typename Unsigned, Order Endian, bool Signed>
+template <typename Unsigned, Order Endian, size_t Width = sizeof(Unsigned)>
+inline void writeInteger(char *output, Int value) {
+    auto bits = ordered<Unsigned, Endian>(static_cast<Unsigned>(value));
+    constexpr auto offset = integerOffset<Unsigned, Endian, Width>();
+    memcpy(output, reinterpret_cast<const char *>(&bits) + offset, Width);
+}
+
+template <typename Unsigned, Order Endian, bool Signed, size_t Width = sizeof(Unsigned)>
 inline Int readInteger(const char *input) {
-    Unsigned bits;
-    memcpy(&bits, input, sizeof(bits));
+    Unsigned bits = 0;
+    constexpr auto offset = integerOffset<Unsigned, Endian, Width>();
+    memcpy(reinterpret_cast<char *>(&bits) + offset, input, Width);
     bits = ordered<Unsigned, Endian>(bits);
-    if constexpr (Signed) {
+    if constexpr (Signed && Width < sizeof(Unsigned)) {
+        // Sign-extend from the field width without shifting a negative integer.
+        constexpr int64_t sign = int64_t{1} << (Width * CHAR_BIT - 1);
+        return static_cast<Int>((static_cast<int64_t>(bits) ^ sign) - sign);
+    } else if constexpr (Signed) {
         std::make_signed_t<Unsigned> value;
         memcpy(&value, &bits, sizeof(value));
         return static_cast<Int>(value);

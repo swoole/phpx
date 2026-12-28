@@ -61,6 +61,20 @@ TEST(binary_formats, integer_codecs_match_zend_at_signed_boundaries) {
 #endif
 }
 
+TEST(binary_formats, narrow_fields_preserve_adjacent_bytes_and_extend_the_wire_sign) {
+    char bytes[] = "abcdefghijk";
+    binary::writeInteger<uint32_t, Order::Big, 3>(bytes + 1, -2);
+    EXPECT_EQ(std::string(bytes, 11), std::string("a\xff\xff\xfe" "efghijk", 11));
+    EXPECT_EQ((binary::readInteger<uint32_t, Order::Big, true, 3>(bytes + 1)), -2);
+    EXPECT_EQ((binary::readInteger<uint32_t, Order::Big, false, 3>(bytes + 1)), 0xfffffe);
+#if SIZEOF_ZEND_LONG == 8
+    binary::writeInteger<uint64_t, Order::Little, 6>(bytes + 4, 0x800000000001);
+    EXPECT_EQ(std::string(bytes, 11), std::string("a\xff\xff\xfe\x01\0\0\0\0\x80k", 11));
+    EXPECT_EQ((binary::readInteger<uint64_t, Order::Little, true, 6>(bytes + 4)), -0x7fffffffffff);
+    EXPECT_EQ((binary::readInteger<uint64_t, Order::Little, false, 6>(bytes + 4)), 0x800000000001);
+#endif
+}
+
 TEST(binary_formats, floating_codecs_match_zend_including_nan_and_signed_zero) {
     checkFloat<float, Order::Native>('f');
     checkFloat<float, Order::Little>('g');
