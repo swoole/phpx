@@ -139,6 +139,9 @@ static zend_always_inline php::String typephp_sprintf(TypePhpBuiltinResolver res
     return php::call(resolve(), php::VarList{format, args...}).toString();
 }
 
+// On success write the exact int|false result to a fresh slot. On a miss the caller must invoke PHP.
+PHPX_API bool typephp_try_preg_match(zend_function *function, const php::String &pattern, zend_string *subject,
+                                     zval *result, php::Reference *matches = nullptr);
 PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
                                          const php::Variant &subject);
 PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
