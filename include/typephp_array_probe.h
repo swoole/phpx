@@ -251,24 +251,21 @@ static inline bool tryVisitRows(const Array &source, Variant &target, Step step)
         (Z_TYPE_P(out) > IS_STRING && (Z_TYPE_P(out) != IS_ARRAY || GC_REFCOUNT(Z_ARRVAL_P(out)) < 2))) {
         return false;
     }
-    auto *table = source.array();
-    if (!HT_IS_PACKED(table)) {
-        return false;
-    }
     const zval *last = nullptr;
-    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
-        last = &table->arPacked[i];
-        if (Z_TYPE_P(last) != IS_ARRAY) {
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(source.array(), entry) {
+        if (Z_TYPE_P(entry) != IS_ARRAY) {
             return false;
         }
-        auto result = step(Z_ARRVAL_P(last));
+        last = entry;
+        auto result = step(entry);
         if (result == IntegerStep::Retry) {
             return false;
         }
         if (result == IntegerStep::Stop) {
             break;
         }
-    }
+    } ZEND_HASH_FOREACH_END();
     return !last || tryAssignPlainValue(out, last);
 }
 
@@ -278,7 +275,8 @@ template <typename Key>
 static inline bool typephp_try_sum_rows(const php::Array &source, php::Variant &target, php::Int &sum, Key key) {
     using Step = php::detail::IntegerStep;
     auto total = sum;
-    if (!php::detail::tryVisitRows(source, target, [&](zend_array *row) {
+    if (!php::detail::tryVisitRows(source, target, [&](const zval *entry) {
+            auto *row = Z_ARRVAL_P(entry);
             auto *field = php::detail::findDim(row, key);
             if (!field || Z_TYPE_P(field) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(field), &total)) {
                 return Step::Retry;
@@ -296,7 +294,8 @@ static inline bool typephp_try_find_row(const php::Array &source, php::Variant &
                                         Filter filter, php::Int needle, Field field) {
     using Step = php::detail::IntegerStep;
     auto result = output;
-    if (!php::detail::tryVisitRows(source, target, [&](zend_array *row) {
+    if (!php::detail::tryVisitRows(source, target, [&](const zval *entry) {
+            auto *row = Z_ARRVAL_P(entry);
             auto *test = php::detail::findDim(row, filter);
             if (!test || Z_TYPE_P(test) != IS_LONG) {
                 return Step::Retry;

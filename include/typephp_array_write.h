@@ -274,35 +274,72 @@ static inline bool typephp_try_project_keys(const php::Array &keys, php::Variant
     return true;
 }
 
-// A fresh destination has no prior append cursor, aliases or destructors.
-// Keep partial results private so missing fields can replay the ordinary loop.
-template <typename Key, typename Field>
-static inline bool typephp_try_index_rows(const php::Array &source, php::Variant &target, php::Array &output,
-                                          Key key, Field field) {
-    using Step = php::detail::IntegerStep;
-    if (Z_TYPE_P(output.ptr()) != IS_ARRAY || Z_ARRVAL_P(output.ptr()) != &zend_empty_array) {
+namespace php::detail {
+
+// The result stays private until every row is safe. A failed probe must leave
+// both the destination and the foreach binding intact for the ordinary loop.
+template <bool Group, typename Key, typename Field>
+static inline bool tryBuildRowIndex(const Array &source, Variant &target, Array &output, Key key, Field field) {
+    if (EG(exception) || Z_TYPE_P(source.const_ptr()) != IS_ARRAY ||
+        Z_TYPE_P(output.ptr()) != IS_ARRAY || Z_ARRVAL_P(output.ptr()) != &zend_empty_array) {
         return false;
     }
-    auto result = php::Array::emptyValue();
-    if (!php::detail::tryVisitRows(source, target, [&](zend_array *row) {
-            auto *index = php::detail::findDim(row, key);
-            if (!index || Z_TYPE_P(index) != IS_LONG) {
-                return Step::Retry;
+    auto *table = source.array();
+    if (!table->nNumOfElements) {
+        return true;
+    }
+    // The number of distinct groups can be much smaller than the row count.
+    Array result(Group ? HT_MIN_SIZE : std::min<uint32_t>(table->nNumOfElements, 1024));
+    if (!tryVisitRows(source, target, [&](const zval *entry) {
+            auto *row = Z_ARRVAL_P(entry);
+            auto *index = findDim(row, key);
+            if (!index || (Z_TYPE_P(index) != IS_LONG && Z_TYPE_P(index) != IS_STRING)) {
+                return IntegerStep::Retry;
             }
-            php::detail::ValueCapture offset{php::copyValue(*index)};
-            auto *item = php::detail::findDim(row, field);
-            if (!item || Z_TYPE_P(item) != IS_LONG) {
-                return Step::Retry;
+            ValueCapture offset{php::copyValue(*index)};
+            const zval *item = entry;
+            if constexpr (!std::is_same_v<Field, std::nullptr_t>) {
+                item = findDim(row, field);
+                if (!item || Z_TYPE_P(item) > IS_ARRAY) {
+                    return IntegerStep::Retry;
+                }
             }
-            php::detail::ValueCapture value{php::copyValue(*item)};
-            SEPARATE_ARRAY(result.ptr());
-            zend_hash_index_update(result.array(), Z_LVAL_P(offset.get().const_ptr()), value.value.ptr());
-            return Step::Next;
+            ValueCapture value{php::copyValue(*item)};
+            const auto *k = offset.get().const_ptr();
+            if constexpr (Group) {
+                auto *list = lookupWritableDim(result.array(), k);
+                if (Z_TYPE_P(list) == IS_NULL) {
+                    array_init(list);
+                }
+                if (!tryAppendPacked(Z_ARRVAL_P(list), value.value.ptr())) {
+                    appendArrayValue(list, value.value.ptr());
+                }
+            } else if (Z_TYPE_P(k) == IS_LONG) {
+                zend_hash_index_update(result.array(), Z_LVAL_P(k), value.value.ptr());
+            } else {
+                zend_symtable_update(result.array(), Z_STR_P(k), value.value.ptr());
+            }
+            ZVAL_UNDEF(value.value.ptr());
+            return IntegerStep::Next;
         })) {
         return false;
     }
     output = std::move(result);
     return true;
+}
+
+}  // namespace php::detail
+
+template <typename Key, typename Field = std::nullptr_t>
+static inline bool typephp_try_index_rows(const php::Array &source, php::Variant &target, php::Array &output,
+                                          Key key, Field field = nullptr) {
+    return php::detail::tryBuildRowIndex<false>(source, target, output, key, field);
+}
+
+template <typename Key, typename Field = std::nullptr_t>
+static inline bool typephp_try_group_rows(const php::Array &source, php::Variant &target, php::Array &output,
+                                          Key key, Field field = nullptr) {
+    return php::detail::tryBuildRowIndex<true>(source, target, output, key, field);
 }
 
 // Sequential indexing and foreach visit the same rows only on a dense list.

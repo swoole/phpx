@@ -445,3 +445,50 @@ TEST(array_hotpaths, cast_lengths_commit_only_after_success) {
     EXPECT_EQ(total, 11);
     EXPECT_EQ(last.toStdString(), std::string("a\0b", 3));
 }
+
+TEST(array_hotpaths, row_index_and_group_preserve_order_and_normalize_keys) {
+    Array rows;
+    rows.set(String("first"), Array(ArrayList{String("7"), String("first")}));
+    rows.set(String("second"), Array(ArrayList{String("07"), String("other")}));
+    rows.set(String("last"), Array(ArrayList{7, String("last")}));
+    Variant last("before");
+    auto index = Array::emptyValue();
+    ASSERT_TRUE(typephp_try_index_rows(rows, last, index, Int{0}));
+    EXPECT_EQ(index.count(), 2U);
+    EXPECT_EQ(Array(index.get(7UL)).get(1UL).toStdString(), "last");
+    EXPECT_EQ(Array(index.get("07")).get(1UL).toStdString(), "other");
+    EXPECT_EQ(Array(last).get(1UL).toStdString(), "last");
+
+    auto groups = Array::emptyValue();
+    ASSERT_TRUE(typephp_try_group_rows(rows, last, groups, Int{0}, Int{1}));
+    Array group(groups.get(7UL));
+    ASSERT_EQ(group.count(), 2U);
+    EXPECT_EQ(group.get(0UL).toStdString(), "first");
+    EXPECT_EQ(group.get(1UL).toStdString(), "last");
+    EXPECT_EQ(Array(groups.get("07")).get(0UL).toStdString(), "other");
+}
+
+TEST(array_hotpaths, failed_row_projection_leaves_both_outputs_untouched) {
+    Array rows;
+    rows.append(Array(ArrayList{1, String("first")}));
+    rows.append(Array(ArrayList{1}));
+    Variant last("before");
+    auto output = Array::emptyValue();
+    EXPECT_FALSE(typephp_try_group_rows(rows, last, output, Int{0}, Int{1}));
+    EXPECT_FALSE(typephp_try_index_rows(rows, last, output, Int{0}, Int{1}));
+    EXPECT_EQ(output.count(), 0U);
+    EXPECT_EQ(last.toStdString(), "before");
+
+    rows.append(Array(ArrayList{false, String("last")}));
+    EXPECT_FALSE(typephp_try_index_rows(rows, last, output, Int{0}));
+    EXPECT_FALSE(typephp_try_group_rows(rows, last, output, Int{0}));
+    EXPECT_EQ(output.count(), 0U);
+    EXPECT_EQ(last.toStdString(), "before");
+
+    Array valid;
+    valid.append(Array(ArrayList{1, 2}));
+    output.append(42);
+    EXPECT_FALSE(typephp_try_group_rows(valid, last, output, Int{0}));
+    EXPECT_EQ(output.get(0UL).toInt(), 42);
+    EXPECT_EQ(last.toStdString(), "before");
+}
