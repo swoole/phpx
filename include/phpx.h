@@ -3447,16 +3447,10 @@ class ArraySnapshotIterator {
     zend_ulong current_position_ = 0;
     zval *value_ = nullptr;
 
-  public:
-    explicit ArraySnapshotIterator(const Variant &iterable, zend_class_entry *scope = nullptr);
-    ~ArraySnapshotIterator();
-    ArraySnapshotIterator(const ArraySnapshotIterator &) = delete;
-    ArraySnapshotIterator &operator=(const ArraySnapshotIterator &) = delete;
-    bool next();
-    // A read-only probe may consume a pinned row without taking another
-    // reference. It must not call PHP or keep the bucket beyond this call.
-    template <typename Probe>
-    bool tryConsumeArray(Probe probe) {
+    // A probe may consume a pinned slot without a temporary. It must not
+    // call PHP or keep the bucket beyond this call.
+    template <int Type, typename Probe>
+    bool tryConsume(Probe probe) {
         if (UNEXPECTED(fallback_ || EG(exception))) {
             return false;
         }
@@ -3465,12 +3459,35 @@ class ArraySnapshotIterator {
             return false;
         }
         auto *slot = HT_IS_PACKED(table) ? &table->arPacked[position_] : &table->arData[position_].val;
-        if (Z_TYPE_P(slot) != IS_ARRAY || !probe(slot)) {
+        if (Z_TYPE_P(slot) != Type || !probe(slot)) {
             return false;
         }
         current_position_ = position_++;
         value_ = slot;
         return true;
+    }
+
+  public:
+    explicit ArraySnapshotIterator(const Variant &iterable, zend_class_entry *scope = nullptr);
+    ~ArraySnapshotIterator();
+    ArraySnapshotIterator(const ArraySnapshotIterator &) = delete;
+    ArraySnapshotIterator &operator=(const ArraySnapshotIterator &) = delete;
+    bool next();
+    template <typename Probe>
+    bool tryConsumeArray(Probe probe) {
+        return tryConsume<IS_ARRAY>(probe);
+    }
+    // Only an exact class can skip conversion. Leave the cursor untouched
+    // if either prior binding could trigger user code during replacement.
+    bool tryBindObject(Object &target, const Variant &previous, zend_class_entry *expected) {
+        auto *out = target.ptr();
+        if (Z_TYPE_P(previous.const_ptr()) > IS_NULL ||
+            (Z_TYPE_P(out) > IS_NULL && (Z_TYPE_P(out) != IS_OBJECT || GC_REFCOUNT(Z_OBJ_P(out)) < 2))) {
+            return false;
+        }
+        return tryConsume<IS_OBJECT>([&](const zval *slot) {
+            return Z_OBJCE_P(slot) == expected && detail::tryAssignPlainValue(out, slot);
+        });
     }
     bool nextValue(Variant &value);
     bool nextPackedValue(Variant &target) {

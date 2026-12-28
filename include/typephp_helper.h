@@ -2459,6 +2459,45 @@ static zend_always_inline const zval *probeFieldOffset(const zval *root, const K
     return php::detail::probeDim(root, key);
 }
 
+// Assignment operands are normal reads. Report a missing key before the
+// next operand runs, without retaining a bucket across the error handler.
+template <typename Key>
+static zend_always_inline php::Variant copyOffsetOperand(php::Variant &input, const Key &key) {
+    zval byte;
+    const auto *slot = probeFieldOffset<BP_VAR_R>(input.unwrap_ptr(), key, byte);
+    if (UNEXPECTED(slot == php::undef())) {
+        if constexpr (php::is_integral_non_bool_v<Key>) {
+            zend_error(E_WARNING, "Undefined array key " ZEND_LONG_FMT, static_cast<zend_long>(key));
+        } else if constexpr (std::is_same_v<Key, zend_string *>) {
+            zend_error(E_WARNING, "Undefined array key \"%s\"", ZSTR_VAL(key));
+        } else {
+            zend_ulong index;
+            if (ZEND_HANDLE_NUMERIC(key.str(), index)) {
+                zend_error(E_WARNING, "Undefined array key " ZEND_LONG_FMT, static_cast<zend_long>(index));
+            } else {
+                zend_error(E_WARNING, "Undefined array key \"%s\"", key.data());
+            }
+        }
+        php::throwErrorIfOccurred();
+        return php::copyValue(nullptr);
+    }
+    if (slot) {
+        return php::copyValue(*slot);
+    }
+    if constexpr (std::is_same_v<Key, zend_string *>) {
+        return php::copyValue(input.item(php::String(key), false));
+    } else {
+        if constexpr (php::is_integral_non_bool_v<Key>) {
+            if (input.isString()) {
+                zend_error(E_WARNING, "Uninitialized string offset " ZEND_LONG_FMT, static_cast<zend_long>(key));
+                php::throwErrorIfOccurred();
+                return php::copyValue(ZSTR_EMPTY_ALLOC());
+            }
+        }
+        return php::copyValue(input.item(key, false));
+    }
+}
+
 // A consumer may borrow the slot until it calls back into PHP. A failed
 // array probe has not invoked ArrayAccess yet, so read exactly once here.
 template <int Mode = BP_VAR_R, typename Consume, typename Key>

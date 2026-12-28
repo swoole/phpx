@@ -134,6 +134,37 @@ static zend_always_inline void assignDim(Variant &base, const Variant &key, Vari
 
 }  // namespace php::detail
 
+// A fresh destination has no prior append cursor, aliases or destructors.
+// Keep partial results private so missing fields can replay the ordinary loop.
+template <typename Key, typename Field>
+static inline bool typephp_try_index_rows(const php::Array &source, php::Variant &target, php::Array &output,
+                                          Key key, Field field) {
+    using Step = php::detail::IntegerStep;
+    if (Z_TYPE_P(output.ptr()) != IS_ARRAY || Z_ARRVAL_P(output.ptr()) != &zend_empty_array) {
+        return false;
+    }
+    auto result = php::Array::emptyValue();
+    if (!php::detail::tryVisitRows(source, target, [&](zend_array *row) {
+            auto *index = php::detail::findDim(row, key);
+            if (!index || Z_TYPE_P(index) != IS_LONG) {
+                return Step::Retry;
+            }
+            php::detail::ValueCapture offset{php::copyValue(*index)};
+            auto *item = php::detail::findDim(row, field);
+            if (!item || Z_TYPE_P(item) != IS_LONG) {
+                return Step::Retry;
+            }
+            php::detail::ValueCapture value{php::copyValue(*item)};
+            SEPARATE_ARRAY(result.ptr());
+            zend_hash_index_update(result.array(), Z_LVAL_P(offset.get().const_ptr()), value.value.ptr());
+            return Step::Next;
+        })) {
+        return false;
+    }
+    output = std::move(result);
+    return true;
+}
+
 // Rebinding an existing reference must replace the bucket, not a temporary
 // copy of its reference wrapper. Only borrow the slot for this assignment.
 static inline php::Variant typephp_array_reference_slot(php::Variant &base, const php::Variant &key) {

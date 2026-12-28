@@ -71,6 +71,7 @@ struct ConcatPart {
     }
 
   public:
+    ConcatPart(const char *data, size_t size) : bytes(data), length(size) {}
     ConcatPart(const zend_string *value) : bytes(ZSTR_VAL(value)), length(ZSTR_LEN(value)) {}
     ConcatPart(const String *value) : bytes(value->data()), length(value->length()) {}
     template <typename T, enable_if_integral_non_bool<T> = 0>

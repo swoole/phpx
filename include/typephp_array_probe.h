@@ -203,7 +203,93 @@ static zend_always_inline zval *plainProperty(const zval *value, zend_class_entr
 
 enum class IntegerStep { Next, Stop, Retry };
 
+
+// A step may write only to private scratch storage. No row, accumulator or
+// output is exposed until every visited slot (up to an early break) is safe.
+template <typename Step>
+static inline bool tryVisitRows(const Array &source, Variant &target, Step step) {
+    auto *out = target.ptr();
+    if (EG(exception) || Z_TYPE_P(source.const_ptr()) != IS_ARRAY ||
+        (Z_TYPE_P(out) > IS_STRING && (Z_TYPE_P(out) != IS_ARRAY || GC_REFCOUNT(Z_ARRVAL_P(out)) < 2))) {
+        return false;
+    }
+    auto *table = source.array();
+    if (!HT_IS_PACKED(table)) {
+        return false;
+    }
+    const zval *last = nullptr;
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        last = &table->arPacked[i];
+        if (Z_TYPE_P(last) != IS_ARRAY) {
+            return false;
+        }
+        auto result = step(Z_ARRVAL_P(last));
+        if (result == IntegerStep::Retry) {
+            return false;
+        }
+        if (result == IntegerStep::Stop) {
+            break;
+        }
+    }
+    return !last || tryAssignPlainValue(out, last);
+}
+
 } // namespace php::detail
+
+template <typename Key>
+static inline bool typephp_try_sum_rows(const php::Array &source, php::Variant &target, php::Int &sum, Key key) {
+    using Step = php::detail::IntegerStep;
+    auto total = sum;
+    if (!php::detail::tryVisitRows(source, target, [&](zend_array *row) {
+            auto *field = php::detail::findDim(row, key);
+            if (!field || Z_TYPE_P(field) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(field), &total)) {
+                return Step::Retry;
+            }
+            return Step::Next;
+        })) {
+        return false;
+    }
+    sum = total;
+    return true;
+}
+
+template <typename Filter, typename Field>
+static inline bool typephp_try_find_row(const php::Array &source, php::Variant &target, php::Int &output,
+                                        Filter filter, php::Int needle, Field field) {
+    using Step = php::detail::IntegerStep;
+    auto result = output;
+    if (!php::detail::tryVisitRows(source, target, [&](zend_array *row) {
+            auto *test = php::detail::findDim(row, filter);
+            if (!test || Z_TYPE_P(test) != IS_LONG) {
+                return Step::Retry;
+            }
+            if (Z_LVAL_P(test) != needle) {
+                return Step::Next;
+            }
+            auto *value = php::detail::findDim(row, field);
+            if (!value || Z_TYPE_P(value) != IS_LONG) {
+                return Step::Retry;
+            }
+            result = Z_LVAL_P(value);
+            return Step::Stop;
+        })) {
+        return false;
+    }
+    output = result;
+    return true;
+}
+
+// The offset belongs only to the expected class. Other layouts, hooks,
+// references and uninitialized properties must use the ordinary BP_VAR_IS read.
+static zend_always_inline bool typephp_try_read_integer(php::Int &out, const php::Object &receiver,
+                                                        zend_class_entry *expected, uint32_t offset) {
+    auto *slot = php::detail::plainProperty<false>(receiver.const_ptr(), expected, offset);
+    if (UNEXPECTED(!slot || Z_TYPE_P(slot) != IS_LONG || EG(exception))) {
+        return false;
+    }
+    out = Z_LVAL_P(slot);
+    return true;
+}
 
 // The step touches only the temporary accumulator. On a guard miss the
 // original loop starts with all bindings intact, even after a continue.
@@ -855,6 +941,22 @@ static inline bool typephp_fetch_dim(php::Variant &result, const php::Variant &b
     }
     result = value;
     return true;
+}
+
+// A coalescing read is silent and keeps false, zero and empty strings.
+// No borrowed bucket survives a call to the fallback.
+template <typename Key, typename Fallback>
+static zend_always_inline php::Variant typephp_coalesced_dim(const php::Array &base, Key key, Fallback fallback) {
+    const auto *value = php::detail::probeDim(base.const_ptr(), key);
+    if (UNEXPECTED(!value)) {
+        php::Variant result;
+        if (typephp_fetch_dim(result, base, key)) {
+            return result;
+        }
+    } else if (Z_TYPE_P(value) > IS_NULL) {
+        return php::copyValue(*value);
+    }
+    return fallback();
 }
 
 // Shorthand ?: uses a normal read. Missing offsets warn, and objects

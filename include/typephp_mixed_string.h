@@ -13,6 +13,13 @@ extern "C" {
 #include <ext/standard/php_string.h>
 }
 
+// The compiler only borrows from stable string storage for one concat.
+static zend_always_inline php::detail::ConcatPart typephp_substr_part(
+    const php::String &source, php::Int offset, std::optional<php::Int> length = std::nullopt) {
+    auto span = php::detail::substringSpan(source.str(), offset, length);
+    return {span.data, span.length};
+}
+
 using TypePhpBuiltinResolver = zend_function *(*)();
 
 // Use the request's own tokenizer cursor. Calls through a Closure, dynamic
