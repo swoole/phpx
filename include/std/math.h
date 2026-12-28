@@ -301,6 +301,29 @@ inline Variant octdec(const String &s) {
     return Variant(&ret, Ctor::Move);
 }
 
+// Append the shortest unsigned digit sequence, including one digit for zero.
+// Delegate negative inputs and promoted results to Zend for its exact rounding.
+template <unsigned Bits>
+inline Variant prefixed_base_decode(const String &prefix, Int head, Int value) {
+    static_assert(Bits == 1 || Bits == 3 || Bits == 4);
+    if (value >= 0) {
+        unsigned width = Bits;
+        for (auto rest = value >> Bits; rest; rest >>= Bits) {
+            width += Bits;
+        }
+        if (width < sizeof(Int) * 8 && head <= (ZEND_LONG_MAX >> width)) {
+            return Variant((head << width) | value);
+        }
+    }
+    if constexpr (Bits == 4) {
+        return hexdec(php::concat(prefix, dechex(value)));
+    } else if constexpr (Bits == 3) {
+        return octdec(php::concat(prefix, decoct(value)));
+    } else {
+        return bindec(php::concat(prefix, decbin(value)));
+    }
+}
+
 inline String base_convert(const String &number, Int frombase, Int tobase) {
     if (frombase < 2 || frombase > 36) {
         php::throwException(zend_ce_value_error,

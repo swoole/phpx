@@ -147,6 +147,15 @@ PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::Str
 PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
                                          const php::Variant &subject, php::Reference *matches);
 
+// Keep large allocations, invalid counts and overflow on the ordinary path.
+// The small-result limit matches the compiler's literal repeat folding budget.
+static inline php::Int typephp_repeat_length(const php::String &source, php::Int times) {
+    if (times >= 0 && (source.empty() || static_cast<size_t>(times) <= 4096 / source.length())) {
+        return static_cast<php::Int>(source.length() * static_cast<size_t>(times));
+    }
+    return php::fn::str_repeat(source, times).length();
+}
+
 // For scalar substr_replace the removed byte range follows substr's bounds,
 // including negative offsets, negative lengths and an omitted length.
 template <typename... Length>

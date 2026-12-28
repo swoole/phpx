@@ -183,6 +183,24 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
     return value;
 }
 
+// The compiler supplies a plain declared property and its fixed
+// offset. The receiver and the slot are checked afresh at each access.
+template <bool Write>
+static zend_always_inline zval *plainProperty(const zval *value, zend_class_entry *expected,
+                                              uint32_t offset) {
+    if (UNEXPECTED(Z_TYPE_P(value) != IS_OBJECT)) {
+        return nullptr;
+    }
+    auto *object = Z_OBJ_P(value);
+    if (UNEXPECTED(object->ce != expected || object->handlers->read_property != zend_std_read_property ||
+                   (Write && object->handlers->write_property != zend_std_write_property) ||
+                   (OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)))) {
+        return nullptr;
+    }
+    auto *property = OBJ_PROP(object, offset);
+    return Z_PROP_FLAG_P(property) ? nullptr : property;
+}
+
 } // namespace php::detail
 
 // A mixed local may contain a short packed row. Borrow it only while
@@ -211,6 +229,73 @@ static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source
             ZVAL_LONG(key->ptr(), last);
         }
         ZVAL_LONG(target.ptr(), Z_LVAL(table->arPacked[last]));
+        sum = total;
+    }
+    return true;
+}
+
+// No assignment is observable during a pure property reduction. Only replace
+// an existing object if it cannot be destroyed by the first iteration.
+static inline bool typephp_try_sum_property(const php::Array &source, php::Int &sum, php::Object &target,
+                                             zend_class_entry *expected, uint32_t offset) {
+    if (!source.isArray() || EG(exception)) {
+        return false;
+    }
+    auto *out = target.ptr();
+    if (Z_TYPE_P(out) > IS_NULL && (Z_TYPE_P(out) != IS_OBJECT || GC_REFCOUNT(Z_OBJ_P(out)) < 2)) {
+        return false;
+    }
+    auto *table = source.array();
+    if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table)) {
+        return false;
+    }
+    php::Int total = sum;
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        const auto *field = php::detail::plainProperty<false>(&table->arPacked[i], expected, offset);
+        if (!field || Z_TYPE_P(field) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(field), &total)) {
+            return false;
+        }
+    }
+    if (table->nNumUsed) {
+        php::detail::tryAssignPlainValue(out, &table->arPacked[table->nNumUsed - 1]);
+        sum = total;
+    }
+    return true;
+}
+
+// Only commit the final key and value once every bucket has been checked.
+// A hole, reference, promotion or potentially observable assignment leaves
+// the iterator and both targets untouched for the ordinary foreach.
+static inline bool typephp_try_sum_associative(const php::Array &source, php::Int &sum,
+                                                php::Variant &target, php::Variant *key = nullptr) {
+    if (!source.isArray() || HT_IS_PACKED(source.array()) || EG(exception) ||
+        Z_TYPE_P(target.ptr()) > IS_DOUBLE ||
+        (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_STRING))) {
+        return false;
+    }
+    auto *table = source.array();
+    if (!HT_IS_WITHOUT_HOLES(table)) {
+        return false;
+    }
+    php::Int total = sum;
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        const auto *slot = &table->arData[i].val;
+        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+            return false;
+        }
+    }
+    if (table->nNumUsed) {
+        auto &last = table->arData[table->nNumUsed - 1];
+        if (key) {
+            zval k;
+            if (last.key) {
+                ZVAL_STR(&k, last.key);
+            } else {
+                ZVAL_LONG(&k, static_cast<zend_long>(last.h));
+            }
+            php::detail::tryAssignPlainValue(key->ptr(), &k);
+        }
+        ZVAL_LONG(target.ptr(), Z_LVAL(last.val));
         sum = total;
     }
     return true;

@@ -1757,10 +1757,11 @@ static zend_always_inline php::Int typephp_int_add(const php::Int &left, const p
     return php::toInt(left + php::Variant(right));
 }
 
+template <typename Key>
 static zend_always_inline php::Int typephp_add_property_index(const php::Int &sum, const php::Variant &receiver,
-                                                             zend_class_entry *expected, uint32_t offset, php::Int key) {
+                                                             zend_class_entry *expected, uint32_t offset, const Key &key) {
     auto result = sum;
-    if (typephp_accumulate_integers(result, typephp_integer_dim(php::detail::propertyIndex<false>(
+    if (typephp_accumulate_integers(result, typephp_integer_dim(php::detail::probePropertyIndex(
             receiver, expected, offset, key)))) {
         return result;
     }
