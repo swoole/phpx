@@ -245,6 +245,27 @@ static zend_always_inline bool typephp_try_fold_integers(const php::Variant &sou
     return true;
 }
 
+// Keep the loop counter private too. A failed arithmetic check replays
+// the ordinary loop from its original counter, sum and iteration target.
+template <auto Operation>
+static inline bool typephp_try_sum_counted(const php::Array &source, php::Int &sum,
+                                          php::Variant &target, php::Int &counter) {
+    php::Int index = counter;
+    if (&counter == &sum || !typephp_try_fold_integers(source, sum, target, [&](php::Int &total, php::Int value) {
+            using Step = php::detail::IntegerStep;
+            php::Int term;
+            if (Operation(value, index, &term) || php::detail::intAddOverflow(total, term, &total) ||
+                php::detail::intAddOverflow(index, 1, &index)) {
+                return Step::Retry;
+            }
+            return Step::Next;
+        })) {
+        return false;
+    }
+    counter = index;
+    return true;
+}
+
 static zend_always_inline bool typephp_try_sum_packed(const php::Variant &source, php::Int &sum,
                                                      php::Variant &target, php::Variant *key = nullptr) {
     if (!source.isArray() || source.array()->nNumUsed > 64) {
@@ -288,6 +309,7 @@ static inline bool typephp_try_sum_property(const php::Array &source, php::Int &
 // Only commit the final key and value once every bucket has been checked.
 // A hole, reference, promotion or potentially observable assignment leaves
 // the iterator and both targets untouched for the ordinary foreach.
+template <auto KeyOperation = nullptr>
 static inline bool typephp_try_sum_associative(const php::Array &source, php::Int &sum,
                                                 php::Variant &target, php::Variant *key = nullptr) {
     if (!source.isArray() || HT_IS_PACKED(source.array()) || EG(exception) ||
@@ -301,8 +323,18 @@ static inline bool typephp_try_sum_associative(const php::Array &source, php::In
     }
     php::Int total = sum;
     for (uint32_t i = 0; i < table->nNumUsed; ++i) {
-        const auto *slot = &table->arData[i].val;
-        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+        const auto &bucket = table->arData[i];
+        if (Z_TYPE(bucket.val) != IS_LONG) {
+            return false;
+        }
+        php::Int term = Z_LVAL(bucket.val);
+        if constexpr (!std::is_same_v<decltype(KeyOperation), std::nullptr_t>) {
+            // Integer keys require PHP's string conversion.
+            if (!bucket.key || KeyOperation(term, static_cast<php::Int>(ZSTR_LEN(bucket.key)), &term)) {
+                return false;
+            }
+        }
+        if (php::detail::intAddOverflow(total, term, &total)) {
             return false;
         }
     }
@@ -823,6 +855,38 @@ static inline bool typephp_fetch_dim(php::Variant &result, const php::Variant &b
     }
     result = value;
     return true;
+}
+
+// Shorthand ?: uses a normal read. Missing offsets warn, and objects
+// need an owned value before their boolean conversion can run user code.
+template <typename Key, typename Fallback>
+static zend_always_inline php::Variant typephp_truthy_dim(const php::Array &base, Key key, Fallback fallback) {
+    const auto *value = php::detail::probeDim(base.const_ptr(), key);
+    if (UNEXPECTED(!value)) {
+        php::Variant result;
+        if (php::notEmpty(base, {{php::ArrayDimFetch, php::Variant(key)}}, result)) {
+            return result;
+        }
+        return fallback();
+    }
+    if (UNEXPECTED(value == php::undef())) {
+        if constexpr (std::is_same_v<Key, zend_string *>) {
+            zend_error(E_WARNING, "Undefined array key \"%s\"", ZSTR_VAL(key));
+        } else {
+            zend_error(E_WARNING, "Undefined array key " ZEND_LONG_FMT, static_cast<zend_long>(key));
+        }
+        php::throwErrorIfOccurred();
+        return fallback();
+    }
+    if (UNEXPECTED(Z_TYPE_P(value) == IS_OBJECT)) {
+        auto snapshot = php::copyValue(*value);
+        if (php::toBool(snapshot)) {
+            return snapshot;
+        }
+    } else if (i_zend_is_true(value)) {
+        return php::copyValue(*value);
+    }
+    return fallback();
 }
 
 // Array::get owns the read value, unlike a mixed receiver's item() view.

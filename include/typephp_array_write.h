@@ -280,33 +280,67 @@ static zend_always_inline void typephp_store_dim(php::Variant &base, const php::
     php::detail::assignDim<ExactString>(base, key, rhs);
 }
 
+namespace php::detail {
+
+static zend_always_inline bool exclusiveArray(const zval *value) {
+    return Z_TYPE_P(value) == IS_ARRAY && GC_REFCOUNT(Z_ARRVAL_P(value)) == 1
+        && !(GC_FLAGS(Z_ARRVAL_P(value)) & IS_ARRAY_IMMUTABLE);
+}
+
+// Only native integers and non-numeric literal strings reach these helpers.
+static zend_always_inline zval *literalIndex(zend_array *table, const zval *key) {
+    return Z_TYPE_P(key) == IS_LONG ? findDim(table, Z_LVAL_P(key)) : findDim(table, Z_STR_P(key));
+}
+
+} // namespace php::detail
+
 // Both keys and the RHS are already independent snapshots. A direct store
 // must not separate either array or bypass references and destructors.
 static zend_always_inline void typephp_store_nested_index(php::Variant &base, const php::Variant &outer,
                                                           const php::Variant &inner, php::Variant &rhs) {
     auto *root = base.ptr();
-    if (!EG(exception) && Z_TYPE_P(root) == IS_ARRAY && Z_TYPE_P(rhs.const_ptr()) == IS_LONG) {
-        const auto writable = [](zend_array *table, const zval *key) -> zval * {
-            if (GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)) {
-                return nullptr;
-            }
-            if (Z_TYPE_P(key) == IS_LONG) {
-                return php::detail::findDim(table, Z_LVAL_P(key));
-            }
-            // Only non-numeric string literals and integer offsets reach this path.
-            return Z_TYPE_P(key) == IS_STRING ? php::detail::findDim(table, Z_STR_P(key)) : nullptr;
-        };
-        auto *row = writable(Z_ARRVAL_P(root), outer.const_ptr());
-        if (row && Z_TYPE_P(row) == IS_ARRAY) {
-            auto *slot = writable(Z_ARRVAL_P(row), inner.const_ptr());
+    if (!EG(exception) && php::detail::exclusiveArray(root) && rhs.isInt()
+        && (outer.isInt() || outer.isString()) && (inner.isInt() || inner.isString())) {
+        auto *row = php::detail::literalIndex(Z_ARRVAL_P(root), outer.const_ptr());
+        if (row && php::detail::exclusiveArray(row)) {
+            auto *table = Z_ARRVAL_P(row);
+            auto *slot = php::detail::literalIndex(table, inner.const_ptr());
             if (slot && Z_TYPE_P(slot) == IS_LONG) {
                 Z_LVAL_P(slot) = Z_LVAL_P(rhs.const_ptr());
+                return;
+            }
+            if (!slot && inner.isString()) {
+                zend_hash_add_new(table, Z_STR_P(inner.const_ptr()), rhs.ptr());
                 return;
             }
         }
     }
     auto row = typephp_writable_dim(base, outer);
     typephp_store_dim(row, inner, rhs);
+}
+
+// A missing row must stay missing. Leave separation, references, ArrayAccess
+// and deletions that may invoke destructors to the regular unset walker.
+template <typename Key>
+static zend_always_inline void typephp_unset_nested_index(php::Array &base, const Key &outer, zend_string *inner) {
+    if (!EG(exception) && php::detail::exclusiveArray(base.ptr())) {
+        auto *row = php::detail::findDim(base.array(), outer);
+        if (!row) {
+            return;
+        }
+        if (php::detail::exclusiveArray(row)) {
+            auto *table = Z_ARRVAL_P(row);
+            auto *slot = php::detail::findDim(table, inner);
+            if (!slot) {
+                return;
+            }
+            if (Z_TYPE_P(slot) <= IS_STRING) {
+                zend_hash_del(table, inner);
+                return;
+            }
+        }
+    }
+    php::unset(base, {{php::ArrayDimFetch, php::Variant(outer)}, {php::ArrayDimFetch, php::Variant(inner)}});
 }
 
 static zend_always_inline void typephp_append_dim(php::Variant &base, php::Variant &rhs) {
@@ -317,6 +351,54 @@ static zend_always_inline void typephp_append_dim(php::Variant &base, php::Varia
     }
     php::detail::appendArrayValue(target, rhs.ptr());
     ZVAL_UNDEF(rhs.ptr());
+}
+
+// Descend only after both keys and the RHS have been captured. Each array
+// separates independently. References and overloaded writes use the ordinary
+// path before we borrow any slot that could be invalidated by user code.
+static zend_always_inline void typephp_append_nested_dim(php::Variant &base, const php::Variant &outer,
+                                                         const php::Variant &inner, php::Variant &rhs) {
+    auto *root = base.ptr();
+    if (!EG(exception) && Z_TYPE_P(root) == IS_ARRAY && (outer.isInt() || outer.isString())) {
+        SEPARATE_ARRAY(root);
+        auto *row = php::detail::lookupWritableDim(Z_ARRVAL_P(root), outer.const_ptr());
+        if (Z_TYPE_P(row) <= IS_NULL) {
+            array_init(row);
+        }
+        if (Z_TYPE_P(row) == IS_ARRAY) {
+            SEPARATE_ARRAY(row);
+            // The inner key is a native integer or a non-numeric literal string.
+            auto *table = Z_ARRVAL_P(row);
+            auto *list = php::detail::literalIndex(table, inner.const_ptr());
+            if (!list) {
+                zval entry;
+                array_init(&entry);
+                auto *packed = Z_ARRVAL(entry);
+                zend_hash_real_init_packed(packed);
+                ZEND_HASH_FILL_PACKED(packed) {
+                    ZEND_HASH_FILL_ADD(rhs.ptr());
+                } ZEND_HASH_FILL_END();
+                ZVAL_UNDEF(rhs.ptr());
+                if (inner.isString()) {
+                    zend_hash_add_new(table, Z_STR_P(inner.const_ptr()), &entry);
+                } else {
+                    zend_hash_index_add_new(table, Z_LVAL_P(inner.const_ptr()), &entry);
+                }
+                return;
+            }
+            if (Z_TYPE_P(list) == IS_ARRAY) {
+                if (php::detail::exclusiveArray(list) && php::detail::tryAppendPacked(Z_ARRVAL_P(list), rhs.ptr())) {
+                    return;
+                }
+                php::detail::appendArrayValue(list, rhs.ptr());
+                ZVAL_UNDEF(rhs.ptr());
+                return;
+            }
+        }
+    }
+    auto row = typephp_writable_dim(base, outer);
+    auto list = typephp_writable_dim(row, inner);
+    typephp_append_dim(list, rhs);
 }
 
 // Only owned array results reach this path. Keep the value alive across

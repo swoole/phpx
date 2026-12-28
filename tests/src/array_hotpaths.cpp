@@ -360,3 +360,46 @@ TEST(array_hotpaths, mixed_offsets_keep_destination_views_and_normalize_fallback
     typephp_read_dim_into(result, values, Variant(true));
     EXPECT_EQ(result.toStdString(), "one");
 }
+
+TEST(array_hotpaths, counted_reduction_retries_without_mutating_locals) {
+    Array values(ArrayList{2, 3});
+    Int total = 5;
+    Int index = ZEND_LONG_MAX / 3;
+    Variant last(91);
+    EXPECT_FALSE(typephp_try_sum_counted<detail::intMulOverflow>(values, total, last, index));
+    EXPECT_EQ(index, ZEND_LONG_MAX / 3);
+    EXPECT_EQ(total, 5);
+    EXPECT_EQ(last.toInt(), 91);
+
+    Array zero(ArrayList{0});
+    index = ZEND_LONG_MAX;
+    EXPECT_FALSE(typephp_try_sum_counted<detail::intMulOverflow>(zero, total, last, index));
+    EXPECT_EQ(index, ZEND_LONG_MAX);
+    EXPECT_EQ(total, 5);
+    EXPECT_EQ(last.toInt(), 91);
+
+    index = -1;
+    EXPECT_TRUE(typephp_try_sum_counted<detail::intMulOverflow>(values, total, last, index));
+    EXPECT_EQ(index, 1);
+    EXPECT_EQ(total, 3);
+    EXPECT_EQ(last.toInt(), 3);
+}
+
+TEST(array_hotpaths, key_length_reduction_retries_on_integer_keys_and_overflow) {
+    Int total = 5;
+    Variant key("original"), last(91);
+    Array values;
+    values.assignInteger(String("x"), 2);
+    values.assignInteger(String("yz"), ZEND_LONG_MAX);
+    EXPECT_FALSE(typephp_try_sum_associative<detail::intAddOverflow>(values, total, last, &key));
+    EXPECT_EQ(total, 5);
+    EXPECT_EQ(key.toStdString(), "original");
+    EXPECT_EQ(last.toInt(), 91);
+
+    values.assignInteger(String("yz"), 3);
+    values.assignInteger(21L, 2);
+    EXPECT_FALSE(typephp_try_sum_associative<detail::intAddOverflow>(values, total, last, &key));
+    EXPECT_EQ(total, 5);
+    EXPECT_EQ(key.toStdString(), "original");
+    EXPECT_EQ(last.toInt(), 91);
+}
