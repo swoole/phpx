@@ -61,6 +61,8 @@ static zend_always_inline void typephp_assign_integer_index(php::Array &array, p
 namespace php::detail {
 
 // Aggregate initialization captures a literal key before the RHS.
+// Bind consumed snapshots by rvalue reference. Passing them by value makes
+// MSVC attempt to copy the non-copyable ValueCapture union (C2280).
 struct ArrayDimAssignment {
     ValueCapture key;
     ValueCapture rhs;
@@ -202,7 +204,7 @@ static zend_always_inline bool typephp_try_append_sum(php::Array &array, const p
 
 // A computed key precedes its RHS. Keep both snapshots through separation.
 static zend_always_inline void typephp_assign_computed_index(php::Array &array,
-                                                              php::detail::ArrayDimAssignment operands) {
+                                                              php::detail::ArrayDimAssignment &&operands) {
     auto *root = array.ptr();
     const auto *key = operands.key.get().const_ptr();
     const auto *rhs = operands.rhs.get().const_ptr();
@@ -331,7 +333,8 @@ static inline php::Variant typephp_array_reference_slot(php::Variant &base, cons
     return php::Variant(slot, php::Ctor::Indirect);
 }
 
-static zend_always_inline TypePhpIntegerTerm typephp_assign_string_dim(php::Variant &base, php::detail::ArrayDimAssignment operands) {
+static zend_always_inline TypePhpIntegerTerm typephp_assign_string_dim(
+    php::Variant &base, php::detail::ArrayDimAssignment &&operands) {
     const auto *key = operands.key.get().const_ptr();
     const auto *value = operands.rhs.get().const_ptr();
     if (Z_TYPE_P(base.ptr()) == IS_ARRAY && Z_TYPE_P(value) == IS_LONG) {
@@ -626,7 +629,7 @@ static zend_always_inline bool typephp_try_update_property_index(const php::Vari
 }
 
 // A variable key is read at assignment time, after capturing the RHS.
-static inline void typephp_assign_dim(php::Variant &base, php::detail::ValueCapture rhs, const php::Variant &key) {
+static inline void typephp_assign_dim(php::Variant &base, php::detail::ValueCapture &&rhs, const php::Variant &key) {
     php::detail::ValueCapture captured{php::copyValue(key)};
     php::detail::assignDim<false>(base, captured.get(), rhs.value);
 }
@@ -705,7 +708,7 @@ static zend_always_inline void typephp_store_nested_index(php::Variant &base, co
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_store_nested_property_index(
-    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::detail::NestedAssignment operands) {
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::detail::NestedAssignment &&operands) {
     auto *root = php::detail::propertyArray<true>(receiver, expected, offset);
     const auto &outer = operands.outer.get();
     const auto &inner = operands.inner.get();
