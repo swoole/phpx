@@ -35,6 +35,33 @@ TEST(string_replace, runtime_width_matches_php_including_binary_bytes) {
     }
 }
 
+TEST(string_replace, single_byte_blocks_match_php_at_boundaries_and_across_gaps) {
+    const String needle("\0", 1), byte("\xff", 1);
+    for (size_t length : {1, 15, 16, 17, 255, 256, 257, 260, 261, 262, 4097}) {
+        for (size_t gap : {1, 2, 63, 255, 256, 257, 1024}) {
+            std::string source(length, 'x');
+            for (size_t i = 3; i < length; i += gap) {
+                source[i] = '\0';
+            }
+            source.back() = '\0';
+            // zend_string_init_fast interns one-byte strings. Use private storage even at length 1.
+            String text(zend_string_init(source.data(), source.size(), false), Ctor::Move);
+            const auto expected = call("str_replace", {needle, byte, text}).toStdString();
+            auto *buffer = text.str();
+            const auto hash = zend_string_hash_val(buffer);
+            ASSERT_TRUE(typephp_try_replace_in_place(text, needle, needle));
+            EXPECT_EQ(ZSTR_H(buffer), hash);
+            ASSERT_TRUE(typephp_try_replace_in_place(text, needle, byte));
+            EXPECT_EQ(text.str(), buffer);
+            EXPECT_EQ(ZSTR_H(buffer), 0u);
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[length], '\0');
+            ASSERT_TRUE(typephp_try_replace_in_place<1>(text, byte, needle));
+            EXPECT_EQ(text.toStdString(), source);
+        }
+    }
+}
+
 TEST(string_replace, rejected_operands_leave_the_original_bytes_and_hash_intact) {
     String text("abcd"), a("a"), b("b"), ab("ab");
     auto *buffer = text.str();
@@ -57,6 +84,8 @@ TEST(string_replace, rejected_operands_leave_the_original_bytes_and_hash_intact)
 
     String literal(ZEND_STRL("abcd"), true);
     EXPECT_FALSE(typephp_try_replace_in_place(literal, a, b));
+    String single("a");
+    EXPECT_FALSE(typephp_try_replace_in_place(single, a, b));
     Variant number(42);
     EXPECT_FALSE(typephp_try_replace_in_place(number, a, b));
     EXPECT_EQ(number.toInt(), 42);

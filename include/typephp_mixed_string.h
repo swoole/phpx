@@ -5,6 +5,7 @@
 #include <std/array.h>
 #include <std/string.h>
 #include <std/string_span.h>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <string_view>
@@ -526,6 +527,14 @@ static inline php::Int typephp_substr_count(TypePhpBuiltinResolver resolve, cons
     return php::detail::countSubstring(Z_STR_P(slot), needle);
 }
 
+// Share the vectorizable loop across call sites and both width specializations.
+static zend_never_inline char *typephp_replace_byte_block(char *hit, size_t count, char needle, char byte) {
+    for (size_t i = 0; i < count; ++i) {
+        hit[i] = hit[i] == needle ? byte : hit[i];
+    }
+    return hit + count;
+}
+
 // Only the assignment back to the same local may consume its original buffer.
 // A false result leaves all operands untouched for the ordinary str_replace path.
 template <size_t Width = 0>
@@ -551,6 +560,32 @@ static inline bool typephp_try_replace_in_place(php::Variant &subject, const php
 
     char *cursor = ZSTR_VAL(s);
     const char *end = cursor + ZSTR_LEN(s);
+    if (width == 1) {
+        const char needle = *Z_STRVAL_P(from);
+        const char byte = *Z_STRVAL_P(to);
+        if (needle == byte) {
+            return true;
+        }
+        auto *first = static_cast<char *>(std::memchr(cursor, needle, end - cursor));
+        if (!first) {
+            return true;
+        }
+        zend_string_forget_hash_val(s);
+        *first = byte;
+        cursor = first + 1;
+        // Keep sparse writes local. A nearby second hit starts a vectorizable block.
+        constexpr size_t block = 256;
+        while (auto *hit = static_cast<char *>(std::memchr(cursor, needle, end - cursor))) {
+            if (static_cast<size_t>(hit - cursor) >= block) {
+                *hit = byte;
+                cursor = hit + 1;
+                continue;
+            }
+            const size_t count = (std::min)(block, static_cast<size_t>(end - hit));
+            cursor = typephp_replace_byte_block(hit, count, needle, byte);
+        }
+        return true;
+    }
     const char *match = zend_memnstr(cursor, Z_STRVAL_P(from), width, end);
     if (!match) {
         return true;
