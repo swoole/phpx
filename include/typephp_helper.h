@@ -2020,6 +2020,19 @@ static inline php::Object typephp_read_callback_property(const php::Variant &slo
     return UNEXPECTED(slot.isReference()) ? signature.check(slot) : php::toObjectExact(slot, zend_ce_closure);
 }
 
+// The request template is owned separately. Copy it into a fresh placeholder
+// and let Zend separate the array when an instance first writes to it.
+static zend_always_inline void typephp_init_array_default(zend_object *object, uint32_t offset,
+                                                           const php::Variant &value) {
+    auto *slot = OBJ_PROP(object, offset);
+    if (EXPECTED(!Z_PROP_FLAG_P(slot) && Z_TYPE_INFO_P(slot) == IS_ARRAY &&
+                 Z_ARRVAL_P(slot) == &zend_empty_array && Z_TYPE_P(value.const_ptr()) == IS_ARRAY)) {
+        ZVAL_COPY(slot, value.const_ptr());
+    } else {
+        php::Object(object).attr(offset, php::AttrMode::Update) = value;
+    }
+}
+
 /**
  * Create an AOT object and initialize its runtime property defaults. A class
  * delegates to the saved allocator when an ancestor owns runtime
@@ -2900,6 +2913,17 @@ static zend_always_inline bool typephp_has_nested_dim(php::PropertyOperation op,
         auto owner = php::copyValue(*parent);
         return op == php::PROP_ISSET ? typephp_isset_dim(owner, key) : !typephp_empty_dim(owner, key);
     }, std::forward<Args>(args)...);
+}
+
+template <typename Key, typename Fallback>
+static zend_always_inline bool typephp_fetch_property_index(php::Variant &result, const php::Variant &receiver,
+        zend_class_entry *expected, uint32_t offset, const Key &key, Fallback fallback) {
+    const auto *value = php::detail::probePropertyIndex(receiver, expected, offset, key);
+    if (value && Z_TYPE_P(value) == IS_LONG && Z_TYPE_P(result.ptr()) <= IS_DOUBLE) {
+        ZVAL_LONG(result.ptr(), Z_LVAL_P(value));
+        return true;
+    }
+    return value ? typephp_detail::fetchField(result, value) : fallback();
 }
 
 template <typename Key, typename... Args>

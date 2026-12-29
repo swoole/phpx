@@ -482,6 +482,20 @@ static zend_always_inline php::Int typephp_push_property(
     return count ? count : fallback();
 }
 
+template <typename Fallback>
+static zend_always_inline php::Array typephp_property_values(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, Fallback fallback) {
+    auto *slot = php::detail::propertyArray<false>(receiver, expected, offset);
+    if (!slot) {
+        return fallback();
+    }
+    auto *table = Z_ARRVAL_P(slot);
+    if (HT_IS_PACKED(table)) {
+        return php::fn::array_values(php::Array(slot));
+    }
+    return table->nNumOfElements ? php::Array::adoptArray(zend_array_to_list(table)) : php::Array::emptyValue();
+}
+
 template <bool Front, typename Fallback>
 static zend_always_inline php::Variant typephp_take_property(
     const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, Fallback fallback) {
@@ -551,7 +565,8 @@ template <typename Key>
 static zend_always_inline TypePhpIntegerTerm typephp_store_property_index_cv(
     const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
     php::detail::ValueCapture &&value, const Key &key) {
-    return typephp_store_property_index(receiver, expected, offset, php::copyValue(key), value.get());
+    php::detail::ValueCapture captured{php::copyValue(key)};
+    return typephp_store_property_index(receiver, expected, offset, captured.get(), value.get());
 }
 
 // Do not destroy user values while borrowing an unpinned property slot.
@@ -686,6 +701,18 @@ static zend_always_inline bool typephp_try_update_index(php::Array &array, const
         ZVAL_ARR(array.ptr(), fresh);
         return true;
     }
+    return GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE) &&
+           php::detail::updateIntegerIndex<Subtract>(table, index, fallback, amount);
+}
+
+template <bool Subtract>
+static zend_always_inline bool typephp_try_update_index(php::Array &array, const php::String &index,
+                                                        php::Int fallback, php::Int amount) {
+    const auto *root = array.const_ptr();
+    if (Z_TYPE_P(root) != IS_ARRAY || EG(exception)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(root);
     return GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE) &&
            php::detail::updateIntegerIndex<Subtract>(table, index, fallback, amount);
 }
@@ -869,26 +896,75 @@ static zend_always_inline TypePhpIntegerTerm typephp_store_nested_property_index
     return {0, false};
 }
 
+// Read a late CV key only after checking that the parent lookup cannot call PHP.
+// The caller still owns the original expression for COW and overloaded offsets.
+template <typename Key>
+static zend_always_inline bool typephp_try_store_nested(zval *root, const php::Variant &outer,
+                                                         const Key &inner, const php::Variant &value) {
+    if (!root || EG(exception) || !php::detail::exclusiveArray(root) || !value.isInt()) {
+        return false;
+    }
+    auto *row = php::detail::literalIndex(Z_ARRVAL_P(root), outer.const_ptr());
+    if (!row || !php::detail::exclusiveArray(row)) {
+        return false;
+    }
+    php::detail::ValueCapture key{php::copyValue(inner)};
+    auto *table = Z_ARRVAL_P(row);
+    auto *slot = php::detail::findDim(table, inner);
+    if (slot && Z_TYPE_P(slot) > IS_LONG) {
+        return false;
+    }
+    if (!slot) {
+        slot = php::detail::lookupWritableDim(table, key.get().const_ptr());
+    }
+    ZVAL_LONG(slot, Z_LVAL_P(value.const_ptr()));
+    return true;
+}
+
+template <typename Key>
+static zend_always_inline bool typephp_try_store_nested_property(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
+    const php::detail::ArrayDimAssignment &operands, const Key &inner) {
+    return typephp_try_store_nested(php::detail::propertyArray<true>(receiver, expected, offset),
+                                     operands.key.get(), inner, operands.rhs.get());
+}
+
+template <typename Outer, typename Inner>
+static zend_always_inline bool typephp_try_unset_nested(zval *root, const Outer &outer, const Inner &inner) {
+    if (!root || EG(exception) || !php::detail::exclusiveArray(root)) {
+        return false;
+    }
+    auto *row = php::detail::findDim(Z_ARRVAL_P(root), outer);
+    if (!row) {
+        return true;
+    }
+    if (!php::detail::exclusiveArray(row)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(row);
+    auto *slot = php::detail::findDim(table, inner);
+    if (!slot) {
+        return true;
+    }
+    if (Z_TYPE_P(slot) > IS_STRING) {
+        return false;
+    }
+    if constexpr (std::is_integral_v<Inner>) {
+        zend_hash_index_del(table, inner);
+    } else if constexpr (std::is_same_v<Inner, php::String>) {
+        zend_symtable_del(table, inner.str());
+    } else {
+        zend_hash_del(table, inner);
+    }
+    return true;
+}
+
 // A missing row must stay missing. Leave separation, references, ArrayAccess
 // and deletions that may invoke destructors to the regular unset walker.
 template <typename Key>
 static zend_always_inline void typephp_unset_nested_index(php::Array &base, const Key &outer, zend_string *inner) {
-    if (!EG(exception) && php::detail::exclusiveArray(base.ptr())) {
-        auto *row = php::detail::findDim(base.array(), outer);
-        if (!row) {
-            return;
-        }
-        if (php::detail::exclusiveArray(row)) {
-            auto *table = Z_ARRVAL_P(row);
-            auto *slot = php::detail::findDim(table, inner);
-            if (!slot) {
-                return;
-            }
-            if (Z_TYPE_P(slot) <= IS_STRING) {
-                zend_hash_del(table, inner);
-                return;
-            }
-        }
+    if (typephp_try_unset_nested(base.ptr(), outer, inner)) {
+        return;
     }
     php::unset(base, {{php::ArrayDimFetch, php::Variant(outer)}, {php::ArrayDimFetch, php::Variant(inner)}});
 }
@@ -1093,6 +1169,74 @@ static zend_always_inline void typephp_concat_dim(php::Array &base, const php::V
     auto current = php::copyValue(base.item(key, false));
     auto result = php::concat(current, rhs);
     base.item(key, true) = result;
+}
+
+template <typename Key>
+static zend_always_inline zval *typephp_counter_slot(php::Array &base, const Key &key) {
+    auto *root = base.ptr();
+    return php::detail::exclusiveArray(root) ? php::detail::findDim(Z_ARRVAL_P(root), key) : nullptr;
+}
+
+struct TypePhpCounterStep {
+    zval *slot;
+    php::Int delta;
+    bool post;
+};
+
+// Keep the left-to-right results of pre/post updates in local storage.
+// Different keys may select the same slot. Nothing is written until every
+// update and both levels of addition are known to stay in integer range.
+template <size_t N>
+static zend_always_inline bool typephp_accumulate_counters(php::Int &total, const TypePhpCounterStep (&steps)[N]) {
+    if (EG(exception)) {
+        return false;
+    }
+    php::Int values[N], sum = 0;
+    for (size_t i = 0; i < N; ++i) {
+        const auto &step = steps[i];
+        if (!step.slot || Z_TYPE_P(step.slot) != IS_LONG) {
+            return false;
+        }
+        auto previous = Z_LVAL_P(step.slot);
+        for (size_t j = 0; j < i; ++j) {
+            if (steps[j].slot == step.slot) {
+                previous = values[j];
+            }
+        }
+        if (php::detail::intAddOverflow(previous, step.delta, &values[i]) ||
+            php::detail::intAddOverflow(sum, step.post ? previous : values[i], &sum)) {
+            return false;
+        }
+    }
+    if (php::detail::intAddOverflow(total, sum, &sum)) {
+        return false;
+    }
+    for (size_t i = 0; i < N; ++i) {
+        Z_LVAL_P(steps[i].slot) = values[i];
+    }
+    total = sum;
+    return true;
+}
+
+// Return an independent snapshot at the original expression evaluation point.
+template <bool Decrement, bool Post, typename Key>
+static zend_always_inline php::Variant typephp_counter_value(php::Array &base, const Key &key) {
+    if (!EG(exception)) {
+        auto *slot = typephp_counter_slot(base, key);
+        php::Int next;
+        if (slot && Z_TYPE_P(slot) == IS_LONG &&
+            !php::detail::intAddOverflow(Z_LVAL_P(slot), Decrement ? -1 : 1, &next)) {
+            const auto result = Post ? Z_LVAL_P(slot) : next;
+            Z_LVAL_P(slot) = next;
+            return php::Variant(result);
+        }
+    }
+    auto item = base.item(key, true);
+    if constexpr (Post) {
+        return Decrement ? item-- : item++;
+    } else {
+        return php::copyValue(Decrement ? --item : ++item);
+    }
 }
 
 // Statement-only updates. The key is a simple local or literal and the

@@ -849,6 +849,16 @@ static inline php::Array typephp_recursive_arrays(Resolve resolve, TypePhpMergeO
     }
 }
 
+// Follow Zend's add_function_array. The left operand wins duplicate keys.
+static zend_always_inline php::Array typephp_array_union(const php::Array &left, const php::Array &right) {
+    if (UNEXPECTED(!left.isArray() || !right.isArray())) {
+        return php::Array(left.operator+(right));
+    }
+    auto result = php::Array::adoptArray(zend_array_dup(left.array()));
+    zend_hash_merge(result.array(), right.array(), zval_add_ref, false);
+    return result;
+}
+
 // array_replace preserves numeric keys and references. Use the same copy
 // and overwrite operations as ext/standard, without a variadic call frame.
 template <typename Resolve>
@@ -1453,6 +1463,13 @@ static zend_always_inline bool typephp_unpack_scalars(const php::Variant &base, 
     const auto *array = base.const_ptr();
     return !EG(exception) && typephp_detail::unpackList<false>(array, targets...)
         && typephp_detail::unpackList<true>(array, targets...);
+}
+
+template <typename Key, typename... Targets>
+static zend_always_inline bool typephp_unpack_row(const php::Array &base, const Key &index, Targets &&...targets) {
+    const auto *row = php::detail::probeDim(base.const_ptr(), index);
+    return row && !EG(exception) && typephp_detail::unpackList<false>(row, targets...)
+        && typephp_detail::unpackList<true>(row, targets...);
 }
 
 template <typename... Targets>

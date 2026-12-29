@@ -3,6 +3,28 @@
 
 using namespace php;
 
+TEST(array_hotpaths, ordered_counters_commit_only_after_all_checks) {
+    Array items(ArrayList{2, ZEND_LONG_MAX});
+    auto *first = typephp_counter_slot(items, Int{0});
+    auto *last = typephp_counter_slot(items, Int{1});
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(last, nullptr);
+    Int total = 10;
+    EXPECT_FALSE(typephp_accumulate_counters(total, {{first, 1, false}, {last, 1, true}}));
+    EXPECT_EQ(total, 10);
+    EXPECT_EQ(Z_LVAL_P(first), 2);
+    EXPECT_EQ(Z_LVAL_P(last), ZEND_LONG_MAX);
+    EXPECT_TRUE(typephp_accumulate_counters(total, {{first, 1, false}, {first, -1, true}}));
+    EXPECT_EQ(total, 16);
+    EXPECT_EQ(Z_LVAL_P(first), 2);
+    total = ZEND_LONG_MAX;
+    EXPECT_FALSE(typephp_accumulate_counters(total, {{first, 1, true}, {first, 1, false}}));
+    EXPECT_EQ(total, ZEND_LONG_MAX);
+    EXPECT_EQ(Z_LVAL_P(first), 2);
+    Array shared(items);
+    EXPECT_EQ(typephp_counter_slot(items, Int{0}), nullptr);
+}
+
 TEST(array_hotpaths, integer_stores_preserve_keys_cow_and_shared_references) {
     Array values(ArrayList{1, 2});
     Array old(values);
