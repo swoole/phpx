@@ -80,6 +80,7 @@ add_library(phpx STATIC
     $<TARGET_OBJECTS:mpdecimal_obj>
     $<TARGET_OBJECTS:wren_gc_obj>
 )
+include("${PHPX_ROOT}/cmake/Simdjson.cmake")
 set_target_properties(phpx PROPERTIES
     OUTPUT_NAME phpx
     CXX_STANDARD 17

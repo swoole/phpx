@@ -22,6 +22,24 @@ C++ wrapper for Zend API
 
 ## Installation
 
+### JSON decoding
+
+Standard 64-bit builds, sapi-static and full-static use the bundled
+[simdjson](thirdparty/simdjson/PHPX.md) by default. PHPX builds offline and
+converts the parsed data into PHP values directly. No extra PHP extension is
+required. Configure with `-DPHPX_WITH_SIMDJSON=OFF` to disable it.
+
+`php::fn::json_decode` accelerates both default `stdClass` and associative
+decoding with or without `JSON_THROW_ON_ERROR`. Zend handles other options,
+nesting beyond 128 containers and any parse or conversion failure.
+Inputs smaller than 2 MiB use a padded copy. The thread keeps the parser
+buffers only for inputs up to 256 KiB. Documents of 2 MiB or more are read
+in place. Their temporary structural indexes are released before PHP
+value construction and the document is freed before returning. PHPX falls
+back to Zend if the parser exceeds its capacity, its buffer reservations
+exceed PHP's remaining memory budget, or allocation fails. Native buffers
+live outside the PHP heap, so `memory_limit` does not cap total process memory.
+
 ### Build libphpx.so
 
 ```shell

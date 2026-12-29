@@ -205,6 +205,29 @@ TEST(std_misc, json_encode) {
     ASSERT_STREQ(json4.toString().toCString(), "\"hello\"");
 }
 
+TEST(std_misc, json_encode_owns_output_buffer) {
+    constexpr size_t length = 1024 * 1024;
+    const String input(std::string(length, 'a'));
+    if (is_zend_mm()) {
+        zend_memory_reset_peak_usage();
+    }
+    const size_t before = zend_memory_usage(false);
+    auto encoded = fn::json_encode(input);
+    const size_t peak = zend_memory_peak_usage(false);
+    ASSERT_TRUE(encoded.isString());
+    if (is_zend_mm()) {
+        // Allow for smart_str growth and allocator rounding, but not a second full copy.
+        EXPECT_LT(peak, before + length + length / 2);
+    }
+
+    auto saved = encoded;
+    encoded = fn::json_encode("");
+    EXPECT_EQ(encoded.toStdString(), "\"\"");
+    ASSERT_TRUE(saved.isString());
+    ASSERT_EQ(saved.toStdString(), "\"" + std::string(length, 'a') + "\"");
+    EXPECT_EQ(Z_STRVAL_P(saved.const_ptr())[length + 2], '\0');
+}
+
 TEST(std_misc, json_decode) {
     auto r1 = fn::json_decode("[1,2,3]");
     ASSERT_TRUE(r1.isArray());

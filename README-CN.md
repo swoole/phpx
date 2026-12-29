@@ -22,6 +22,20 @@ Zend API 的 C++ 封装库
 
 ## 安装
 
+### JSON 解码
+
+64 位常规构建、sapi-static 和 full-static 默认启用随源码提供的
+[simdjson](thirdparty/simdjson/PHPX.md)，可以离线构建。PHPX 自行将解析结果转换为
+PHP 值，无需安装额外扩展。可在配置时使用 `-DPHPX_WITH_SIMDJSON=OFF` 关闭。
+
+`php::fn::json_decode` 支持默认的 `stdClass` 模式和关联数组模式，均可使用 `JSON_THROW_ON_ERROR`。
+其他解码选项、嵌套超过 128 层以及无法安全转换的输入均由 Zend 解码。
+输入小于 2 MiB 时使用带填充的副本，仅在输入不超过 256 KiB 时缓存解析器缓冲区。
+达到 2 MiB 时，临时解析器直接读取输入，转换 PHP 值前释放结构索引，返回前释放文档。
+大文档临时缓冲区的预留量超过 PHP 剩余内存预算、
+分配失败或超过 simdjson 容量时回退 Zend。原生缓冲区在 PHP 堆外分配，
+`memory_limit` 不能限制进程的总内存峰值。
+
 ### 编译 libphpx.so
 
 ```shell

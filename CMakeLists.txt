@@ -425,6 +425,7 @@ endif()
 file(GLOB_RECURSE HEADER_FILES include/*.h)
 
 add_library(phpx SHARED ${SRC_FILES})
+include(cmake/Simdjson.cmake)
 
 if (IS_WINDOWS)
     # PHPX consumes php8[ts].dll. PHP_EXPORTS would also mark PHP's
@@ -496,6 +497,9 @@ if(BUILD_TESTS)
         endif()
         add_executable(phpx-tests ${TEST_FILES})
         target_sources(phpx-tests PRIVATE src/misc/typephp_sapi.cc)
+        if(TARGET phpx_simdjson)
+            target_compile_definitions(phpx-tests PRIVATE PHPX_HAVE_SIMDJSON=1)
+        endif()
         target_include_directories(phpx-tests PRIVATE tests/include)
         if(CODE_COVERAGE AND NOT IS_WINDOWS)
             target_link_libraries(phpx-tests PRIVATE coverage_config gcov)

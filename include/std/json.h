@@ -17,6 +17,9 @@ extern "C" {
 namespace php::fn {
 
 namespace detail {
+// On a miss the caller still owns a null result and Zend handles the entire input.
+PHPX_API bool tryDecodeJson(zval *result, const char *input, size_t length, int depth, bool associative);
+
 inline php_json_error_code jsonLastErrorCode() {
 #if PHP_VERSION_ID >= 80600
     return JSON_G(error_details).code;
@@ -61,13 +64,7 @@ inline Variant json_encode(const Variant &value, int options = 0, zend_long dept
         }
     }
 
-    smart_str_0(&buf);
-    if (!buf.s) {
-        return Variant(String());
-    }
-    Variant result(String(ZSTR_VAL(buf.s), ZSTR_LEN(buf.s)));
-    smart_str_free(&buf);
-    return result;
+    return Variant(smart_str_extract(&buf), Ctor::Move);
 }
 
 inline Variant json_decode(
@@ -96,6 +93,11 @@ inline Variant json_decode(
 
     zval retval;
     ZVAL_NULL(&retval);
+    if ((options & ~(PHP_JSON_OBJECT_AS_ARRAY | PHP_JSON_THROW_ON_ERROR)) == 0 &&
+        detail::tryDecodeJson(&retval, json.data(), json.length(), static_cast<int>(depth),
+                              (options & PHP_JSON_OBJECT_AS_ARRAY) != 0)) {
+        return Variant(&retval, Ctor::Move);
+    }
     if (php_json_decode_ex(&retval, json.data(), json.length(), options, depth) != SUCCESS) {
         php::throwErrorIfOccurred();
         return Variant(nullptr);
