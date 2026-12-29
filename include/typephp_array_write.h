@@ -684,7 +684,8 @@ static zend_always_inline php::Variant typephp_take_property(
     auto *slot = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
     if (slot && Z_TYPE_P(slot) == IS_ARRAY && !EG(exception)) {
         auto *table = Z_ARRVAL_P(slot);
-        if (HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table) && !HT_HAS_ITERATORS(table)) {
+        if (HT_IS_WITHOUT_HOLES(table) && !HT_HAS_ITERATORS(table)
+            && (HT_IS_PACKED(table) || (!Front && !(HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)))) {
             SEPARATE_ARRAY(slot);
             return php::fn::detail::takeArrayValue(Z_ARRVAL_P(slot), Front);
         }
@@ -911,7 +912,8 @@ static zend_always_inline bool typephp_try_packed_transfers(php::Array &array, C
 // the arithmetic is known to have succeeded.
 namespace php::detail {
 template <bool Subtract, typename Key>
-static zend_always_inline bool updateIntegerIndex(zend_array *table, const Key &index, Int fallback, Int amount) {
+static zend_always_inline bool updateIntegerIndex(zend_array *table, const Key &index, Int fallback, Int amount,
+                                                  zval *owner = nullptr) {
     auto *slot = php::detail::findDim(table, index);
     if (slot && Z_TYPE_P(slot) != IS_LONG && Z_TYPE_P(slot) != IS_NULL) {
         return false;
@@ -924,6 +926,12 @@ static zend_always_inline bool updateIntegerIndex(zend_array *table, const Key &
     }
     php::detail::ValueCapture value{php::copyValue(result)};
     php::detail::ValueCapture key{php::copyValue(index)};
+    if (owner && (GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE))) {
+        // No conversions or overflow after this point. Reacquire the slot in the copy.
+        SEPARATE_ARRAY(owner);
+        table = Z_ARRVAL_P(owner);
+        slot = nullptr;
+    }
     if (!slot) {
         slot = php::detail::lookupWritableDim(table, key.get().const_ptr());
     }
@@ -979,8 +987,9 @@ static zend_always_inline bool typephp_try_update_index(php::Array &array, const
 template <bool Subtract, typename Key>
 static zend_always_inline bool typephp_try_update_property_index(const php::Variant &receiver,
     zend_class_entry *expected, uint32_t offset, const Key &index, php::Int fallback, php::Int amount) {
-    auto *field = php::detail::propertyArray<true>(receiver, expected, offset);
-    return field && php::detail::updateIntegerIndex<Subtract>(Z_ARRVAL_P(field), index, fallback, amount);
+    auto *field = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
+    return field && Z_TYPE_P(field) == IS_ARRAY && !EG(exception)
+        && php::detail::updateIntegerIndex<Subtract>(Z_ARRVAL_P(field), index, fallback, amount, field);
 }
 
 // Even a zero-length splice renumbers integer keys and resets the cursor.
@@ -1005,10 +1014,10 @@ static zend_always_inline bool typephp_splice_past_end(const php::Array &source,
 // Validate before separating storage. Existing references, holes, live
 // iterators and promotion to double require the ordinary by-reference loop.
 template <bool Subtract, typename Stop = std::nullptr_t>
-static inline bool typephp_try_update_references(php::Array &source, php::Variant &target, php::Int amount,
+static inline bool typephp_try_update_references(zval *root, php::Variant *target, php::Int amount,
                                                  zend_string *field = nullptr, php::Int mask = -1, Stop stop = nullptr) {
-    auto *root = source.unwrap_ptr();
-    if (EG(exception) || Z_TYPE_P(root) != IS_ARRAY || target.isIndirect() || Z_TYPE_P(target.unwrap_ptr()) > IS_DOUBLE) {
+    if (!root || EG(exception) || Z_TYPE_P(root) != IS_ARRAY ||
+        (target && (target->isIndirect() || Z_TYPE_P(target->unwrap_ptr()) > IS_DOUBLE))) {
         return false;
     }
     auto *table = Z_ARRVAL_P(root);
@@ -1056,10 +1065,29 @@ static inline bool typephp_try_update_references(php::Array &source, php::Varian
             slot = php::detail::findDim(Z_ARRVAL_P(item), field);
         }
         Z_LVAL_P(slot) = (Subtract ? Z_LVAL_P(slot) - amount : Z_LVAL_P(slot) + amount) & mask;
-        ZVAL_MAKE_REF(item);
+        // Only foreach exposes an element reference after the loop. The
+        // inlined array_walk callback cannot retain or rebind its parameter.
+        if (target) {
+            ZVAL_MAKE_REF(item);
+        }
     }
-    target.rebindReference(php::Variant(&table->arPacked[limit - 1], php::Ctor::CopyRef));
+    if (target) {
+        target->rebindReference(php::Variant(&table->arPacked[limit - 1], php::Ctor::CopyRef));
+    }
     return true;
+}
+
+template <bool Subtract, typename Stop = std::nullptr_t>
+static inline bool typephp_try_update_references(php::Array &source, php::Variant &target, php::Int amount,
+                                                 zend_string *field = nullptr, php::Int mask = -1, Stop stop = nullptr) {
+    return typephp_try_update_references<Subtract>(source.unwrap_ptr(), &target, amount, field, mask, stop);
+}
+
+template <bool Subtract>
+static inline bool typephp_try_walk_property(const php::Variant &receiver, zend_class_entry *owner,
+                                              uint32_t offset, php::Int amount) {
+    auto *field = php::detail::plainProperty<true>(receiver.const_ptr(), owner, offset);
+    return typephp_try_update_references<Subtract>(field, nullptr, amount);
 }
 
 // The only writes are to distinct locals and an initially empty destination.

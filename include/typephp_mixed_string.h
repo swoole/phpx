@@ -27,6 +27,19 @@ static zend_always_inline php::Variant typephp_find_string(const zend_string *so
     return pos == std::string_view::npos ? php::Variant(false) : php::Variant(static_cast<php::Int>(pos));
 }
 
+template <bool Reverse>
+static zend_always_inline php::Variant typephp_find_ascii_byte(const zend_string *source, unsigned char byte) {
+    const auto lower = zend_tolower_ascii(byte);
+    const size_t size = ZSTR_LEN(source);
+    for (size_t i = 0; i < size; ++i) {
+        const size_t index = Reverse ? size - 1 - i : i;
+        if (zend_tolower_ascii(ZSTR_VAL(source)[index]) == lower) {
+            return php::Variant(static_cast<php::Int>(index));
+        }
+    }
+    return php::Variant(false);
+}
+
 // The compiler has proved a one-byte needle. Keep offset diagnostics in strpos.
 static zend_always_inline php::Variant typephp_strpos_byte(
     const php::String &source, const php::String &needle, php::Int offset) {
