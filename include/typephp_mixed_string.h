@@ -5,6 +5,7 @@
 #include <std/array.h>
 #include <std/string.h>
 #include <std/string_span.h>
+#include <cstring>
 #include <memory>
 #include <string_view>
 
@@ -504,6 +505,45 @@ static inline php::Int typephp_substr_count(TypePhpBuiltinResolver resolve, cons
         return php::call(resolve(), php::VarList{input, needle}).toInt();
     }
     return php::detail::countSubstring(Z_STR_P(slot), needle);
+}
+
+// Only the assignment back to the same local may consume its original buffer.
+// A false result leaves all operands untouched for the ordinary str_replace path.
+template <size_t Width = 0>
+static inline bool typephp_try_replace_in_place(php::Variant &subject, const php::String &search,
+                                                const php::String &replacement) {
+    // Inspect raw slots so references and indirect views never become writable here.
+    auto *slot = subject.ptr();
+    const auto *from = search.const_ptr();
+    const auto *to = replacement.const_ptr();
+    if (UNEXPECTED(EG(exception) || Z_TYPE_P(slot) != IS_STRING || Z_TYPE_P(from) != IS_STRING ||
+                   Z_TYPE_P(to) != IS_STRING)) {
+        return false;
+    }
+    const size_t width = Width ? Width : Z_STRLEN_P(from);
+    if (!width || width != Z_STRLEN_P(from) || width != Z_STRLEN_P(to)) {
+        return false;
+    }
+    auto *s = Z_STR_P(slot);
+    if ((GC_FLAGS(s) & (IS_STR_INTERNED | IS_STR_PERSISTENT)) || GC_REFCOUNT(s) != 1 ||
+        s == Z_STR_P(from) || s == Z_STR_P(to)) {
+        return false;
+    }
+
+    char *cursor = ZSTR_VAL(s);
+    const char *end = cursor + ZSTR_LEN(s);
+    const char *match = zend_memnstr(cursor, Z_STRVAL_P(from), width, end);
+    if (!match) {
+        return true;
+    }
+    zend_string_forget_hash_val(s);
+    do {
+        cursor += match - cursor;
+        std::memcpy(cursor, Z_STRVAL_P(to), width);
+        cursor += width;
+        match = zend_memnstr(cursor, Z_STRVAL_P(from), width, end);
+    } while (match);
+    return true;
 }
 
 static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve, const php::String &search,
