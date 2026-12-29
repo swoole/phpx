@@ -28,6 +28,18 @@ static zend_always_inline php::Variant typephp_find_string(const zend_string *so
     return pos == std::string_view::npos ? php::Variant(false) : php::Variant(static_cast<php::Int>(pos));
 }
 
+// strrchr uses only the first byte. An empty needle denotes NUL.
+template <bool LastByte>
+static inline php::Variant typephp_search_suffix(zend_string *source, const zend_string *needle) {
+    const std::string_view text(ZSTR_VAL(source), ZSTR_LEN(source));
+    const auto pos = LastByte ? text.rfind(ZSTR_VAL(needle)[0])
+                              : text.find(std::string_view(ZSTR_VAL(needle), ZSTR_LEN(needle)));
+    if (pos == std::string_view::npos) {
+        return php::Variant(false);
+    }
+    return pos ? php::Variant(text.data() + pos, text.size() - pos) : php::Variant(source);
+}
+
 template <typename Fallback>
 static zend_always_inline php::Variant typephp_find_string_at(const zend_string *source, const zend_string *needle,
                                                             php::Int offset, Fallback fallback) {

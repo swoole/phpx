@@ -3437,13 +3437,14 @@ class ForeachIterator {
 
   private:
     bool nextReference(Variant *keyTarget, Variant &valueTarget) {
-        // Only plain integer key writes can precede binding without invoking
-        // user code. Consult Zend's live position on every iteration.
-        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && (!keyTarget || Z_TYPE_P(keyTarget->ptr()) <= IS_DOUBLE) &&
-            hash_iterator_ != UINT32_MAX && EG(ht_iterators)[hash_iterator_].ht == hash_table_ && HT_IS_PACKED(hash_table_) && !EG(exception)) {
+        // Only release keys that cannot invoke user code before binding.
+        // Consult Zend's live position and array layout on every iteration.
+        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && (!keyTarget || Z_TYPE_P(keyTarget->ptr()) <= IS_STRING) &&
+            hash_iterator_ != UINT32_MAX && EG(ht_iterators)[hash_iterator_].ht == hash_table_ && !EG(exception)) {
             auto &pos = EG(ht_iterators)[hash_iterator_].pos;
             while (pos < hash_table_->nNumUsed) {
-                auto *slot = &hash_table_->arPacked[pos];
+                auto *bucket = HT_IS_PACKED(hash_table_) ? nullptr : &hash_table_->arData[pos];
+                auto *slot = bucket ? &bucket->val : &hash_table_->arPacked[pos];
                 if (UNEXPECTED(Z_ISUNDEF_P(slot))) {
                     ++pos;
                     continue;
@@ -3452,7 +3453,13 @@ class ForeachIterator {
                 current_position_ = pos++;
                 value_ = slot;
                 if (keyTarget) {
-                    ZVAL_LONG(keyTarget->ptr(), current_position_);
+                    auto *key = keyTarget->ptr();
+                    i_zval_ptr_dtor(key);
+                    if (bucket && bucket->key) {
+                        ZVAL_STR_COPY(key, bucket->key);
+                    } else {
+                        ZVAL_LONG(key, bucket ? static_cast<zend_long>(bucket->h) : current_position_);
+                    }
                 }
                 bindCurrentReference(valueTarget);
                 return true;

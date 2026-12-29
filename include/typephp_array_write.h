@@ -1009,14 +1009,16 @@ static zend_always_inline bool typephp_try_update_index(php::Array &array, const
         return false;
     }
     auto *table = Z_ARRVAL_P(root);
-    return GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE) &&
-           php::detail::updateIntegerIndex<Subtract>(table, index, fallback, amount);
+    return php::detail::updateIntegerIndex<Subtract>(table, index, fallback, amount, array.ptr());
 }
 
 template <bool Subtract>
 static zend_always_inline bool typephp_try_update_index(php::Array &array, const php::Variant &index,
                                                         php::Int fallback, php::Int amount) {
     const auto *key = index.const_ptr();
+    if (Z_TYPE_P(key) == IS_STRING) {
+        return typephp_try_update_index<Subtract>(array, php::String(Z_STR_P(key)), fallback, amount);
+    }
     return Z_TYPE_P(key) == IS_LONG && typephp_try_update_index<Subtract>(array, Z_LVAL_P(key), fallback, amount);
 }
 
@@ -1079,6 +1081,50 @@ static zend_always_inline TypePhpIntegerTerm typephp_try_array_pop(zval *field) 
     }
     zend_hash_internal_pointer_reset(table);
     return {result, true};
+}
+
+static inline TypePhpIntegerTerm typephp_try_array_shift(zval *field) {
+    if (!field || !php::detail::exclusiveArray(field) || EG(exception)) {
+        return {0, false};
+    }
+    auto *table = Z_ARRVAL_P(field);
+    if (!table->nNumUsed || HT_HAS_ITERATORS(table) || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)
+        || (HT_IS_PACKED(table) && !HT_IS_WITHOUT_HOLES(table))) {
+        return {0, false};
+    }
+    zval *first = nullptr, *entry;
+    ZEND_HASH_FOREACH_VAL(table, entry) {
+        first = entry;
+        break;
+    } ZEND_HASH_FOREACH_END();
+    if (!first || Z_TYPE_P(first) != IS_LONG) {
+        return {0, false};
+    }
+    return {php::fn::detail::takeArrayValue(table, true).toInt(), true};
+}
+
+// SORT_REGULAR on plain integers cannot call user code. Equal integers
+// are indistinguishable after sort() renumbers the keys.
+static inline bool typephp_try_array_sort(zval *field) {
+    if (!field || Z_TYPE_P(field) != IS_ARRAY || EG(exception)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(field);
+    if (HT_HAS_ITERATORS(table) || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)) {
+        return false;
+    }
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(table, entry) {
+        if (Z_TYPE_P(entry) != IS_LONG) {
+            return false;
+        }
+    } ZEND_HASH_FOREACH_END();
+    SEPARATE_ARRAY(field);
+    zend_hash_sort(Z_ARRVAL_P(field), [](Bucket *a, Bucket *b) {
+        const auto x = Z_LVAL(a->val), y = Z_LVAL(b->val);
+        return (x > y) - (x < y);
+    }, true);
+    return true;
 }
 
 template <typename Key>
@@ -1419,6 +1465,19 @@ static inline void typephp_assign_dim(php::Variant &base, php::detail::ValueCapt
     php::detail::assignDim<false>(base, captured.get(), rhs.value);
 }
 
+static zend_always_inline TypePhpIntegerTerm typephp_store_mixed_index(
+    php::Array &base, php::detail::ValueCapture &&rhs, const php::Variant &key) {
+    php::detail::ValueCapture captured{php::copyValue(key)};
+    if (php::detail::exclusiveArray(base.ptr()) && !EG(exception)) {
+        auto stored = typephp_try_store_scalar_index(base.ptr(), captured.get(), rhs.get());
+        if (stored.valid) {
+            return stored;
+        }
+    }
+    php::detail::assignDim<false>(base, captured.get(), rhs.value);
+    return {0, false};
+}
+
 static zend_always_inline void typephp_store_static_index(php::Variant base, php::detail::ValueCapture &&rhs,
                                                             const php::String &key) {
     typephp_assign_dim(base, std::move(rhs), key);
@@ -1502,6 +1561,43 @@ static zend_always_inline bool tryStoreNestedScalar(zval *root, const Variant &o
     return false;
 }
 } // namespace php::detail
+
+// All operands are independent snapshots. Validate before either COW
+// separation and look up each bucket again after its table changes.
+template <auto CheckedOperation>
+static inline bool typephp_try_update_nested(php::Variant &base, const php::Variant &outer,
+                                              const php::Variant &inner, const php::Variant &step) {
+    auto *root = base.ptr();
+    if (EG(exception) || Z_TYPE_P(root) != IS_ARRAY || !step.isInt() ||
+        (!outer.isInt() && !outer.isString()) || (!inner.isInt() && !inner.isString())) {
+        return false;
+    }
+    auto find = [](zval *array, const php::Variant &key) {
+        auto *table = Z_ARRVAL_P(array);
+        return key.isInt() ? php::detail::findDim(table, Z_LVAL_P(key.const_ptr()))
+                           : php::detail::findStringOffset(table, Z_STR_P(key.const_ptr()));
+    };
+    auto *row = find(root, outer);
+    if (!row || Z_TYPE_P(row) != IS_ARRAY) {
+        return false;
+    }
+    auto *slot = find(row, inner);
+    php::Int result;
+    if (!slot || Z_TYPE_P(slot) != IS_LONG ||
+        CheckedOperation(Z_LVAL_P(slot), Z_LVAL_P(step.const_ptr()), &result)) {
+        return false;
+    }
+    if (!php::detail::exclusiveArray(root)) {
+        SEPARATE_ARRAY(root);
+        row = find(root, outer);
+    }
+    if (!php::detail::exclusiveArray(row)) {
+        SEPARATE_ARRAY(row);
+        slot = find(row, inner);
+    }
+    Z_LVAL_P(slot) = result;
+    return true;
+}
 
 // Both keys and the RHS are already independent snapshots. A direct store
 // must not separate either array or bypass references and destructors.

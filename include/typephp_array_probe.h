@@ -47,11 +47,11 @@ inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback) {
     return sum;
 }
 
-// Strict integer comparisons cannot invoke user code. Allocate the result
-// on the first match and preserve the original numeric and string keys.
-inline Array keysForIntegerValue(const Array &source, Int needle) {
+// A loose comparison can still use the integer path until the first
+// non-integer. No earlier comparison could have run user code.
+inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = true) {
     if (UNEXPECTED(!source.isArray())) {
-        return fn::array_keys_filter(source, needle, true);
+        return fn::array_keys_filter(source, needle, strict);
     }
     zend_array *result = nullptr;
     zend_ulong index;
@@ -59,7 +59,16 @@ inline Array keysForIntegerValue(const Array &source, Int needle) {
     zval *entry;
     ZEND_HASH_FOREACH_KEY_VAL(source.array(), index, key, entry) {
         ZVAL_DEREF(entry);
-        if (Z_TYPE_P(entry) != IS_LONG || Z_LVAL_P(entry) != needle) {
+        if (Z_TYPE_P(entry) != IS_LONG) {
+            if (strict) {
+                continue;
+            }
+            if (result) {
+                zend_array_destroy(result);
+            }
+            return fn::array_keys_filter(source, needle, false);
+        }
+        if (Z_LVAL_P(entry) != needle) {
             continue;
         }
         if (!result) {
@@ -873,6 +882,11 @@ static inline bool typephp_try_sum_associative(const php::Array &source, php::In
 
 // strlen((string) $value) can consume integers and strings without
 // allocating a temporary zend_string. Magnitude is unsigned for LONG_MIN.
+template <typename Fallback>
+static zend_always_inline php::Int typephp_padded_length(TypePhpIntegerTerm length, php::Int width, Fallback fallback) {
+    return length.valid ? std::max(length.value, width) : fallback();
+}
+
 static zend_always_inline TypePhpIntegerTerm typephp_cast_length(
     const zval *value, TypePhpIntegerTerm missing = {0, false}) {
     if (!value) {
@@ -1140,6 +1154,18 @@ static zend_always_inline TypePhpIntegerTerm typephp_coalesce_dims(php::Int fall
 }
 
 // A missing key in an Elvis expression must still raise its ordinary warning.
+static zend_always_inline TypePhpIntegerTerm typephp_integer_abs(TypePhpIntegerTerm n) {
+    if (!n.valid || n.value == ZEND_LONG_MIN) {
+        return {0, false};
+    }
+    return {n.value < 0 ? -n.value : n.value, true};
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_empty_integer(const zval *slot, php::Int fallback) {
+    auto n = typephp_integer_dim(slot, {fallback, true});
+    return {n.value ? n.value : fallback, n.valid};
+}
+
 static zend_always_inline TypePhpIntegerTerm typephp_elvis_integer(const zval *slot, php::Int fallback) {
     if (!slot || Z_TYPE_P(slot) != IS_LONG) {
         return {0, false};
