@@ -1502,6 +1502,26 @@ static inline bool typephp_fetch_dim(php::Variant &result, const php::Variant &b
     return true;
 }
 
+// foreach ($row[$key] ?? [] as ...): null means no iterations. Pin the
+// selected value before either loop binding can replace the parent array.
+template <typename... Keys>
+static inline php::Variant typephp_foreach_dim(const php::Variant &base, const Keys &...keys) {
+    const auto *value = php::detail::probeDim(base.unwrap_ptr(), keys...);
+    if (UNEXPECTED(!value)) {
+        // No user code has run yet. Use BP_VAR_IS once for overloaded offsets.
+        php::Variant result;
+        if (!php::exists(base, {{php::ArrayDimFetch, php::Variant(keys)}...}, result)) {
+            return nullptr;
+        }
+        return result;
+    }
+    if (Z_TYPE_P(value) <= IS_NULL || (Z_TYPE_P(value) == IS_ARRAY && !zend_hash_num_elements(Z_ARR_P(value)))) {
+        return nullptr;
+    }
+    // In particular, false and zero must still reach foreach's type check.
+    return php::copyValue(*value);
+}
+
 // A coalescing read is silent and keeps false, zero and empty strings.
 // No borrowed bucket survives a call to the fallback.
 template <typename Key, typename Fallback>
