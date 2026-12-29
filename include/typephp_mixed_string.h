@@ -7,8 +7,10 @@
 #include <std/string_span.h>
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string_view>
+#include <type_traits>
 
 extern "C" {
 #include <ext/standard/basic_functions.h>
@@ -754,7 +756,7 @@ struct TypePhpByteMap {
     enum class Base { Identity, Lower, Upper, Table };
     const char (&bytes)[257];
     Base base = Base::Table;
-    unsigned char keys[2] = {};
+    unsigned char keys[8] = {};
     size_t count = 0;
 
     explicit constexpr TypePhpByteMap(const char (&map)[257]) : bytes(map) {
@@ -791,10 +793,55 @@ struct TypePhpByteMap {
                 keys[1] = first;
             }
             base = candidate;
-            break;
+            return;
+        }
+        // For a small table, remember all bytes whose final value differs.
+        // Unlike the decomposed case these keys must not be applied in sequence.
+        count = 0;
+        for (size_t i = 0; i < 256; ++i) {
+            if (static_cast<unsigned char>(map[i]) == i) {
+                continue;
+            }
+            if (count == sizeof(keys)) {
+                count = 0;
+                return;
+            }
+            keys[count++] = static_cast<unsigned char>(i);
         }
     }
 };
+
+// Collect hits before writing so that one output cannot become another
+// key. A dense block is left untouched for the ordinary table loop.
+static inline bool typephp_try_sparse_map(zend_string *s, char *data, size_t length, const TypePhpByteMap &map) {
+    char *hits[16];
+    size_t count = 0;
+    char *end = data + length;
+    for (size_t i = 0; i < map.count; ++i) {
+        char *cursor = data;
+        while (auto *hit = static_cast<char *>(std::memchr(cursor, map.keys[i], end - cursor))) {
+            if (count == std::size(hits)) {
+                return false;
+            }
+            hits[count++] = hit;
+            cursor = hit + 1;
+        }
+    }
+    if (count) {
+        zend_string_forget_hash_val(s);
+        for (size_t i = 0; i < count; ++i) {
+            *hits[i] = map.bytes[static_cast<unsigned char>(*hits[i])];
+        }
+    }
+    return true;
+}
+
+static inline void typephp_apply_map_keys(zend_string *s, char *out, size_t length, const TypePhpByteMap &map) {
+    for (size_t i = 0; i < map.count; ++i) {
+        const auto key = map.keys[i];
+        typephp_replace_byte_in_place(s, out, out + length, static_cast<char>(key), map.bytes[key]);
+    }
+}
 
 // Intermediate maps stay at the current offset. Only the last map may
 // compact the result to the beginning of the string.
@@ -814,11 +861,23 @@ static inline void typephp_map_span(zend_string *s, php::detail::StringSpan span
                 zend_str_toupper(out, span.length);
             }
         }
-        for (size_t i = 0; i < map.count; ++i) {
-            const auto key = map.keys[i];
-            typephp_replace_byte_in_place(s, out, out + span.length, static_cast<char>(key), map.bytes[key]);
-        }
+        typephp_apply_map_keys(s, out, span.length, map);
         return;
+    }
+    if (out == span.data && span.length >= 512 && map.count) {
+        constexpr size_t block = 4096;
+        while (span.length) {
+            const size_t size = (std::min)(block, span.length);
+            if (!typephp_try_sparse_map(s, out, size, map)) {
+                break;
+            }
+            span.data += size;
+            span.length -= size;
+            out += size;
+        }
+        if (!span.length) {
+            return;
+        }
     }
     // The source starts at or after the destination, so forward writes are safe.
     for (size_t i = 0; i < span.length; ++i) {
@@ -838,6 +897,18 @@ struct TypePhpMapSpan {
     }
 };
 
+static inline bool typephp_finish_string_chain(php::Variant &subject, zend_string *s, php::detail::StringSpan span,
+                                              const TypePhpByteMap *mapping) {
+    if (!mapping) {
+        return typephp_keep_string_span(subject, s, span);
+    }
+    typephp_map_span(s, span, *mapping, ZSTR_VAL(s));
+    if (span.length != ZSTR_LEN(s)) {
+        typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
+    }
+    return true;
+}
+
 // Validate the complete chain before writing any byte. A late rejection
 // must still see the original input on the ordinary PHP path.
 template <typename... Steps>
@@ -849,14 +920,99 @@ static inline bool typephp_try_string_chain_in_place(php::Variant &subject, cons
     }
     php::detail::StringSpan span{ZSTR_VAL(s), ZSTR_LEN(s)};
     ((span = steps(s, span)), ...);
+    return typephp_finish_string_chain(subject, s, span, mapping);
+}
+
+// Materialize only the surviving input. Even a one-byte result must use
+// private storage when another replacement can still write to it.
+static inline zend_string *typephp_copy_string_span(php::detail::StringSpan span, const TypePhpByteMap *mapping) {
     if (!mapping) {
-        return typephp_keep_string_span(subject, s, span);
+        return zend_string_init(span.data, span.length, false);
     }
-    typephp_map_span(s, span, *mapping, ZSTR_VAL(s));
-    if (span.length != ZSTR_LEN(s)) {
-        typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
+    auto *s = zend_string_alloc(span.length, false);
+    if (mapping->base == TypePhpByteMap::Base::Lower || mapping->base == TypePhpByteMap::Base::Upper) {
+        if (mapping->base == TypePhpByteMap::Base::Lower) {
+            zend_str_tolower_copy(ZSTR_VAL(s), span.data, span.length);
+        } else {
+            zend_str_toupper_copy(ZSTR_VAL(s), span.data, span.length);
+        }
+        typephp_apply_map_keys(s, ZSTR_VAL(s), span.length, *mapping);
+    } else {
+        typephp_map_span(s, span, *mapping, ZSTR_VAL(s));
     }
-    return true;
+    ZSTR_VAL(s)[span.length] = '\0';
+    return s;
+}
+
+// Zend can return the original string when case is unchanged. Keep that
+// shared result until a remaining byte replacement actually needs to write.
+static inline php::String typephp_map_whole_string(zend_string *input, const TypePhpByteMap &map) {
+    using Base = TypePhpByteMap::Base;
+    auto *s = map.base == Base::Lower ? zend_string_tolower(input)
+              : map.base == Base::Upper ? zend_string_toupper(input) : zend_string_copy(input);
+    if (map.count && (ZSTR_IS_INTERNED(s) || GC_REFCOUNT(s) > 1)) {
+        size_t i = 0;
+        while (i < map.count && !std::memchr(ZSTR_VAL(s), map.keys[i], ZSTR_LEN(s))) {
+            ++i;
+        }
+        if (i == map.count) {
+            return php::String(s, php::Ctor::Move);
+        }
+        s = zend_string_separate(s, false);
+    }
+    typephp_apply_map_keys(s, ZSTR_VAL(s), ZSTR_LEN(s), map);
+    return php::String(s, php::Ctor::Move);
+}
+
+// A value expression never consumes its source. Literal widths are proven by
+// the compiler. For dynamic widths, a null subject allows read-only aliases.
+template <typename Fallback, typename... Steps>
+static inline php::String typephp_string_chain(const php::String &source, Fallback fallback,
+                                              const TypePhpByteMap *mapping, const Steps &...steps) {
+    if constexpr (!std::is_same_v<Fallback, std::nullptr_t>) {
+        if (!(steps.valid(nullptr) && ...)) {
+            return fallback();
+        }
+    } else {
+        ZEND_ASSERT((steps.valid(nullptr) && ...));
+    }
+    auto *input = source.str();
+    php::detail::StringSpan span{ZSTR_VAL(input), ZSTR_LEN(input)};
+    zend_string *owned = nullptr;
+    [[maybe_unused]] auto apply = [&](const auto &step) {
+        using Step = std::decay_t<decltype(step)>;
+        if constexpr (std::is_same_v<Step, TypePhpMapSpan>) {
+            if (!owned) {
+                owned = typephp_copy_string_span(span, &step.map);
+                span.data = ZSTR_VAL(owned);
+                return;
+            }
+        } else if constexpr (!std::is_same_v<Step, TypePhpTrimSpan> && !std::is_same_v<Step, TypePhpSubstrSpan>) {
+            if (!owned) {
+                owned = typephp_copy_string_span(span, nullptr);
+                span.data = ZSTR_VAL(owned);
+            }
+        }
+        span = step(owned, span);
+    };
+    (apply(steps), ...);
+    if (owned) {
+        php::String result(owned, php::Ctor::Move);
+        typephp_finish_string_chain(result, owned, span, mapping);
+        return result;
+    }
+    if (!span.length) {
+        return php::empty_string;
+    }
+    if (span.length == ZSTR_LEN(input)) {
+        if (!mapping) {
+            return php::String(input);
+        }
+        if (mapping->base != TypePhpByteMap::Base::Table) {
+            return typephp_map_whole_string(input, *mapping);
+        }
+    }
+    return php::String(typephp_copy_string_span(span, mapping), php::Ctor::Move);
 }
 
 static inline bool typephp_try_map_in_place(php::Variant &subject, const TypePhpByteMap &map, int mode,

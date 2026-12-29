@@ -469,3 +469,171 @@ TEST(string_assignment, adjacent_matches_stop_at_the_slice_end_and_resume_after_
         EXPECT_EQ(text.toStdString(), expected);
     }
 }
+
+TEST(string_assignment, small_tables_handle_sparse_hits_without_cascading_writes) {
+    char table[257] = {};
+    for (size_t i = 0; i < 256; ++i) {
+        table[i] = static_cast<char>(i);
+    }
+    const std::string keys("ab\0\xff-:?!", 8), values("bc\xff\0____", 8);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        table[static_cast<unsigned char>(keys[i])] = values[i];
+    }
+    const TypePhpByteMap map(table);
+    ASSERT_EQ(map.base, TypePhpByteMap::Base::Table);
+    ASSERT_EQ(map.count, 8u);
+    for (size_t size : {511, 512, 513, 8192}) {
+        for (const auto &hits : {std::string(), std::string("a"), std::string("\xff", 1), std::string("\0", 1),
+                                 std::string("aa"), std::string("ba"), keys}) {
+            std::string input(size, 'x');
+            input.replace(size - hits.size(), hits.size(), hits);
+            String text(input);
+            const auto expected = call("strtr", {text, String(keys), String(values)}).toStdString();
+            auto *original = text.str();
+            const auto hash = zend_string_hash_val(original);
+            GC_ADD_FLAGS(original, IS_STR_VALID_UTF8);
+            ASSERT_TRUE(typephp_try_string_chain_in_place(text, &map));
+            EXPECT_EQ(text.str(), original);
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[size], '\0');
+            if (hits.empty() && size >= 512) {
+                EXPECT_EQ(ZSTR_H(original), hash);
+                EXPECT_TRUE(ZSTR_IS_VALID_UTF8(original));
+            } else {
+                EXPECT_EQ(ZSTR_H(original), 0u);
+                EXPECT_FALSE(ZSTR_IS_VALID_UTF8(original));
+            }
+        }
+    }
+    // A sparse first block must not be mapped twice if the next block
+    // switches to the dense loop. The first 'a' must remain 'b'.
+    for (size_t count : {15, 16, 17, 256}) {
+        std::string input(8193, 'x');
+        input[4095] = 'a';
+        input.replace(4096, count, count, 'a');
+        input.back() = 'b';
+        String text(input);
+        const auto expected = call("strtr", {text, String(keys), String(values)}).toStdString();
+        ASSERT_TRUE(typephp_try_string_chain_in_place(text, &map));
+        EXPECT_EQ(text.toStdString(), expected);
+    }
+}
+
+TEST(string_assignment, table_maps_respect_trim_offsets_and_the_ninth_changed_byte) {
+    char table[257] = {};
+    for (size_t i = 0; i < 256; ++i) {
+        table[i] = static_cast<char>(i);
+    }
+    for (char key = 'a'; key <= 'h'; ++key) {
+        table[static_cast<unsigned char>(key)] = '_';
+    }
+    const TypePhpByteMap map(table);
+    const std::string padding(1024, 'x');
+    String text(" a" + padding + " ");
+    ASSERT_TRUE(typephp_try_string_chain_in_place(text, &map, TypePhpTrimSpan{3}));
+    EXPECT_EQ(text.toStdString(), "_" + padding);
+    String sliced("a" + padding + "ba");
+    ASSERT_TRUE(typephp_try_string_chain_in_place(sliced, nullptr, TypePhpSubstrSpan{1, -1}, TypePhpMapSpan{map}));
+    EXPECT_EQ(sliced.toStdString(), padding + "_");
+    table['i'] = '_';
+    const TypePhpByteMap larger(table);
+    ASSERT_EQ(larger.count, 0u);
+    String ninth(padding + "i");
+    ASSERT_TRUE(typephp_try_string_chain_in_place(ninth, &larger));
+    EXPECT_EQ(ninth.toStdString(), padding + "_");
+}
+
+TEST(string_assignment, value_chain_preserves_shared_and_exclusive_input) {
+    char table[257] = {};
+    for (int i = 0; i < 256; ++i) {
+        table[i] = static_cast<char>(zend_tolower_ascii(i));
+    }
+    table['-'] = '_';
+    const TypePhpByteMap map(table);
+    for (const std::string &bytes : {std::string(" A-B "), std::string(" A\0-B ", 6), std::string("  "),
+                                     std::string(" A "), std::string(16384, ' ') + "B-X"}) {
+        String input(bytes);
+        auto *buffer = input.str();
+        const auto hash = zend_string_hash_val(buffer);
+        GC_ADD_FLAGS(buffer, IS_STR_VALID_UTF8);
+        const auto expected = call("str_replace", {String("-"), String("_"),
+            call("strtolower", {call("trim", {input})})}).toStdString();
+        auto check = [&]() {
+            auto output = typephp_string_chain(input, nullptr, &map, TypePhpTrimSpan{3});
+            EXPECT_EQ(output.toStdString(), expected);
+            EXPECT_EQ(output.data()[output.length()], '\0');
+            EXPECT_EQ(input.str(), buffer);
+            EXPECT_EQ(input.toStdString(), bytes);
+            EXPECT_EQ(ZSTR_H(buffer), hash);
+            EXPECT_TRUE(ZSTR_IS_VALID_UTF8(buffer));
+        };
+        check();
+        String saved(input);
+        check();
+        EXPECT_EQ(saved.toStdString(), bytes);
+    }
+    for (const auto &bytes : {"lower", "lower-case", "ABC", "ABC-DEF", "-", " "}) {
+        String input(bytes);
+        const auto hash = zend_string_hash_val(input.str());
+        auto output = typephp_string_chain(input, nullptr, &map);
+        auto expected = call("str_replace", {String("-"), String("_"), call("strtolower", {input})});
+        EXPECT_EQ(output.toStdString(), expected.toStdString());
+        EXPECT_EQ(output.str() == input.str(), output.toStdString() == bytes);
+        EXPECT_EQ(input.toStdString(), bytes);
+        EXPECT_EQ(ZSTR_H(input.str()), hash);
+    }
+    String interned("x-y", 3, true);
+    auto result = typephp_string_chain(interned, nullptr, &map);
+    EXPECT_EQ(result.toStdString(), "x_y");
+    EXPECT_EQ(interned.toStdString(), "x-y");
+}
+
+TEST(string_assignment, value_chain_slices_before_writing_and_preserves_read_only_aliases) {
+    String input("abba"), from("ab"), to("XY"), letter("b"), upper("B");
+    int calls = 0;
+    auto fallback = [&]() { ++calls; return String("fallback"); };
+    const auto copy = typephp_string_chain(input, nullptr, nullptr, TypePhpSubstrSpan{0}, TypePhpTrimSpan{3});
+    EXPECT_EQ(copy.str(), input.str());
+    const auto aliased = typephp_string_chain(input, fallback, nullptr,
+        TypePhpReplaceSpan<2>{from, to}, TypePhpReplaceSpan<0>{String("XYba"), input});
+    EXPECT_EQ(aliased.toStdString(), "abba");
+    const auto one = typephp_string_chain(input, fallback, nullptr,
+        TypePhpSubstrSpan{1, 1}, TypePhpReplaceSpan<0>{letter, upper});
+    EXPECT_EQ(one.toStdString(), "B");
+    EXPECT_EQ(letter.toStdString(), "b");
+    const auto empty = typephp_string_chain(input, fallback, nullptr,
+        TypePhpSubstrSpan{99}, TypePhpReplaceSpan<0>{letter, upper});
+    EXPECT_TRUE(empty.empty());
+    EXPECT_EQ(calls, 0);
+    const auto mismatch = typephp_string_chain(input, fallback, nullptr,
+        TypePhpReplaceSpan<2>{from, to}, TypePhpReplaceSpan<0>{from, letter});
+    EXPECT_EQ(mismatch.toStdString(), "fallback");
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(input.toStdString(), "abba");
+}
+
+TEST(string_assignment, value_chain_applies_maps_before_and_after_multi_byte_matches) {
+    char lower[257] = {}, swap[257] = {};
+    for (int i = 0; i < 256; ++i) {
+        lower[i] = static_cast<char>(zend_tolower_ascii(i));
+        swap[i] = static_cast<char>(i);
+    }
+    swap['X'] = 'Y';
+    swap['Y'] = 'X';
+    const TypePhpByteMap before(lower), after(swap);
+    String input("!ABaB!"), from("ab"), to("XY");
+    auto output = typephp_string_chain(input, nullptr, &after, TypePhpSubstrSpan{1, -1}, TypePhpMapSpan{before},
+        TypePhpReplaceSpan<2>{from, to}, TypePhpSubstrSpan{1, -1});
+    EXPECT_EQ(output.toStdString(), "XY");
+    EXPECT_EQ(input.toStdString(), "!ABaB!");
+    auto direct = typephp_string_chain(to, nullptr, &after);
+    EXPECT_EQ(direct.toStdString(), "YX");
+    EXPECT_EQ(to.toStdString(), "XY");
+    const std::string bytes = std::string(8192, 'a') + "END";
+    String longInput(bytes), spaces("  ");
+    auto trimmed = typephp_string_chain(longInput, nullptr, nullptr, TypePhpReplaceSpan<2>{String("aa"), spaces},
+        TypePhpTrimSpan{3});
+    EXPECT_EQ(trimmed.toStdString(), "END");
+    EXPECT_EQ(trimmed.data()[3], '\0');
+    EXPECT_EQ(longInput.toStdString(), bytes);
+}
