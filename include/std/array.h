@@ -14,6 +14,7 @@ extern "C" {
 #include "ext/standard/php_array.h"
 }
 
+#include <algorithm>
 #include <cstddef>
 #include <type_traits>
 
@@ -99,6 +100,26 @@ namespace detail {
 // Both operands have already been dereferenced and checked for IS_ARRAY.
 PHPX_API Array mergeArrayPair(const zval *left, const zval *right);
 PHPX_API Array mergeArrayFallback(FixedArgs args);
+
+// Check bounded blocks without a data-dependent branch for every scalar.
+// An unsafe value still exits after at most one block; no values are converted.
+inline bool scalarPackedPrefix(const zend_array *array) {
+    const zval *cursor = array->arPacked;
+    const zval *end = cursor + array->nNumUsed;
+    while (end - cursor >= 16) {
+        unsigned char highest = 0;
+        for (unsigned int lane = 0; lane < 16; ++lane) {
+            highest = (std::max)(highest, Z_TYPE(cursor[lane]));
+        }
+        if (highest >= IS_ARRAY) { return false; }
+        cursor += 16;
+    }
+    while (cursor != end) {
+        if (Z_TYPE_P(cursor) >= IS_ARRAY) { return false; }
+        ++cursor;
+    }
+    return true;
+}
 
 // Copy a value into a new array, retaining only shared references. The
 // caller transfers this added reference directly into the destination.

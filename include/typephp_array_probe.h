@@ -1104,6 +1104,50 @@ static inline php::Array typephp_array_merge(Resolve resolve, TypePhpMergeOperan
     return php::callArray(resolve(), php::VarList{args.left, args.right});
 }
 
+// Only the compiler's single-write loop may carry this proof across iterations.
+// The first operand was captured before evaluating the possibly reentrant chunk.
+template <typename Resolve>
+static inline php::Array typephp_merge_list_chunk(Resolve resolve, php::Array &target, bool &verified,
+                                                  php::Variant prefix, const php::Variant &chunk) {
+    const auto *left = prefix.const_ptr();
+    const auto *right = chunk.unwrap_ptr();
+    const bool known = verified;
+    verified = false;
+    if (UNEXPECTED(Z_TYPE_P(left) != IS_ARRAY || Z_TYPE_P(right) != IS_ARRAY ||
+                   Z_TYPE_P(target.ptr()) != IS_ARRAY || Z_ARR_P(left) != target.array())) {
+        return typephp_array_merge(resolve, {prefix, chunk});
+    }
+    auto *dest = Z_ARR_P(left);
+    auto *src = Z_ARR_P(right);
+    // The target still owns the same value. Drop only our private snapshot
+    // before testing uniqueness. Never detach or modify an alias.
+    prefix.unset();
+    const auto count = zend_hash_num_elements(dest);
+    const auto added = zend_hash_num_elements(src);
+    if (!count || !added) {
+        // Zend's empty-pair shortcut can preserve a nonstandard next index.
+        // An empty batch also preserves a previously verified prefix.
+        verified = known && count && !added;
+        return php::fn::detail::mergeArrayPair(target.const_ptr(), right);
+    }
+    if (!HT_IS_PACKED(dest) || !HT_IS_PACKED(src) ||
+        !HT_IS_WITHOUT_HOLES(dest) || !HT_IS_WITHOUT_HOLES(src)) {
+        return php::fn::arrayMergeAssign(target, php::Array(right));
+    }
+    if (UNEXPECTED(dest == src || !zend_may_modify_arg_in_place(target.ptr()) ||
+                   HT_HAS_ITERATORS(dest) || static_cast<uint64_t>(count) + added >= HT_MAX_SIZE ||
+                   (!known && !php::fn::detail::scalarPackedPrefix(dest)) ||
+                   !php::fn::detail::scalarPackedPrefix(src))) {
+        return php::fn::detail::mergeArrayPair(target.const_ptr(), right);
+    }
+    dest->nNextFreeElement = count;
+    php_array_merge(dest, src);
+    php::throwErrorIfOccurred();
+    zend_hash_internal_pointer_reset(dest);
+    verified = true;
+    return target;
+}
+
 namespace typephp_detail {
 
 // Dense input, numeric keys discarded. As in ext/standard/array.c, unwrap a
