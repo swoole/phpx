@@ -792,8 +792,8 @@ static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array
     return php::detail::probeDim(base.const_ptr(), keys...);
 }
 
-static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php::Array &array) {
-    auto *slot = array.const_ptr();
+static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php::Variant &array) {
+    auto *slot = array.unwrap_ptr();
     if (Z_TYPE_P(slot) != IS_ARRAY || HT_FLAGS(Z_ARRVAL_P(slot)) & HASH_FLAG_HAS_EMPTY_IND) {
         return {0, false};
     }
@@ -892,6 +892,14 @@ static zend_always_inline TypePhpIntegerTerm typephp_elvis_integer(const zval *s
 static zend_always_inline TypePhpIntegerTerm typephp_isset_dim_select(
     const zval *slot, php::Int present, php::Int absent) {
     return {slot && Z_TYPE_P(slot) > IS_NULL ? present : absent, slot != nullptr};
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_empty_dim_select(
+    const zval *slot, php::Int empty, php::Int nonempty) {
+    if (!slot || Z_TYPE_P(slot) > IS_ARRAY) {
+        return {0, false};
+    }
+    return {zend_is_true(slot) ? nonempty : empty, true};
 }
 
 template <typename... Terms>

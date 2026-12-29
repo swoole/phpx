@@ -18,6 +18,19 @@ extern "C" {
 #include <ext/standard/url.h>
 }
 
+// The compiler has proved a one-byte needle. Keep offset diagnostics in strpos.
+static zend_always_inline php::Variant typephp_strpos_byte(
+    const php::String &source, const php::String &needle, php::Int offset) {
+    const auto length = source.length();
+    const auto start = offset < 0 ? static_cast<php::Int>(length) + offset : offset;
+    if (UNEXPECTED(static_cast<size_t>(start) > length)) {
+        return php::fn::strpos(source, needle, offset);
+    }
+    const auto *data = source.data();
+    const auto *hit = static_cast<const char *>(std::memchr(data + start, needle.data()[0], length - start));
+    return hit ? php::Variant(static_cast<php::Int>(hit - data)) : php::Variant(false);
+}
+
 static zend_always_inline bool typephp_byte_equals(const php::String &source, php::Int offset, unsigned char byte) {
     auto index = php::String::normalizeOffset(offset, source.length());
     if (UNEXPECTED(index < 0)) {
