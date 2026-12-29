@@ -690,15 +690,29 @@ static inline bool typephp_try_substr_in_place(php::Variant &subject, php::Int o
     return s && typephp_keep_string_span(subject, s, php::detail::substringSpan(s, offset, length));
 }
 
-static inline php::detail::StringSpan typephp_trim_span(const zend_string *s, int mode, const php::fn::TrimMask *mask) {
-    return php::detail::trimSpan({ZSTR_VAL(s), ZSTR_LEN(s)}, mode, [mask](unsigned char byte) {
-        return mask ? mask->bytes[byte] != 0 : php::detail::defaultTrimByte(byte);
-    });
-}
+struct TypePhpTrimSpan {
+    int mode;
+    const php::fn::TrimMask *mask = nullptr;
+
+    php::detail::StringSpan operator()(php::detail::StringSpan input) const {
+        return php::detail::trimSpan(input, mode, [this](unsigned char byte) {
+            return mask ? mask->bytes[byte] != 0 : php::detail::defaultTrimByte(byte);
+        });
+    }
+};
+
+struct TypePhpSubstrSpan {
+    php::Int offset;
+    std::optional<php::Int> length = std::nullopt;
+
+    php::detail::StringSpan operator()(php::detail::StringSpan input) const {
+        return php::detail::substringSpan(input, offset, length);
+    }
+};
 
 static inline bool typephp_try_trim_in_place(php::Variant &subject, int mode, const php::fn::TrimMask *mask = nullptr) {
     auto *s = typephp_try_writable_string(subject);
-    return s && typephp_keep_string_span(subject, s, typephp_trim_span(s, mode, mask));
+    return s && typephp_keep_string_span(subject, s, TypePhpTrimSpan{mode, mask}({ZSTR_VAL(s), ZSTR_LEN(s)}));
 }
 
 // A small map can use the existing case conversion and sparse byte search.
@@ -749,15 +763,26 @@ struct TypePhpByteMap {
     }
 };
 
-static inline bool typephp_try_map_in_place(php::Variant &subject, const TypePhpByteMap &map, int mode,
-                                           const php::fn::TrimMask *mask = nullptr) {
+// Every step reads the current subrange of the original buffer. Only the
+// final range is moved or mapped, after all borrowed spans have been read.
+template <typename... Steps>
+static inline bool typephp_try_string_chain_in_place(php::Variant &subject, const TypePhpByteMap *mapping,
+                                                    const Steps &...steps) {
     auto *s = typephp_try_writable_string(subject);
     if (!s) {
         return false;
     }
-    const auto span = typephp_trim_span(s, mode, mask);
+    php::detail::StringSpan span{ZSTR_VAL(s), ZSTR_LEN(s)};
+    ((span = steps(span)), ...);
+    if (!mapping) {
+        return typephp_keep_string_span(subject, s, span);
+    }
+    const auto &map = *mapping;
     if (map.base != TypePhpByteMap::Base::Table) {
         typephp_keep_string_span(subject, s, span);
+        if (!span.length) {
+            return true;
+        }
         s = Z_STR_P(subject.ptr());
         if (map.base != TypePhpByteMap::Base::Identity) {
             zend_string_forget_hash_val(s);
@@ -780,6 +805,11 @@ static inline bool typephp_try_map_in_place(php::Variant &subject, const TypePhp
     }
     typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
     return true;
+}
+
+static inline bool typephp_try_map_in_place(php::Variant &subject, const TypePhpByteMap &map, int mode,
+                                           const php::fn::TrimMask *mask = nullptr) {
+    return typephp_try_string_chain_in_place(subject, &map, TypePhpTrimSpan{mode, mask});
 }
 
 static inline bool typephp_try_urldecode_in_place(php::Variant &subject) {

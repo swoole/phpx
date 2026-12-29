@@ -324,3 +324,65 @@ TEST(string_assignment, map_decomposition_preserves_dependencies_and_all_byte_va
         }
     }
 }
+
+TEST(string_assignment, ordered_spans_use_each_slice_as_the_next_input) {
+    const std::vector<Int> bounds{std::numeric_limits<Int>::min(), -7, -1, 0, 1, 5, 10, std::numeric_limits<Int>::max()};
+    for (Int offset : bounds) {
+        for (Int length : bounds) {
+            String text(" \0 12 abc \0d  \t", 15);
+            auto *buffer = text.str();
+            const auto hash = zend_string_hash_val(buffer);
+            const auto trimmed = call("trim", {text});
+            const auto slice = call("substr", {trimmed, Variant(offset), Variant(length)});
+            const auto tail = call("substr", {slice, Variant(-5)});
+            const auto expected = call("rtrim", {tail}).toStdString();
+            ASSERT_TRUE(typephp_try_string_chain_in_place(text, nullptr, TypePhpTrimSpan{3},
+                TypePhpSubstrSpan{offset, length}, TypePhpSubstrSpan{-5}, TypePhpTrimSpan{2}));
+            EXPECT_EQ(text.str(), buffer);
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+            EXPECT_NE(hash, 0u);
+            EXPECT_EQ(ZSTR_H(text.str()), 0u);
+        }
+    }
+    String text("abcde");
+    const auto hash = zend_string_hash_val(text.str());
+    ASSERT_TRUE(typephp_try_string_chain_in_place(text, nullptr, TypePhpTrimSpan{3}, TypePhpSubstrSpan{0}));
+    EXPECT_EQ(ZSTR_H(text.str()), hash);
+    String shared(text);
+    EXPECT_FALSE(typephp_try_string_chain_in_place(text, nullptr, TypePhpSubstrSpan{1}, TypePhpSubstrSpan{1}));
+    EXPECT_EQ(shared.toStdString(), "abcde");
+    EXPECT_EQ(text.str(), shared.str());
+}
+
+TEST(string_assignment, mapped_trim_and_slice_compact_only_the_final_span) {
+    // '-' is mapped to space before trim. The later 'x' to '-' replacement
+    // must not make the original 'x' trimmable.
+    constexpr fn::TrimMask edges((UINT64_C(1) << 32) | (UINT64_C(1) << 45), 0, 0, 0);
+    for (bool general : {false, true}) {
+        char table[257] = {};
+        for (int i = 0; i < 256; ++i) {
+            table[i] = static_cast<char>(i);
+        }
+        table['-'] = ' ';
+        table['x'] = '-';
+        if (general) {
+            table['a'] = '!';
+        }
+        const TypePhpByteMap map(table);
+        for (const auto &input : {std::string("----"), std::string(" x-a-x "), std::string(8200, '-') + "xy-ax--"}) {
+            String text(input);
+            const auto mapped = call("str_replace", {String("-"), String(" "), text});
+            const auto trimmed = call("trim", {mapped, String(" ")});
+            const auto sliced = call("substr", {trimmed, Variant(0), Variant(-1)});
+            const auto expected = call("strtr", {sliced, String("xa"), String(general ? "-!" : "-a")}).toStdString();
+            zend_string_hash_val(text.str());
+            GC_ADD_FLAGS(text.str(), IS_STR_VALID_UTF8);
+            ASSERT_TRUE(typephp_try_string_chain_in_place(text, &map, TypePhpTrimSpan{3, &edges}, TypePhpSubstrSpan{0, -1}));
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+            EXPECT_EQ(ZSTR_H(text.str()), 0u);
+            EXPECT_FALSE(ZSTR_IS_VALID_UTF8(text.str()));
+        }
+    }
+}

@@ -8,8 +8,8 @@ struct StringSpan {
     size_t length;
 };
 
-inline StringSpan substringSpan(const zend_string *source, Int offset, std::optional<Int> length) {
-    const size_t size = ZSTR_LEN(source);
+inline StringSpan substringSpan(StringSpan source, Int offset, std::optional<Int> length) {
+    const size_t size = source.length;
     size_t start;
     if (offset < 0) {
         const size_t distance = static_cast<size_t>(-(offset + 1)) + 1;
@@ -26,7 +26,11 @@ inline StringSpan substringSpan(const zend_string *source, Int offset, std::opti
             count = (std::min)(count, static_cast<size_t>(*length));
         }
     }
-    return {ZSTR_VAL(source) + start, count};
+    return {source.data + start, count};
+}
+
+inline StringSpan substringSpan(const zend_string *source, Int offset, std::optional<Int> length) {
+    return substringSpan({ZSTR_VAL(source), ZSTR_LEN(source)}, offset, length);
 }
 
 inline bool defaultTrimByte(unsigned char byte) {
