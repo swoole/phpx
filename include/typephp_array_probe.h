@@ -162,6 +162,100 @@ static inline zval *findDim(HashTable *table, const String &key) {
     return findStringOffset(table, key.str());
 }
 
+// Only for a read-only local: keeping this table alive must not postpone
+// destruction of values that array_keys() itself would never retain.
+class ArrayKeysIterator {
+    Variant owner_;
+    uint32_t position_ = 0;
+    uint32_t ordinal_ = 0;
+
+    bool advance() {
+        auto *table = owner_.array();
+        while (position_ < table->nNumUsed) {
+            const auto i = position_++;
+            if (HT_IS_WITHOUT_HOLES(table) ||
+                (HT_IS_PACKED(table) ? Z_TYPE(table->arPacked[i]) : Z_TYPE(table->arData[i].val)) != IS_UNDEF) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Neither a key nor its ordinal can contain a reference. The previous
+    // target can, and replacing an object may invoke a destructor.
+    static void bind(Variant &target, const zval *value) {
+        auto *slot = target.ptr();
+        if (EXPECTED(Z_TYPE_P(slot) <= IS_STRING)) {
+            auto *old = Z_TYPE_P(slot) == IS_STRING ? Z_STR_P(slot) : nullptr;
+            ZVAL_COPY(slot, value);
+            if (old) {
+                zend_string_release(old);
+            }
+        } else {
+            target = value;
+        }
+    }
+
+  public:
+    explicit ArrayKeysIterator(const Array &source) : owner_(source) {}
+
+    bool nextKey(Variant &index) {
+        if (!advance()) {
+            return false;
+        }
+        zval value;
+        ZVAL_LONG(&value, static_cast<Int>(ordinal_++));
+        bind(index, &value);
+        return true;
+    }
+
+    void assignCurrentValue(Variant &target) const {
+        const auto i = position_ - 1;
+        auto *table = owner_.array();
+        zval key;
+        if (HT_IS_PACKED(table)) {
+            ZVAL_LONG(&key, static_cast<Int>(i));
+        } else {
+            const auto &bucket = table->arData[i];
+            if (bucket.key) {
+                ZVAL_STR(&key, bucket.key);
+            } else {
+                ZVAL_LONG(&key, static_cast<Int>(bucket.h));
+            }
+        }
+        bind(target, &key);
+    }
+
+    bool nextPackedValue(Variant &target) {
+        if (!advance()) {
+            return false;
+        }
+        assignCurrentValue(target);
+        return true;
+    }
+
+    bool nextKeyValue(Variant &index, Variant &target) {
+        if (!nextKey(index)) {
+            return false;
+        }
+        assignCurrentValue(target);
+        return true;
+    }
+};
+
+// array_map and array_filter invoke user callbacks in weak argument mode.
+// Convert a dereferenced copy so filtering still returns the original values.
+template <uint32_t Mask>
+inline Variant arrayCallbackArgument(uint32_t index) {
+    auto value = php::copyValue(php::getCallArgView(index));
+    if (UNEXPECTED(((1u << Z_TYPE_P(value.ptr())) & Mask) == 0)) {
+        // The generated parameter check reports a failed conversion.
+        zend_verify_scalar_type_hint(Mask, value.ptr(), false, false);
+        php::throwErrorIfOccurred();
+    }
+    return value;
+}
+
 enum class FilterResult { Values, Keys, Count, Column };
 
 // The compiler supplies a pure predicate. A negative result means the
