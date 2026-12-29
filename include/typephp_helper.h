@@ -2179,7 +2179,7 @@ class IntegerPropertyCache final {
         return info_ = info;
     }
 
-    template <bool Write>
+    template <bool Write, int Kind = IS_LONG>
     zend_always_inline zval *lookup(const zval *value, const String &member) {
         if (UNEXPECTED(!value || Z_TYPE_P(value) != IS_OBJECT || EG(exception))) {
             return nullptr;
@@ -2192,7 +2192,7 @@ class IntegerPropertyCache final {
             return nullptr;
         }
         auto *name = Z_STR_P(member.const_ptr());
-        if constexpr (!Write) {
+        if constexpr (!Write && Kind == IS_LONG) {
             // stdClass has no declared slots. Never retain a bucket across
             // reads: another operation may separate or resize the table.
             if (object->ce == zend_standard_class_def && object->properties && ZSTR_LEN(name) && ZSTR_VAL(name)[0]) {
@@ -2213,7 +2213,7 @@ class IntegerPropertyCache final {
             }
         }
         auto *slot = OBJ_PROP(object, info->offset);
-        return Z_TYPE_P(slot) == IS_LONG && !Z_PROP_FLAG_P(slot) ? slot : nullptr;
+        return Z_TYPE_P(slot) == Kind && !Z_PROP_FLAG_P(slot) ? slot : nullptr;
     }
 
   public:
@@ -2255,6 +2255,44 @@ class IntegerPropertyCache final {
             return;
         }
         typephp_write_property_scoped(base.get(key), member, Variant(value), nullptr);
+    }
+
+    zend_always_inline bool tryStoreIndex(const Array &base, Int key, const String &member,
+                                          const detail::ArrayDimAssignment &operands) {
+        auto *object = detail::probeDim(base.const_ptr(), key);
+        auto *field = lookup<true, IS_ARRAY>(object, member);
+        return field && Z_OBJ_HT_P(object)->get_property_ptr_ptr == zend_std_get_property_ptr_ptr &&
+            detail::exclusiveArray(field) &&
+            typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid;
+    }
+
+    template <typename Key>
+    inline bool trySumIndex(const Array &source, Variant &target, Int &sum, const String &member, const Key &index,
+                            Int fallback) {
+        auto *out = target.ptr();
+        if (Z_TYPE_P(source.const_ptr()) != IS_ARRAY || EG(exception) ||
+            (Z_TYPE_P(out) > IS_NULL && (Z_TYPE_P(out) != IS_OBJECT || GC_REFCOUNT(Z_OBJ_P(out)) < 2))) {
+            return false;
+        }
+        auto total = sum;
+        zval *entry;
+        const zval *last = nullptr;
+        ZEND_HASH_FOREACH_VAL(source.array(), entry) {
+            const auto *field = lookup<false, IS_ARRAY>(entry, member);
+            if (!field || Z_OBJ_HT_P(entry)->has_property != zend_std_has_property) {
+                return false;
+            }
+            auto term = typephp_integer_dim(detail::probeDim(field, index), {fallback, true});
+            if (!term.valid || detail::intAddOverflow(total, term.value, &total)) {
+                return false;
+            }
+            last = entry;
+        } ZEND_HASH_FOREACH_END();
+        if (last) {
+            detail::tryAssignPlainValue(out, last);
+            sum = total;
+        }
+        return true;
     }
 
     zend_always_inline Int addAt(const Int &sum, const Array &base, Int key, const String &member) {

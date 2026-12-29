@@ -786,6 +786,10 @@ static zend_always_inline TypePhpIntegerTerm typephp_integer_binary(TypePhpInteg
     return {result, true};
 }
 
+static zend_always_inline TypePhpIntegerTerm typephp_integer_truth(TypePhpIntegerTerm term) {
+    return {term.value != 0, term.valid};
+}
+
 // A null pointer requests ordinary evaluation. Only null and missing
 // buckets allow the next probe, including for falsey non-integers.
 template <typename Probe, typename... Rest>
@@ -933,6 +937,67 @@ static zend_always_inline php::Array typephp_array_union(const php::Array &left,
     }
     auto result = php::Array::adoptArray(zend_array_dup(left.array()));
     zend_hash_merge(result.array(), right.array(), zval_add_ref, false);
+    return result;
+}
+
+template <typename Fallback>
+static inline php::Int typephp_property_concat_length(size_t bytes, std::initializer_list<const zval *> parts,
+                                                       Fallback fallback) {
+    for (const auto *part : parts) {
+        const auto length = typephp_cast_length(part);
+        if (!length.valid || static_cast<size_t>(length.value) > ZSTR_MAX_LEN - bytes) {
+            return fallback();
+        }
+        bytes += length.value;
+    }
+    return static_cast<php::Int>(bytes);
+}
+
+// Materialize a packed list of keys directly, optionally applying a pure
+// string mapping. Numeric keys must go through PHP's callback type checks.
+template <bool Prefix = true, typename Fallback = std::nullptr_t>
+static inline php::Array typephp_collect_keys(zend_array *table, zend_string *literal = nullptr,
+                                              Fallback fallback = nullptr) {
+    constexpr bool map = !std::is_same_v<Fallback, std::nullptr_t>;
+    const auto count = zend_hash_num_elements(table);
+    if (!count) {
+        return php::Array::emptyValue();
+    }
+    zend_string *key;
+    if constexpr (map) {
+        ZEND_HASH_FOREACH_STR_KEY(table, key) {
+            if (!key || ZSTR_LEN(key) > ZSTR_MAX_LEN - ZSTR_LEN(literal)) {
+                return fallback();
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    auto *result = zend_new_array(count);
+    zend_hash_real_init_packed(result);
+    zend_ulong index;
+    ZEND_HASH_FILL_PACKED(result) {
+        ZEND_HASH_FOREACH_KEY(table, index, key) {
+            if constexpr (map) {
+                auto *a = Prefix ? literal : key;
+                auto *b = Prefix ? key : literal;
+                auto *joined = zend_string_concat2(ZSTR_VAL(a), ZSTR_LEN(a), ZSTR_VAL(b), ZSTR_LEN(b));
+                ZEND_HASH_FILL_SET_STR(joined);
+            } else if (key) {
+                ZEND_HASH_FILL_SET_STR_COPY(key);
+            } else {
+                ZEND_HASH_FILL_SET_LONG(static_cast<zend_long>(index));
+            }
+            ZEND_HASH_FILL_NEXT();
+        } ZEND_HASH_FOREACH_END();
+    } ZEND_HASH_FILL_END();
+    return php::Array::adoptArray(result);
+}
+
+static inline php::Array typephp_replace_integer(const php::Array &source, php::Int key, php::Int value) {
+    auto result = php::Array::adoptArray(zend_array_dup(source.array()));
+    zval replacement;
+    ZVAL_LONG(&replacement, value);
+    zend_hash_index_update(result.array(), key, &replacement);
+    php::throwErrorIfOccurred();
     return result;
 }
 

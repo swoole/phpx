@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <typephp_value_capture.h>
 #include <typephp_array_probe.h>
 
@@ -499,6 +500,42 @@ static zend_always_inline bool typephp_property_key_exists(
     return property ? php::detail::findDim(Z_ARRVAL_P(property), key) != nullptr : fallback();
 }
 
+// A nullable integer may use either tag, but never bypass references or hooks.
+static zend_always_inline zval *typephp_nullable_integer_slot(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset) {
+    auto *slot = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
+    return slot && !EG(exception) && (Z_TYPE_P(slot) == IS_LONG || Z_TYPE_P(slot) == IS_NULL) ? slot : nullptr;
+}
+
+static zend_always_inline bool typephp_try_write_nullable_integer(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, std::optional<php::Int> value) {
+    auto *slot = typephp_nullable_integer_slot(receiver, expected, offset);
+    if (!slot) {
+        return false;
+    }
+    if (value) {
+        ZVAL_LONG(slot, *value);
+    } else {
+        ZVAL_NULL(slot);
+    }
+    return true;
+}
+
+template <typename Default>
+static zend_always_inline bool typephp_try_fill_integer(php::Int &sum, const php::Variant &receiver,
+        zend_class_entry *expected, uint32_t offset, Default otherwise) {
+    auto *slot = typephp_nullable_integer_slot(receiver, expected, offset);
+    if (!slot) {
+        return false;
+    }
+    const php::Int selected = Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : otherwise();
+    if (!typephp_accumulate_integers(sum, {selected, true})) {
+        return false;
+    }
+    ZVAL_LONG(slot, selected);
+    return true;
+}
+
 // Strict comparison with an integer cannot invoke user code, so no copy
 // of the array is needed even when it contains objects or references.
 template <typename Fallback>
@@ -890,6 +927,71 @@ static inline bool typephp_try_update_references(php::Array &source, php::Varian
     return true;
 }
 
+// The only writes are to distinct locals and an initially empty destination.
+// Validate the complete snapshot before separating the destination. No step
+// can invoke user code, so only the final foreach bindings are observable.
+template <typename Store>
+static inline bool typephp_try_build_integer_array(const php::Array &source, php::Array &dest, php::Variant &value,
+                                                   php::Variant *key, Store store) {
+    if (EG(exception) || Z_TYPE_P(source.const_ptr()) != IS_ARRAY || Z_TYPE_P(dest.ptr()) != IS_ARRAY ||
+        Z_TYPE_P(value.ptr()) > IS_DOUBLE || (key && (key == &value || Z_TYPE_P(key->ptr()) > IS_DOUBLE))) {
+        return false;
+    }
+    auto *input = source.array();
+    if (!input->nNumUsed || !HT_IS_PACKED(input) || !HT_IS_WITHOUT_HOLES(input) || dest.array()->nNumUsed ||
+        HT_HAS_ITERATORS(dest.array())) {
+        return false;
+    }
+    for (uint32_t i = 0; i < input->nNumUsed; ++i) {
+        if (Z_TYPE(input->arPacked[i]) != IS_LONG) {
+            return false;
+        }
+    }
+    auto *root = dest.ptr();
+    if (Z_ARRVAL_P(root) == &zend_empty_array) {
+        ZVAL_ARR(root, zend_new_array(0));
+    } else {
+        SEPARATE_ARRAY(root);
+    }
+    auto *output = Z_ARRVAL_P(root);
+    for (uint32_t i = 0; i < input->nNumUsed; ++i) {
+        store(output, Z_LVAL(input->arPacked[i]), i);
+    }
+    const auto last = input->nNumUsed - 1;
+    ZVAL_LONG(value.ptr(), Z_LVAL(input->arPacked[last]));
+    if (key) {
+        ZVAL_LONG(key->ptr(), last);
+    }
+    return true;
+}
+
+static inline bool typephp_try_index_values(const php::Array &source, php::Array &dest, php::Variant &value,
+                                             php::Variant *key, php::Int marker) {
+    return typephp_try_build_integer_array(source, dest, value, key, [=](zend_array *out, php::Int n, php::Int i) {
+        zval rhs;
+        ZVAL_LONG(&rhs, Z_LVAL_P(php::copyValue(key ? i : marker).ptr()));
+        const auto index = Z_LVAL_P(php::copyValue(n).ptr());
+        // Duplicate markers are identical, while a reverse index keeps the last position.
+        zend_hash_index_update(out, index, &rhs);
+    });
+}
+
+static inline bool typephp_try_group_values(const php::Array &source, php::Array &dest, php::Variant &value,
+                                             php::Int mask) {
+    return typephp_try_build_integer_array(source, dest, value, nullptr, [=](zend_array *out, php::Int n, php::Int) {
+        const auto index = Z_LVAL_P(php::copyValue(n & mask).ptr());
+        zval rhs;
+        ZVAL_LONG(&rhs, Z_LVAL_P(php::copyValue(n).ptr()));
+        auto *group = zend_hash_index_find(out, index);
+        if (!group) {
+            zval list;
+            array_init(&list);
+            group = zend_hash_index_add_new(out, index, &list);
+        }
+        zend_hash_next_index_insert_new(Z_ARRVAL_P(group), &rhs);
+    });
+}
+
 // Verify the entire snapshot before touching loop targets. With no references,
 // destructors or active iterators, deleting the current key cannot re-enter PHP.
 template <typename Predicate>
@@ -1003,6 +1105,13 @@ static zend_always_inline zval *writableChildArray(const Variant &receiver, zend
         uint32_t link, zend_class_entry *child, uint32_t offset) {
     auto *value = probeChildProperty<true>(receiver, owner, link, child, offset);
     return value && !EG(exception) && exclusiveArray(value) ? value : nullptr;
+}
+
+template <bool Subtract, typename Key>
+static zend_always_inline bool tryUpdateChildIndex(const Variant &receiver, zend_class_entry *owner,
+        uint32_t link, zend_class_entry *child, uint32_t offset, const Key &index, Int fallback, Int amount) {
+    auto *property = writableChildArray(receiver, owner, link, child, offset);
+    return property && updateIntegerIndex<Subtract>(Z_ARRVAL_P(property), index, fallback, amount);
 }
 
 template <typename Key>
