@@ -240,3 +240,87 @@ TEST(string_assignment, rejected_writes_preserve_shared_and_indirect_values) {
     reject(literal);
     EXPECT_EQ(local.toStdString(), " A\\0+ ");
 }
+
+TEST(string_assignment, fused_map_reads_original_bytes_before_overlapping_writes) {
+    char table[257] = {};
+    std::string bytes;
+    for (int i = 0; i < 256; ++i) {
+        bytes.push_back(static_cast<char>(i));
+        table[i] = static_cast<char>(zend_tolower_ascii(i));
+    }
+    table['-'] = '_';
+    table[0] = static_cast<char>(0xff);
+    table[255] = '\0';
+    const TypePhpByteMap map(table);
+    ASSERT_EQ(map.base, TypePhpByteMap::Base::Table);
+    const char *names[] = {"", "ltrim", "rtrim", "trim"};
+    for (int mode = 0; mode <= 3; ++mode) {
+        for (const auto &input : {std::string(), std::string(" \t\n"), " " + bytes + " -A ",
+                                  std::string(8200, ' ') + "ABC-DE"}) {
+            String text(zend_string_init(input.data(), input.size(), false), Ctor::Move);
+            const auto trimmed = mode ? call(names[mode], {text}).toStdString() : input;
+            const auto lowered = call("strtolower", {String(trimmed)});
+            const auto expected = call("strtr", {lowered, String("-\0\xff", 3), String("_\xff\0", 3)}).toStdString();
+            auto *buffer = text.str();
+            zend_string_hash_val(buffer);
+            GC_ADD_FLAGS(buffer, IS_STR_VALID_UTF8);
+            ASSERT_TRUE(typephp_try_map_in_place(text, map, mode));
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+            EXPECT_EQ(ZSTR_H(text.str()), 0u);
+            EXPECT_FALSE(ZSTR_IS_VALID_UTF8(text.str()));
+            if (input.size() < ZEND_MM_PAGE_SIZE) {
+                EXPECT_EQ(text.str(), buffer);
+            }
+        }
+    }
+}
+
+TEST(string_assignment, fused_map_trims_before_mapping_and_rejects_shared_input) {
+    char table[257] = {};
+    for (int i = 0; i < 256; ++i) {
+        table[i] = static_cast<char>(i);
+    }
+    table['a'] = table['b'] = '0';
+    const TypePhpByteMap map(table);
+    constexpr fn::TrimMask digits(UINT64_C(0x03ff000000000000), 0, 0, 0);
+    String text("123abc456");
+    const auto hash = zend_string_hash_val(text.str());
+    {
+        String copy(text);
+        EXPECT_FALSE(typephp_try_map_in_place(text, map, 3, &digits));
+        EXPECT_EQ(copy.toStdString(), "123abc456");
+        EXPECT_EQ(ZSTR_H(text.str()), hash);
+    }
+    ASSERT_TRUE(typephp_try_map_in_place(text, map, 3, &digits));
+    EXPECT_EQ(text.toStdString(), "00c");
+    Variant number(123);
+    EXPECT_FALSE(typephp_try_map_in_place(number, map, 0));
+    Variant view(text.ptr(), Ctor::Indirect);
+    EXPECT_FALSE(typephp_try_map_in_place(view, map, 0));
+    String literal("a");
+    EXPECT_FALSE(typephp_try_map_in_place(literal, map, 0));
+}
+
+TEST(string_assignment, map_decomposition_preserves_dependencies_and_all_byte_values) {
+    using Base = TypePhpByteMap::Base;
+    for (auto base : {Base::Identity, Base::Lower, Base::Upper}) {
+        for (bool swap : {false, true}) {
+            char table[257] = {};
+            std::string bytes;
+            for (int i = 0; i < 256; ++i) {
+                bytes.push_back(static_cast<char>(i));
+                table[i] = static_cast<char>(base == Base::Lower ? zend_tolower_ascii(i)
+                                         : base == Base::Upper ? zend_toupper_ascii(i) : i);
+            }
+            table[0] = static_cast<char>(255);
+            table[255] = swap ? '\0' : '!';
+            const TypePhpByteMap map(table);
+            ASSERT_EQ(map.base, swap ? Base::Table : base);
+            String text(std::string(8200, ' ') + bytes);
+            constexpr fn::TrimMask spaces(UINT64_C(1) << 32, 0, 0, 0);
+            ASSERT_TRUE(typephp_try_map_in_place(text, map, 1, &spaces));
+            EXPECT_EQ(text.toStdString(), std::string(table, 256));
+        }
+    }
+}

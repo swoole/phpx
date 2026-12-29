@@ -555,6 +555,32 @@ static inline bool typephp_borrows_distinct_string(const php::String &operand, c
     return Z_TYPE_P(slot) == IS_STRING && Z_STR_P(slot) != subject;
 }
 
+static inline void typephp_replace_byte_in_place(zend_string *s, char needle, char byte) {
+    if (needle == byte) {
+        return;
+    }
+    char *cursor = ZSTR_VAL(s);
+    const char *end = cursor + ZSTR_LEN(s);
+    auto *first = static_cast<char *>(std::memchr(cursor, needle, end - cursor));
+    if (!first) {
+        return;
+    }
+    zend_string_forget_hash_val(s);
+    *first = byte;
+    cursor = first + 1;
+    // Keep sparse writes local. A nearby second hit starts a vectorizable block.
+    constexpr size_t block = 256;
+    while (auto *hit = static_cast<char *>(std::memchr(cursor, needle, end - cursor))) {
+        if (static_cast<size_t>(hit - cursor) >= block) {
+            *hit = byte;
+            cursor = hit + 1;
+            continue;
+        }
+        const size_t count = (std::min)(block, static_cast<size_t>(end - hit));
+        cursor = typephp_replace_byte_block(hit, count, needle, byte);
+    }
+}
+
 // A failed probe leaves all operands untouched for the ordinary assignment.
 template <size_t Width = 0, bool IgnoreCase = false>
 static inline bool typephp_try_replace_in_place(php::Variant &subject, const php::String &search,
@@ -619,29 +645,7 @@ static inline bool typephp_try_replace_in_place(php::Variant &subject, const php
         return true;
     }
     if (width == 1) {
-        const char needle = *Z_STRVAL_P(from);
-        const char byte = *Z_STRVAL_P(to);
-        if (needle == byte) {
-            return true;
-        }
-        auto *first = static_cast<char *>(std::memchr(cursor, needle, end - cursor));
-        if (!first) {
-            return true;
-        }
-        zend_string_forget_hash_val(s);
-        *first = byte;
-        cursor = first + 1;
-        // Keep sparse writes local. A nearby second hit starts a vectorizable block.
-        constexpr size_t block = 256;
-        while (auto *hit = static_cast<char *>(std::memchr(cursor, needle, end - cursor))) {
-            if (static_cast<size_t>(hit - cursor) >= block) {
-                *hit = byte;
-                cursor = hit + 1;
-                continue;
-            }
-            const size_t count = (std::min)(block, static_cast<size_t>(end - hit));
-            cursor = typephp_replace_byte_block(hit, count, needle, byte);
-        }
+        typephp_replace_byte_in_place(s, *Z_STRVAL_P(from), *Z_STRVAL_P(to));
         return true;
     }
     const char *match = zend_memnstr(cursor, Z_STRVAL_P(from), width, end);
@@ -686,15 +690,96 @@ static inline bool typephp_try_substr_in_place(php::Variant &subject, php::Int o
     return s && typephp_keep_string_span(subject, s, php::detail::substringSpan(s, offset, length));
 }
 
+static inline php::detail::StringSpan typephp_trim_span(const zend_string *s, int mode, const php::fn::TrimMask *mask) {
+    return php::detail::trimSpan({ZSTR_VAL(s), ZSTR_LEN(s)}, mode, [mask](unsigned char byte) {
+        return mask ? mask->bytes[byte] != 0 : php::detail::defaultTrimByte(byte);
+    });
+}
+
 static inline bool typephp_try_trim_in_place(php::Variant &subject, int mode, const php::fn::TrimMask *mask = nullptr) {
+    auto *s = typephp_try_writable_string(subject);
+    return s && typephp_keep_string_span(subject, s, typephp_trim_span(s, mode, mask));
+}
+
+// A small map can use the existing case conversion and sparse byte search.
+// Verify the decomposition over the full byte domain at compile time.
+struct TypePhpByteMap {
+    enum class Base { Identity, Lower, Upper, Table };
+    const char (&bytes)[257];
+    Base base = Base::Table;
+    unsigned char keys[2] = {};
+    size_t count = 0;
+
+    explicit constexpr TypePhpByteMap(const char (&map)[257]) : bytes(map) {
+        for (Base candidate : {Base::Identity, Base::Lower, Base::Upper}) {
+            count = 0;
+            size_t i = 0;
+            for (; i < 256; ++i) {
+                size_t key = i;
+                if (candidate == Base::Lower && i >= 'A' && i <= 'Z') {
+                    key += 'a' - 'A';
+                } else if (candidate == Base::Upper && i >= 'a' && i <= 'z') {
+                    key -= 'a' - 'A';
+                }
+                if (map[i] != map[key]) {
+                    break;
+                }
+                if (i == key && static_cast<unsigned char>(map[i]) != i) {
+                    if (count == 2) {
+                        break;
+                    }
+                    keys[count++] = static_cast<unsigned char>(i);
+                }
+            }
+            if (i != 256) {
+                continue;
+            }
+            // Apply a dependent pair in reverse order. A swap needs the table.
+            if (count == 2 && static_cast<unsigned char>(map[keys[0]]) == keys[1]) {
+                if (static_cast<unsigned char>(map[keys[1]]) == keys[0]) {
+                    continue;
+                }
+                const auto first = keys[0];
+                keys[0] = keys[1];
+                keys[1] = first;
+            }
+            base = candidate;
+            break;
+        }
+    }
+};
+
+static inline bool typephp_try_map_in_place(php::Variant &subject, const TypePhpByteMap &map, int mode,
+                                           const php::fn::TrimMask *mask = nullptr) {
     auto *s = typephp_try_writable_string(subject);
     if (!s) {
         return false;
     }
-    const auto span = php::detail::trimSpan({ZSTR_VAL(s), ZSTR_LEN(s)}, mode, [mask](unsigned char byte) {
-        return mask ? mask->bytes[byte] != 0 : php::detail::defaultTrimByte(byte);
-    });
-    return typephp_keep_string_span(subject, s, span);
+    const auto span = typephp_trim_span(s, mode, mask);
+    if (map.base != TypePhpByteMap::Base::Table) {
+        typephp_keep_string_span(subject, s, span);
+        s = Z_STR_P(subject.ptr());
+        if (map.base != TypePhpByteMap::Base::Identity) {
+            zend_string_forget_hash_val(s);
+            if (map.base == TypePhpByteMap::Base::Lower) {
+                zend_str_tolower(ZSTR_VAL(s), ZSTR_LEN(s));
+            } else {
+                zend_str_toupper(ZSTR_VAL(s), ZSTR_LEN(s));
+            }
+        }
+        for (size_t i = 0; i < map.count; ++i) {
+            const auto key = map.keys[i];
+            typephp_replace_byte_in_place(s, static_cast<char>(key), map.bytes[key]);
+        }
+        return true;
+    }
+    // The source starts at or after the destination, so forward writes are safe.
+    char *out = ZSTR_VAL(s);
+    for (size_t i = 0; i < span.length; ++i) {
+        out[i] = map.bytes[static_cast<unsigned char>(span.data[i])];
+    }
+    typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
+    return true;
 }
 
 static inline bool typephp_try_urldecode_in_place(php::Variant &subject) {
