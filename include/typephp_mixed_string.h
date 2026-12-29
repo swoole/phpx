@@ -13,6 +13,7 @@
 extern "C" {
 #include <ext/standard/basic_functions.h>
 #include <ext/standard/php_string.h>
+#include <ext/standard/url.h>
 }
 
 static zend_always_inline bool typephp_byte_equals(const php::String &source, php::Int offset, unsigned char byte) {
@@ -535,31 +536,88 @@ static zend_never_inline char *typephp_replace_byte_block(char *hit, size_t coun
     return hit + count;
 }
 
-// Only the assignment back to the same local may consume its original buffer.
-// A false result leaves all operands untouched for the ordinary str_replace path.
-template <size_t Width = 0>
-static inline bool typephp_try_replace_in_place(php::Variant &subject, const php::String &search,
-                                                const php::String &replacement) {
-    // Inspect raw slots so references and indirect views never become writable here.
+// Only assignment back to the same local may consume its original buffer.
+// Inspect the raw slot so references and indirect views cannot become writable.
+static inline zend_string *typephp_try_writable_string(php::Variant &subject) {
     auto *slot = subject.ptr();
-    const auto *from = search.const_ptr();
-    const auto *to = replacement.const_ptr();
-    if (UNEXPECTED(EG(exception) || Z_TYPE_P(slot) != IS_STRING || Z_TYPE_P(from) != IS_STRING ||
-                   Z_TYPE_P(to) != IS_STRING)) {
-        return false;
-    }
-    const size_t width = Width ? Width : Z_STRLEN_P(from);
-    if (!width || width != Z_STRLEN_P(from) || width != Z_STRLEN_P(to)) {
-        return false;
+    if (UNEXPECTED(Z_TYPE_P(slot) != IS_STRING)) {
+        return nullptr;
     }
     auto *s = Z_STR_P(slot);
-    if ((GC_FLAGS(s) & (IS_STR_INTERNED | IS_STR_PERSISTENT)) || GC_REFCOUNT(s) != 1 ||
-        s == Z_STR_P(from) || s == Z_STR_P(to)) {
+    if ((GC_FLAGS(s) & (IS_STR_INTERNED | IS_STR_PERSISTENT)) || GC_REFCOUNT(s) != 1) {
+        return nullptr;
+    }
+    return s;
+}
+
+static inline bool typephp_borrows_distinct_string(const php::String &operand, const zend_string *subject) {
+    const auto *slot = operand.const_ptr();
+    return Z_TYPE_P(slot) == IS_STRING && Z_STR_P(slot) != subject;
+}
+
+// A failed probe leaves all operands untouched for the ordinary assignment.
+template <size_t Width = 0, bool IgnoreCase = false>
+static inline bool typephp_try_replace_in_place(php::Variant &subject, const php::String &search,
+                                                const php::String &replacement) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s || !typephp_borrows_distinct_string(search, s) || !typephp_borrows_distinct_string(replacement, s)) {
+        return false;
+    }
+    const auto *from = search.const_ptr();
+    const auto *to = replacement.const_ptr();
+    const size_t width = Width ? Width : Z_STRLEN_P(from);
+    if (!width || width != Z_STRLEN_P(from) || width != Z_STRLEN_P(to)) {
         return false;
     }
 
     char *cursor = ZSTR_VAL(s);
     const char *end = cursor + ZSTR_LEN(s);
+    if constexpr (IgnoreCase) {
+        if (width > ZSTR_LEN(s)) {
+            return true;
+        }
+        const char *needle = Z_STRVAL_P(from);
+        const auto lower = zend_tolower_ascii(*needle);
+        const auto upper = zend_toupper_ascii(*needle);
+        const auto last = zend_tolower_ascii(needle[width - 1]);
+        char *stop = cursor + (ZSTR_LEN(s) - width + 1);
+        char *nextLower = cursor, *nextUpper = lower == upper ? stop : cursor;
+        // Keep both searches monotonic, even if one case never occurs.
+        // A write can only change cached hits behind the new cursor.
+        auto advance = [&](char *&hit, unsigned char byte) {
+            if (hit < cursor) {
+                hit = static_cast<char *>(std::memchr(cursor, byte, stop - cursor));
+                if (!hit) {
+                    hit = stop;
+                }
+            }
+        };
+        bool changed = false;
+        while (cursor < stop) {
+            if (zend_tolower_ascii(*cursor) != lower) {
+                // A single separator between adjacent hits needs no search.
+                ++cursor;
+                if (cursor < stop && zend_tolower_ascii(*cursor) != lower) {
+                    advance(nextLower, lower);
+                    advance(nextUpper, upper);
+                    cursor = (std::min)(nextLower, nextUpper);
+                }
+                continue;
+            }
+            if (width > 1 && (zend_tolower_ascii(cursor[width - 1]) != last
+                              || !zend_strnieq(cursor + 1, needle + 1, width - 2))) {
+                ++cursor;
+                continue;
+            }
+            std::memcpy(cursor, Z_STRVAL_P(to), width);
+            cursor += width;
+            changed = true;
+        }
+        if (changed) {
+            zend_string_forget_hash_val(s);
+        }
+        return true;
+    }
     if (width == 1) {
         const char needle = *Z_STRVAL_P(from);
         const char byte = *Z_STRVAL_P(to);
@@ -600,6 +658,82 @@ static inline bool typephp_try_replace_in_place(php::Variant &subject, const php
     return true;
 }
 
+// Release large unused tails even after a series of small truncations.
+// zend_string_truncate may move the allocation, so update the owning slot.
+static inline void typephp_finish_string_write(php::Variant &subject, zend_string *s, size_t original, size_t length) {
+    ZSTR_VAL(s)[length] = '\0';
+    if ((_ZSTR_HEADER_SIZE + original) / ZEND_MM_PAGE_SIZE != (_ZSTR_HEADER_SIZE + length) / ZEND_MM_PAGE_SIZE) {
+        Z_STR_P(subject.ptr()) = zend_string_truncate(s, length, false);
+    } else {
+        ZSTR_LEN(s) = length;
+        zend_string_forget_hash_val(s);
+    }
+}
+
+static inline bool typephp_keep_string_span(php::Variant &subject, zend_string *s, php::detail::StringSpan span) {
+    if (span.length != ZSTR_LEN(s)) {
+        if (span.length && span.data != ZSTR_VAL(s)) {
+            std::memmove(ZSTR_VAL(s), span.data, span.length);
+        }
+        typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
+    }
+    return true;
+}
+
+static inline bool typephp_try_substr_in_place(php::Variant &subject, php::Int offset,
+                                              std::optional<php::Int> length = std::nullopt) {
+    auto *s = typephp_try_writable_string(subject);
+    return s && typephp_keep_string_span(subject, s, php::detail::substringSpan(s, offset, length));
+}
+
+static inline bool typephp_try_trim_in_place(php::Variant &subject, int mode, const php::fn::TrimMask *mask = nullptr) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s) {
+        return false;
+    }
+    const auto span = php::detail::trimSpan({ZSTR_VAL(s), ZSTR_LEN(s)}, mode, [mask](unsigned char byte) {
+        return mask ? mask->bytes[byte] != 0 : php::detail::defaultTrimByte(byte);
+    });
+    return typephp_keep_string_span(subject, s, span);
+}
+
+static inline bool typephp_try_urldecode_in_place(php::Variant &subject) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s) {
+        return false;
+    }
+    const size_t size = ZSTR_LEN(s);
+    if (std::memchr(ZSTR_VAL(s), '%', size) || std::memchr(ZSTR_VAL(s), '+', size)) {
+        typephp_finish_string_write(subject, s, size, php_url_decode(ZSTR_VAL(s), size));
+    }
+    return true;
+}
+
+static inline bool typephp_try_stripslashes_in_place(php::Variant &subject) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s) {
+        return false;
+    }
+    const size_t size = ZSTR_LEN(s);
+    if (std::memchr(ZSTR_VAL(s), '\\', size)) {
+        php_stripslashes(s);
+        typephp_finish_string_write(subject, s, size, ZSTR_LEN(s));
+    }
+    return true;
+}
+
+static inline bool typephp_try_strrev_in_place(php::Variant &subject) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s) {
+        return false;
+    }
+    if (ZSTR_LEN(s) > 1) {
+        std::reverse(ZSTR_VAL(s), ZSTR_VAL(s) + ZSTR_LEN(s));
+        zend_string_forget_hash_val(s);
+    }
+    return true;
+}
+
 static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve, const php::String &search,
                                                 const php::String &replacement, const php::Variant &subject) {
     const auto *slot = subject.unwrap_ptr();
@@ -627,7 +761,67 @@ static inline php::Variant typephp_replace_needle(TypePhpBuiltinResolver resolve
     return typephp_mixed_replace(resolve, php::String(Z_STR_P(needle)), replacement, subject);
 }
 
+static inline bool typephp_try_substr_replace_in_place(php::Variant &subject, const php::String &replacement,
+                                                       php::Int offset, std::optional<php::Int> length = std::nullopt) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s || !typephp_borrows_distinct_string(replacement, s)) {
+        return false;
+    }
+    const auto span = php::detail::substringSpan(s, offset, length);
+    if (span.length != replacement.length()) {
+        return false;
+    }
+    if (span.length) {
+        zend_string_forget_hash_val(s);
+        const size_t start = span.data - ZSTR_VAL(s);
+        std::memcpy(ZSTR_VAL(s) + start, replacement.data(), span.length);
+    }
+    return true;
+}
+
+static inline bool typephp_try_strtr_in_place(php::Variant &subject, const php::String &from, const php::String &to) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s || !typephp_borrows_distinct_string(from, s) || !typephp_borrows_distinct_string(to, s)) {
+        return false;
+    }
+    const auto count = (std::min)(from.length(), to.length());
+    if (count && ZSTR_LEN(s)) {
+        zend_string_forget_hash_val(s);
+        php_strtr(ZSTR_VAL(s), ZSTR_LEN(s), from.data(), to.data(), count);
+    }
+    return true;
+}
+
 enum class TypePhpStringTransform { Trim, Lower, Upper, LowerFirst, UpperFirst };
+
+template <TypePhpStringTransform Op>
+static inline bool typephp_try_case_in_place(php::Variant &subject) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s) {
+        return false;
+    }
+    if (!ZSTR_LEN(s)) {
+        return true;
+    }
+    if constexpr (Op == TypePhpStringTransform::UpperFirst || Op == TypePhpStringTransform::LowerFirst) {
+        char &first = ZSTR_VAL(s)[0];
+        const char converted = static_cast<char>(Op == TypePhpStringTransform::UpperFirst
+                                                     ? zend_toupper_ascii(first) : zend_tolower_ascii(first));
+        if (first != converted) {
+            zend_string_forget_hash_val(s);
+            first = converted;
+        }
+    } else {
+        static_assert(Op == TypePhpStringTransform::Lower || Op == TypePhpStringTransform::Upper);
+        zend_string_forget_hash_val(s);
+        if constexpr (Op == TypePhpStringTransform::Lower) {
+            zend_str_tolower(ZSTR_VAL(s), ZSTR_LEN(s));
+        } else {
+            zend_str_toupper(ZSTR_VAL(s), ZSTR_LEN(s));
+        }
+    }
+    return true;
+}
 
 template <TypePhpStringTransform Op>
 static inline php::String typephp_transform_string(TypePhpBuiltinResolver resolve, const zval *slot) {

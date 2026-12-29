@@ -1,0 +1,242 @@
+#include "phpx_test.h"
+#include "typephp_helper.h"
+#include <limits>
+
+using namespace php;
+
+namespace {
+using Op = TypePhpStringTransform;
+
+template <Op Transform>
+void checkCase(const char *function, const std::string &source) {
+    String text(zend_string_init(source.data(), source.size(), false), Ctor::Move);
+    const auto expected = call(function, {text}).toStdString();
+    auto *buffer = text.str();
+    zend_string_hash_val(buffer);
+    ASSERT_TRUE(typephp_try_case_in_place<Transform>(text));
+    EXPECT_EQ(text.str(), buffer);
+    EXPECT_EQ(text.toStdString(), expected);
+    EXPECT_EQ(text.data()[text.length()], '\0');
+    if (expected != source) {
+        EXPECT_EQ(ZSTR_H(buffer), 0u);
+    }
+}
+} // namespace
+
+TEST(string_assignment, case_matches_zend_for_all_initial_bytes_and_binary_tails) {
+    std::string bytes;
+    for (int i = 0; i < 256; ++i) {
+        bytes.push_back(static_cast<char>(i));
+    }
+    for (int i = -1; i < 256; ++i) {
+        const auto input = i < 0 ? std::string() : static_cast<char>(i) + bytes;
+        checkCase<Op::UpperFirst>("ucfirst", input);
+        checkCase<Op::LowerFirst>("lcfirst", input);
+        checkCase<Op::Upper>("strtoupper", input);
+        checkCase<Op::Lower>("strtolower", input);
+    }
+}
+
+TEST(string_assignment, substring_uses_the_actual_span_and_preserves_failed_writes) {
+    const std::vector<Int> offsets{std::numeric_limits<Int>::min(), -7, -2, 0, 2, 6, 9, std::numeric_limits<Int>::max()};
+    const std::vector<std::optional<Int>> lengths{std::nullopt, std::numeric_limits<Int>::min(), -2, 0, 2, 7,
+                                                   std::numeric_limits<Int>::max()};
+    for (Int offset : offsets) {
+        for (auto length : lengths) {
+            for (const auto &bytes : {std::string(), std::string("\0X", 2), std::string("123456")}) {
+                String text("abcdef"), replacement(bytes);
+                auto *buffer = text.str();
+                const auto hash = zend_string_hash_val(buffer);
+                const auto expected = call("substr_replace", {text, replacement, Variant(offset),
+                                                               length ? Variant(*length) : Variant(nullptr)}).toStdString();
+                const bool sameSize = expected.size() == 6;
+                ASSERT_EQ(typephp_try_substr_replace_in_place(text, replacement, offset, length), sameSize);
+                EXPECT_EQ(text.str(), buffer);
+                EXPECT_EQ(text.toStdString(), sameSize ? expected : "abcdef");
+                EXPECT_EQ(ZSTR_H(buffer), sameSize && !bytes.empty() ? 0u : hash);
+                EXPECT_EQ(text.data()[6], '\0');
+            }
+        }
+    }
+    String text("abcdef");
+    ASSERT_TRUE(typephp_try_substr_replace_in_place(text, String("xy"), -2));
+    EXPECT_EQ(text.toStdString(), "abcdxy");
+}
+
+TEST(string_assignment, translate_bytes_matches_php_with_duplicates_and_unequal_maps) {
+    for (const auto &from : {std::string(), std::string("aba"), std::string("b\0a", 3)}) {
+        for (const auto &to : {std::string("x"), std::string("yxz"), std::string("xy\0z", 4)}) {
+            String text("abba\0a", 6), source(from), target(to);
+            const auto expected = call("strtr", {text, source, target}).toStdString();
+            auto *buffer = text.str();
+            const auto hash = zend_string_hash_val(buffer);
+            GC_ADD_FLAGS(buffer, IS_STR_VALID_UTF8);
+            ASSERT_TRUE(typephp_try_strtr_in_place(text, source, target));
+            EXPECT_EQ(text.str(), buffer);
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(ZSTR_H(buffer), from.empty() ? hash : 0u);
+            EXPECT_EQ(bool(ZSTR_IS_VALID_UTF8(buffer)), from.empty());
+        }
+    }
+}
+
+TEST(string_assignment, shared_referenced_and_aliased_operands_are_never_overwritten) {
+    String text("abcd"), a("a"), b("b");
+    const auto hash = zend_string_hash_val(text.str());
+    EXPECT_FALSE(typephp_try_substr_replace_in_place(text, text, 0));
+    EXPECT_FALSE(typephp_try_strtr_in_place(text, text, b));
+    EXPECT_FALSE(typephp_try_strtr_in_place(text, a, text));
+    String copy(text);
+    EXPECT_FALSE(typephp_try_case_in_place<Op::UpperFirst>(text));
+    EXPECT_FALSE(typephp_try_case_in_place<Op::Upper>(text));
+    EXPECT_FALSE(typephp_try_substr_replace_in_place(text, b, 0, 1));
+    EXPECT_FALSE(typephp_try_strtr_in_place(text, a, b));
+    EXPECT_EQ(text.str(), copy.str());
+    EXPECT_EQ(ZSTR_H(text.str()), hash);
+    EXPECT_EQ(copy.toStdString(), "abcd");
+
+    Variant local("abcd");
+    Variant view(local.ptr(), Ctor::Indirect);
+    EXPECT_FALSE(typephp_try_case_in_place<Op::Upper>(view));
+    auto reference = local.toReference();
+    EXPECT_FALSE(typephp_try_case_in_place<Op::Upper>(reference));
+    EXPECT_EQ(local.toStdString(), "abcd");
+    String literal("a");
+    EXPECT_FALSE(typephp_try_case_in_place<Op::UpperFirst>(literal));
+    Variant number(42);
+    EXPECT_FALSE(typephp_try_strtr_in_place(number, a, b));
+    EXPECT_EQ(number.toInt(), 42);
+}
+
+TEST(string_assignment, case_insensitive_matches_are_binary_safe_and_non_overlapping) {
+    for (const auto &input : {std::string(), std::string("AaAaA"), std::string("a\0A\0a", 5),
+                              std::string("\xc0\xe0" "Aa", 4), std::string(8193, 'A')}) {
+        for (const auto &pattern : {std::string("a"), std::string("aa"), std::string("a\0", 2),
+                                    std::string("\xe0"), std::string("aAa")}) {
+            String text(zend_string_init(input.data(), input.size(), false), Ctor::Move);
+            String search(pattern), replacement(std::string(pattern.size(), '\0'));
+            const auto expected = call("str_ireplace", {search, replacement, text}).toStdString();
+            auto *buffer = text.str();
+            const auto hash = zend_string_hash_val(buffer);
+            ASSERT_TRUE((typephp_try_replace_in_place<0, true>(text, search, replacement)));
+            EXPECT_EQ(text.str(), buffer);
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+            EXPECT_EQ(ZSTR_H(buffer), expected == input ? hash : 0u);
+        }
+    }
+    String text("AAAaa"), search("aa");
+    ASSERT_TRUE((typephp_try_replace_in_place<2, true>(text, search, search)));
+    EXPECT_EQ(text.toStdString(), "aaaaa");
+    EXPECT_FALSE((typephp_try_replace_in_place<0, true>(text, search, String("x"))));
+    EXPECT_FALSE((typephp_try_replace_in_place<0, true>(text, text, String("12345"))));
+    EXPECT_EQ(text.toStdString(), "aaaaa");
+}
+
+TEST(string_assignment, case_insensitive_search_handles_both_cases_and_gaps) {
+    for (size_t start : {0, 1, 1022, 1023, 1024, 1025, 2047}) {
+        for (size_t gap : {0, 1, 15, 16, 17, 1023, 1024, 1025}) {
+            std::string input(start, 'x');
+            for (int i = 0; i < 8; ++i) {
+                input += i % 3 == 0 ? "AbC" : "abc";
+                input.append(gap, 'x');
+            }
+            String text(input), search("aBc"), replacement("a\0b", 3);
+            const auto expected = call("str_ireplace", {search, replacement, text}).toStdString();
+            ASSERT_TRUE((typephp_try_replace_in_place<3, true>(text, search, replacement)));
+            EXPECT_EQ(text.toStdString(), expected);
+        }
+    }
+}
+
+TEST(string_assignment, slices_match_zend_even_at_integer_limits) {
+    const std::vector<Int> bounds{std::numeric_limits<Int>::min(), -9, -2, 0, 3, 7, std::numeric_limits<Int>::max()};
+    for (Int offset : bounds) {
+        for (Int length : bounds) {
+            String text("a\0bcde", 6);
+            const auto expected = call("substr", {text, Variant(offset), Variant(length)}).toStdString();
+            auto *buffer = text.str();
+            const auto hash = zend_string_hash_val(buffer);
+            ASSERT_TRUE(typephp_try_substr_in_place(text, offset, length));
+            EXPECT_EQ(text.str(), buffer);
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+            EXPECT_EQ(ZSTR_H(buffer), expected.size() == 6 ? hash : 0u);
+        }
+    }
+    String large(std::string(1024 * 1024, 'a') + "tail");
+    zend_string_hash_val(large.str());
+    ASSERT_TRUE(typephp_try_substr_in_place(large, -4));
+    EXPECT_EQ(large.toStdString(), "tail");
+    EXPECT_EQ(large.data()[4], '\0');
+    EXPECT_EQ(ZSTR_H(large.str()), 0u);
+    ASSERT_TRUE(typephp_try_strrev_in_place(large));
+    EXPECT_EQ(large.toStdString(), "liat");
+}
+
+TEST(string_assignment, trim_handles_default_and_literal_byte_sets) {
+    const char *names[] = {"ltrim", "rtrim", "trim"};
+    constexpr fn::TrimMask digits(UINT64_C(0x03ff000000000000), 0, 0, 0);
+    for (int mode = 1; mode <= 3; ++mode) {
+        for (const auto &input : {std::string(), std::string("  \t\n"), std::string("\0\v\fabc \r", 8),
+                                  std::string("123abc42"), std::string(8200, ' ') + "abc"}) {
+            for (bool custom : {false, true}) {
+                String text(zend_string_init(input.data(), input.size(), false), Ctor::Move);
+                const auto expected = custom ? call(names[mode - 1], {text, String("0..9")}).toStdString()
+                                             : call(names[mode - 1], {text}).toStdString();
+                const auto hash = zend_string_hash_val(text.str());
+                ASSERT_TRUE(typephp_try_trim_in_place(text, mode, custom ? &digits : nullptr));
+                EXPECT_EQ(text.toStdString(), expected);
+                EXPECT_EQ(text.data()[text.length()], '\0');
+                EXPECT_EQ(ZSTR_H(text.str()), expected == input ? hash : 0u);
+            }
+        }
+    }
+}
+
+TEST(string_assignment, decode_unescape_and_reverse_match_zend_bytes) {
+    const char *names[] = {"urldecode", "stripslashes", "strrev"};
+    const auto operations = {typephp_try_urldecode_in_place, typephp_try_stripslashes_in_place,
+                             typephp_try_strrev_in_place};
+    int index = 0;
+    for (auto operation : operations) {
+        for (const auto &input : {std::string(), std::string("+"), std::string("%00+%fF%g1%2"), std::string("a\\"),
+                                  std::string("a\0b\\0\\q\\\\", 9), std::string(4100, '\\'),
+                                  std::string(ZEND_MM_PAGE_SIZE - 2 - _ZSTR_HEADER_SIZE, 'x') + "%21"}) {
+            String text(zend_string_init(input.data(), input.size(), false), Ctor::Move);
+            const auto expected = call(names[index], {text}).toStdString();
+            zend_string_hash_val(text.str());
+            GC_ADD_FLAGS(text.str(), IS_STR_VALID_UTF8);
+            ASSERT_TRUE(operation(text));
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+            if (expected != input) {
+                EXPECT_EQ(ZSTR_H(text.str()), 0u);
+                EXPECT_FALSE(ZSTR_IS_VALID_UTF8(text.str()));
+            }
+        }
+        ++index;
+    }
+}
+
+TEST(string_assignment, rejected_writes_preserve_shared_and_indirect_values) {
+    auto reject = [](Variant &subject) {
+        EXPECT_FALSE(typephp_try_substr_in_place(subject, 2));
+        EXPECT_FALSE(typephp_try_trim_in_place(subject, 3));
+        EXPECT_FALSE(typephp_try_urldecode_in_place(subject));
+        EXPECT_FALSE(typephp_try_stripslashes_in_place(subject));
+        EXPECT_FALSE(typephp_try_strrev_in_place(subject));
+        EXPECT_FALSE((typephp_try_replace_in_place<1, true>(subject, String("a"), String("b"))));
+    };
+    String text(" A\\0+ "), copy(text);
+    reject(text);
+    EXPECT_EQ(copy.toStdString(), " A\\0+ ");
+    Variant local(" A\\0+ "), view(local.ptr(), Ctor::Indirect), number(42);
+    reject(view);
+    auto ref = local.toReference();
+    reject(ref);
+    reject(number);
+    String literal("a");
+    reject(literal);
+    EXPECT_EQ(local.toStdString(), " A\\0+ ");
+}
