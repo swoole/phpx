@@ -624,6 +624,21 @@ static inline bool typephp_test_string(TypePhpBuiltinResolver resolve, const php
     return Test == TypePhpStringTest::PositionFalse ? !found : found;
 }
 
+template <TypePhpStringTest Test, typename Fallback>
+static zend_always_inline bool typephp_test_needle(TypePhpBuiltinResolver resolve, const php::String &source,
+                                                     const zval *needle, Fallback fallback) {
+    if (needle && Z_TYPE_P(needle) == IS_STRING) {
+        return typephp_test_string<Test>(resolve, source, php::String(Z_STR_P(needle)));
+    }
+    auto result = fallback();
+    if constexpr (Test == TypePhpStringTest::PositionZero || Test == TypePhpStringTest::InsensitivePositionZero) {
+        return php::sameInteger(result, 0);
+    } else if constexpr (Test == TypePhpStringTest::PositionFalse || Test == TypePhpStringTest::InsensitivePositionFalse) {
+        return result.isFalse();
+    }
+    return result.toBool();
+}
+
 // Two ordered argument snapshots. Keep the builtin's coercions and
 // parameter diagnostics when either value is not a string.
 template <TypePhpStringTest Test>

@@ -385,7 +385,7 @@ TEST(array_hotpaths, counted_reduction_retries_without_mutating_locals) {
     EXPECT_EQ(last.toInt(), 3);
 }
 
-TEST(array_hotpaths, key_length_reduction_retries_on_integer_keys_and_overflow) {
+TEST(array_hotpaths, key_length_reduction_handles_integer_keys_and_retries_on_overflow) {
     Int total = 5;
     Variant key("original"), last(91);
     Array values;
@@ -398,10 +398,13 @@ TEST(array_hotpaths, key_length_reduction_retries_on_integer_keys_and_overflow) 
 
     values.assignInteger(String("yz"), 3);
     values.assignInteger(21L, 2);
-    EXPECT_FALSE(typephp_try_sum_associative<detail::intAddOverflow>(values, total, last, &key));
-    EXPECT_EQ(total, 5);
-    EXPECT_EQ(key.toStdString(), "original");
-    EXPECT_EQ(last.toInt(), 91);
+    EXPECT_TRUE(typephp_try_sum_associative<detail::intAddOverflow>(values, total, last, &key));
+    EXPECT_EQ(total, 17);
+    EXPECT_EQ(key.toInt(), 21);
+    EXPECT_EQ(last.toInt(), 2);
+    EXPECT_EQ(typephp_integer_length(ZEND_LONG_MIN), sizeof(zend_long) == 8 ? 20 : 11);
+    EXPECT_EQ(typephp_integer_length(-10), 3);
+    EXPECT_EQ(typephp_integer_length(0), 1);
 }
 
 TEST(array_hotpaths, counted_offsets_use_element_count_and_preserve_holes) {
@@ -491,4 +494,35 @@ TEST(array_hotpaths, failed_row_projection_leaves_both_outputs_untouched) {
     EXPECT_FALSE(typephp_try_group_rows(valid, last, output, Int{0}));
     EXPECT_EQ(output.get(0UL).toInt(), 42);
     EXPECT_EQ(last.toStdString(), "before");
+}
+
+TEST(array_hotpaths, reference_updates_validate_before_commit_and_keep_the_final_binding) {
+    Array items(ArrayList{1, 2, 3});
+    Array snapshot(items);
+    Reference target;
+    ASSERT_TRUE(typephp_try_update_references<false>(items, target, 4));
+    EXPECT_EQ(target.toInt(), 7);
+    target = Variant(12);
+    EXPECT_EQ(items.get(2L).toInt(), 12);
+    EXPECT_EQ(snapshot.get(2L).toInt(), 3);
+    EXPECT_FALSE(typephp_try_update_references<true>(items, target, 1));
+    EXPECT_EQ(items.get(0L).toInt(), 5);
+
+    Array overflow(ArrayList{1, ZEND_LONG_MAX});
+    EXPECT_FALSE(typephp_try_update_references<false>(overflow, target, 1));
+    EXPECT_EQ(overflow.get(0L).toInt(), 1);
+    EXPECT_EQ(target.toInt(), 12);
+}
+
+TEST(array_hotpaths, isset_ranges_stop_at_holes_and_nulls_without_partial_sums) {
+    Array values(ArrayList{1, 2, 3, 4});
+    values.offsetUnset(Variant(1));
+    Int cursor = 0, sum = 5;
+    EXPECT_FALSE(typephp_try_sum_isset(values, cursor, sum));
+    EXPECT_EQ(cursor, 0);
+    EXPECT_EQ(sum, 5);
+    cursor = 2;
+    EXPECT_TRUE(typephp_try_sum_isset(values, cursor, sum));
+    EXPECT_EQ(cursor, 4);
+    EXPECT_EQ(sum, 12);
 }

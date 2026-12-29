@@ -457,6 +457,45 @@ static zend_always_inline php::Int typephp_count_array_property(
     return property ? static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(property))) : fallback();
 }
 
+// A plain array property can be separated in place. Never manufacture a
+// reference to the property or retain a pointer across a user callback.
+static zend_always_inline php::Int typephp_try_append_property(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::detail::ValueCapture &&rhs) {
+    auto *slot = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
+    if (!slot || Z_TYPE_P(slot) != IS_ARRAY || EG(exception) || !rhs.get().isInt() ||
+        !HT_IS_PACKED(Z_ARRVAL_P(slot))) {
+        return 0;
+    }
+    SEPARATE_ARRAY(slot);
+    auto *table = Z_ARRVAL_P(slot);
+    if (!php::detail::tryAppendPacked(table, rhs.value.ptr()) &&
+        !zend_hash_next_index_insert(table, rhs.value.ptr())) {
+        return 0;
+    }
+    return zend_hash_num_elements(table);
+}
+
+template <typename Fallback>
+static zend_always_inline php::Int typephp_push_property(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int value, Fallback fallback) {
+    const auto count = typephp_try_append_property(receiver, expected, offset, {php::copyValue(value)});
+    return count ? count : fallback();
+}
+
+template <bool Front, typename Fallback>
+static zend_always_inline php::Variant typephp_take_property(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, Fallback fallback) {
+    auto *slot = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
+    if (slot && Z_TYPE_P(slot) == IS_ARRAY && !EG(exception)) {
+        auto *table = Z_ARRVAL_P(slot);
+        if (HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table) && !HT_HAS_ITERATORS(table)) {
+            SEPARATE_ARRAY(slot);
+            return php::fn::detail::takeArrayValue(Z_ARRVAL_P(slot), Front);
+        }
+    }
+    return fallback();
+}
+
 // A variable string may denote an integer index. Always normalize it in
 // exactly the same way for reads, insertion and deletion.
 static zend_always_inline bool typephp_try_coalesce_property_index(
@@ -665,10 +704,78 @@ static zend_always_inline bool typephp_try_update_property_index(const php::Vari
     return field && php::detail::updateIntegerIndex<Subtract>(Z_ARRVAL_P(field), index, fallback, amount);
 }
 
+// Validate before separating storage. Existing references, holes, live
+// iterators and promotion to double require the ordinary by-reference loop.
+template <bool Subtract>
+static inline bool typephp_try_update_references(php::Array &source, php::Variant &target,
+                                                 php::Int amount, zend_string *field = nullptr) {
+    auto *root = source.unwrap_ptr();
+    if (EG(exception) || Z_TYPE_P(root) != IS_ARRAY || target.isIndirect() || Z_TYPE_P(target.unwrap_ptr()) > IS_DOUBLE) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(root);
+    if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || HT_HAS_ITERATORS(table) || !table->nNumUsed) {
+        return false;
+    }
+    for (uint32_t i = 0; i < table->nNumUsed; i++) {
+        const auto *slot = &table->arPacked[i];
+        if (field) {
+            if (Z_TYPE_P(slot) != IS_ARRAY || HT_HAS_ITERATORS(Z_ARRVAL_P(slot))) {
+                return false;
+            }
+            slot = php::detail::findDim(Z_ARRVAL_P(slot), field);
+        }
+        php::Int result;
+        if (!slot || Z_TYPE_P(slot) != IS_LONG ||
+            (Subtract ? php::detail::intSubOverflow(Z_LVAL_P(slot), amount, &result)
+                      : php::detail::intAddOverflow(Z_LVAL_P(slot), amount, &result))) {
+            return false;
+        }
+    }
+    SEPARATE_ARRAY(root);
+    table = Z_ARRVAL_P(root);
+    for (uint32_t i = 0; i < table->nNumUsed; i++) {
+        auto *item = &table->arPacked[i];
+        auto *slot = item;
+        if (field) {
+            SEPARATE_ARRAY(item);
+            slot = php::detail::findDim(Z_ARRVAL_P(item), field);
+        }
+        Z_LVAL_P(slot) = Subtract ? Z_LVAL_P(slot) - amount : Z_LVAL_P(slot) + amount;
+        ZVAL_MAKE_REF(item);
+    }
+    target.rebindReference(php::Variant(&table->arPacked[table->nNumUsed - 1], php::Ctor::CopyRef));
+    return true;
+}
+
+// Compound assignment must report missing keys, and overflow may change
+// the result type. Only commit an existing integer after both checks.
+template <bool Subtract, typename Key>
+static zend_always_inline bool typephp_try_adjust_property_index(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, const Key &key, php::Int amount) {
+    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+    auto *slot = property ? php::detail::findDim(Z_ARRVAL_P(property), key) : nullptr;
+    if (!slot || Z_TYPE_P(slot) != IS_LONG) {
+        return false;
+    }
+    php::Int result;
+    if (Subtract ? php::detail::intSubOverflow(Z_LVAL_P(slot), amount, &result)
+                 : php::detail::intAddOverflow(Z_LVAL_P(slot), amount, &result)) {
+        return false;
+    }
+    Z_LVAL_P(slot) = result;
+    return true;
+}
+
 // A variable key is read at assignment time, after capturing the RHS.
 static inline void typephp_assign_dim(php::Variant &base, php::detail::ValueCapture &&rhs, const php::Variant &key) {
     php::detail::ValueCapture captured{php::copyValue(key)};
     php::detail::assignDim<false>(base, captured.get(), rhs.value);
+}
+
+static zend_always_inline void typephp_store_static_index(php::Variant base, php::detail::ValueCapture &&rhs,
+                                                            const php::String &key) {
+    typephp_assign_dim(base, std::move(rhs), key);
 }
 
 // Only resolve a writable bucket after the RHS and all computed keys are safe.
@@ -710,16 +817,18 @@ struct NestedAssignment {
     ValueCapture rhs;
 };
 
-static zend_always_inline bool tryStoreNestedInteger(zval *root, const Variant &outer,
+static zend_always_inline bool tryStoreNestedScalar(zval *root, const Variant &outer,
                                                       const Variant &inner, Variant &rhs) {
-    if (!EG(exception) && exclusiveArray(root) && rhs.isInt()
+    if (!EG(exception) && exclusiveArray(root) && (rhs.isInt() || rhs.isString())
         && (outer.isInt() || outer.isString()) && (inner.isInt() || inner.isString())) {
         auto *row = literalIndex(Z_ARRVAL_P(root), outer.const_ptr());
         if (row && exclusiveArray(row)) {
             auto *table = Z_ARRVAL_P(row);
             auto *slot = literalIndex(table, inner.const_ptr());
-            if (slot && Z_TYPE_P(slot) == IS_LONG) {
-                Z_LVAL_P(slot) = Z_LVAL_P(rhs.const_ptr());
+            if (slot && Z_TYPE_P(slot) <= IS_STRING) {
+                // The RHS snapshot owns its string even on self-assignment.
+                zval_ptr_dtor(slot);
+                ZVAL_COPY(slot, rhs.const_ptr());
                 return true;
             }
             if (!slot && inner.isString()) {
@@ -737,7 +846,7 @@ static zend_always_inline bool tryStoreNestedInteger(zval *root, const Variant &
 static zend_always_inline void typephp_store_nested_index(php::Variant &base, const php::Variant &outer,
                                                           const php::Variant &inner, php::Variant &rhs) {
     auto *root = base.ptr();
-    if (php::detail::tryStoreNestedInteger(root, outer, inner, rhs)) {
+    if (php::detail::tryStoreNestedScalar(root, outer, inner, rhs)) {
         return;
     }
     auto row = typephp_writable_dim(base, outer);
@@ -750,8 +859,8 @@ static zend_always_inline TypePhpIntegerTerm typephp_store_nested_property_index
     const auto &outer = operands.outer.get();
     const auto &inner = operands.inner.get();
     auto &rhs = operands.rhs.value;
-    if (root && php::detail::tryStoreNestedInteger(root, outer, inner, rhs)) {
-        return {Z_LVAL_P(rhs.const_ptr()), true};
+    if (root && php::detail::tryStoreNestedScalar(root, outer, inner, rhs)) {
+        return rhs.isInt() ? TypePhpIntegerTerm{Z_LVAL_P(rhs.const_ptr()), true} : TypePhpIntegerTerm{0, false};
     }
     auto owner = php::copyValue(receiver);
     auto field = owner.attr(php::detail::arrayPropertyName(expected, offset), php::AttrMode::Update);

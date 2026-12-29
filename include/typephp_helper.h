@@ -2190,6 +2190,18 @@ class IntegerPropertyCache final {
     }
 
   public:
+    template <bool Subtract>
+    zend_always_inline bool tryAdjust(const Variant &receiver, const String &member, Int amount) {
+        auto *slot = lookup<true>(receiver.unwrap_ptr(), member);
+        Int result;
+        if (!slot || (Subtract ? detail::intSubOverflow(Z_LVAL_P(slot), amount, &result)
+                               : detail::intAddOverflow(Z_LVAL_P(slot), amount, &result))) {
+            return false;
+        }
+        Z_LVAL_P(slot) = result;
+        return true;
+    }
+
     zend_always_inline void write(const Variant &receiver, const String &member, Int value) {
         if (auto *slot = lookup<true>(receiver.const_ptr(), member)) {
             ZVAL_LONG(slot, value);

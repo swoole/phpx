@@ -3324,7 +3324,9 @@ static zend_always_inline bool nextPackedValue(Cursor &cursor,
             zend_string_release(previous);
         }
     }
-    if (EXPECTED(Z_TYPE_P(slot) == IS_STRING && Z_TYPE_P(target.ptr()) == IS_STRING && !EG(exception))) {
+    if (Z_TYPE_P(slot) <= IS_DOUBLE && Z_TYPE_P(target.ptr()) <= IS_DOUBLE && !EG(exception)) {
+        ZVAL_COPY_VALUE(target.ptr(), slot);
+    } else if (EXPECTED(Z_TYPE_P(slot) == IS_STRING && Z_TYPE_P(target.ptr()) == IS_STRING && !EG(exception))) {
         auto *previous = Z_STR_P(target.ptr());
         ZVAL_STR(target.ptr(), zend_string_copy(Z_STR_P(slot)));
         zend_string_release(previous);
@@ -3465,15 +3467,18 @@ class ForeachIterator {
 
   private:
     void bindCurrentReference(Variant &target) {
-        // Repeated array traversals often find both slots already bound.
-        // Only bypass rebindReference if dropping the old reference cannot
-        // destroy a value. Other iterators still need property validation.
+        // Only a real array slot can be wrapped directly. Dropping the
+        // previous binding must not invoke a destructor or a property hook.
         auto *previous = target.ptr();
-        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && Z_ISREF_P(value_) &&
-            Z_ISREF_P(previous) && GC_REFCOUNT(Z_REF_P(previous)) > 1 && !EG(exception)) {
-            auto *old = Z_REF_P(previous);
+        const bool safeRelease = Z_TYPE_P(previous) <= IS_DOUBLE ||
+            (Z_ISREF_P(previous) && (GC_REFCOUNT(Z_REF_P(previous)) > 1 || Z_TYPE_P(Z_REFVAL_P(previous)) <= IS_DOUBLE));
+        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && !EG(exception) && safeRelease &&
+            Z_TYPE_P(value_) <= IS_REFERENCE && !Z_ISUNDEF_P(value_)) {
+            ZVAL_MAKE_REF(value_);
+            zval old;
+            ZVAL_COPY_VALUE(&old, previous);
             ZVAL_COPY(previous, value_);
-            GC_DELREF(old);
+            i_zval_ptr_dtor(&old);
         } else {
             assignValueRef(target);
         }

@@ -217,6 +217,14 @@ static zend_always_inline zval *probeChildProperty(const Variant &receiver, zend
     return link ? plainProperty<Write>(link, child, offset) : nullptr;
 }
 
+template <typename... Keys>
+static zend_always_inline const zval *probeChildIndex(const Variant &receiver, zend_class_entry *owner,
+                                                      uint32_t linkOffset, zend_class_entry *child,
+                                                      uint32_t offset, const Keys &...keys) {
+    const auto *field = probeChildProperty<false>(receiver, owner, linkOffset, child, offset);
+    return field && !EG(exception) ? probeDim(field, keys...) : nullptr;
+}
+
 // A borrowed link never survives a callback. Failed checks leave the
 // complete expression (including a possible virtual getter) to the caller.
 template <bool Write>
@@ -522,6 +530,20 @@ static inline bool typephp_try_project_property(
     return true;
 }
 
+// Unsigned magnitude also represents the absolute value of PHP_INT_MIN.
+static zend_always_inline php::Int typephp_integer_length(php::Int number) {
+    zend_ulong magnitude = static_cast<zend_ulong>(number);
+    if (number < 0) {
+        magnitude = 0 - magnitude;
+    }
+    php::Int length = 1 + (number < 0);
+    while (magnitude >= 10) {
+        magnitude /= 10;
+        ++length;
+    }
+    return length;
+}
+
 // Only commit the final key and value once every bucket has been checked.
 // A hole, reference, promotion or potentially observable assignment leaves
 // the iterator and both targets untouched for the ordinary foreach.
@@ -545,8 +567,9 @@ static inline bool typephp_try_sum_associative(const php::Array &source, php::In
         }
         php::Int term = Z_LVAL(bucket.val);
         if constexpr (!std::is_same_v<decltype(KeyOperation), std::nullptr_t>) {
-            // Integer keys require PHP's string conversion.
-            if (!bucket.key || KeyOperation(term, static_cast<php::Int>(ZSTR_LEN(bucket.key)), &term)) {
+            auto length = bucket.key ? static_cast<php::Int>(ZSTR_LEN(bucket.key))
+                                     : typephp_integer_length(static_cast<php::Int>(bucket.h));
+            if (KeyOperation(term, length, &term)) {
                 return false;
             }
         }
@@ -594,17 +617,7 @@ static zend_always_inline TypePhpIntegerTerm typephp_cast_length(
     if (Z_TYPE_P(value) != IS_LONG) {
         return {0, false};
     }
-    const auto number = Z_LVAL_P(value);
-    zend_ulong magnitude = static_cast<zend_ulong>(number);
-    if (number < 0) {
-        magnitude = 0 - magnitude;
-    }
-    php::Int length = 1 + (number < 0);
-    while (magnitude >= 10) {
-        magnitude /= 10;
-        ++length;
-    }
-    return {length, true};
+    return {typephp_integer_length(Z_LVAL_P(value)), true};
 }
 
 static inline bool typephp_try_sum_lengths(const php::Array &source, php::Int &sum, php::Variant &target) {
@@ -629,7 +642,7 @@ static inline bool typephp_try_sum_lengths(const php::Array &source, php::Int &s
 }
 
 template <typename... Keys>
-static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, Keys... keys) {
+static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array &base, const Keys &...keys) {
     return php::detail::probeDim(base.const_ptr(), keys...);
 }
 
@@ -639,6 +652,50 @@ static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php:
         return {0, false};
     }
     return {static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(slot))), true};
+}
+
+template <typename Fallback>
+static zend_always_inline void typephp_read_object_link(php::Object &target, const php::Variant &receiver,
+                                                         zend_class_entry *expected, uint32_t offset, Fallback fallback) {
+    const auto *slot = php::detail::plainProperty<false>(receiver.const_ptr(), expected, offset);
+    // A method can replace its own receiver. Retain it through the same
+    // statement cleanup as a normally resolved property read.
+    if (slot && Z_TYPE_P(slot) == IS_OBJECT && Z_TYPE_P(target.ptr()) <= IS_NULL && !EG(exception)) {
+        ZVAL_OBJ_COPY(target.ptr(), Z_OBJ_P(slot));
+    } else {
+        target = fallback();
+    }
+}
+
+template <typename Fallback>
+static zend_always_inline php::Int typephp_strlen_property(const php::Variant &receiver, zend_class_entry *expected,
+                                                           uint32_t offset, Fallback fallback) {
+    const auto *slot = php::detail::plainProperty<false>(receiver.const_ptr(), expected, offset);
+    return slot && Z_TYPE_P(slot) == IS_STRING && !EG(exception) ? static_cast<php::Int>(Z_STRLEN_P(slot)) : fallback();
+}
+
+static zend_always_inline bool typephp_dim_present(const zval *value) {
+    return value && Z_TYPE_P(value) > IS_NULL;
+}
+
+template <bool Empty, typename Fallback>
+static zend_always_inline bool typephp_test_dim(const zval *value, Fallback fallback) {
+    if (UNEXPECTED(!value || (Empty && Z_TYPE_P(value) == IS_OBJECT))) {
+        return fallback();
+    }
+    return Empty ? !typephp_dim_present(value) || !i_zend_is_true(value) : typephp_dim_present(value);
+}
+
+template <typename Fallback>
+static zend_always_inline php::Int typephp_cast_dim_int(const zval *value, Fallback fallback,
+                                                        TypePhpIntegerTerm missing = {0, false}) {
+    if (missing.valid && value && Z_TYPE_P(value) <= IS_NULL) {
+        return missing.value;
+    }
+    if (UNEXPECTED(!value || Z_ISUNDEF_P(value) || Z_TYPE_P(value) > IS_STRING)) {
+        return fallback();
+    }
+    return zval_get_long(value);
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slot,
@@ -663,6 +720,14 @@ static zend_always_inline TypePhpIntegerTerm typephp_coalesce_dims(php::Int fall
         }
     }
     return typephp_integer_dim(slot, {fallback, true});
+}
+
+// A missing key in an Elvis expression must still raise its ordinary warning.
+static zend_always_inline TypePhpIntegerTerm typephp_elvis_integer(const zval *slot, php::Int fallback) {
+    if (!slot || Z_TYPE_P(slot) != IS_LONG) {
+        return {0, false};
+    }
+    return {Z_LVAL_P(slot) ? Z_LVAL_P(slot) : fallback, true};
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_isset_dim_select(
@@ -1245,6 +1310,14 @@ static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cur
                                          php::Int &sum, const Keys &...keys) {
     const auto end = typephp_array_count_term(limit);
     return end.valid && typephp_try_sum_range(source, cursor, end.value, sum, keys...);
+}
+
+// isset() stops at the first hole or null. A packed table may still have
+// holes before the initial cursor, so count() alone is not an upper bound.
+static inline bool typephp_try_sum_isset(const php::Array &source, php::Int &cursor, php::Int &sum) {
+    const auto *root = source.const_ptr();
+    return Z_TYPE_P(root) == IS_ARRAY &&
+           typephp_try_sum_range(source, cursor, static_cast<php::Int>(Z_ARRVAL_P(root)->nNumUsed), sum);
 }
 
 // count($a) - n is a numeric offset, even on sparse or associative tables.
