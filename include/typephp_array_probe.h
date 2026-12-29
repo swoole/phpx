@@ -544,27 +544,33 @@ static zend_always_inline bool typephp_try_read_integer(php::Int &out, const php
 
 // The step touches only the temporary accumulator. On a guard miss the
 // original loop starts with all bindings intact, even after a continue.
-template <typename Step>
+template <bool KeyLength = false, typename Step>
 static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::Int &sum,
                                                          php::Variant &target, Step step, php::Variant *key = nullptr) {
     if (Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
-        (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_DOUBLE))) {
+        (key && (key == &target || Z_TYPE_P(key->ptr()) > (KeyLength ? IS_STRING : IS_DOUBLE)))) {
         return false;
     }
     const auto *table = Z_ARRVAL_P(base);
-    if (!HT_IS_PACKED(table)) {
+    if (KeyLength ? (!key || HT_IS_PACKED(table) || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)) : !HT_IS_PACKED(table)) {
         return false;
     }
     php::Int total = sum;
     uint32_t last = 0;
     for (uint32_t i = 0; i < table->nNumUsed; ++i) {
-        const auto *slot = &table->arPacked[i];
+        const auto *slot = KeyLength ? &table->arData[i].val : &table->arPacked[i];
         if (Z_TYPE_P(slot) != IS_LONG) {
             return false;
         }
         last = i;
         php::detail::IntegerStep result;
-        if constexpr (std::is_invocable_v<Step, php::Int &, php::Int, php::Int>) {
+        if constexpr (KeyLength) {
+            auto *name = table->arData[i].key;
+            if (!name) {
+                return false;
+            }
+            result = step(total, Z_LVAL_P(slot), static_cast<php::Int>(ZSTR_LEN(name)));
+        } else if constexpr (std::is_invocable_v<Step, php::Int &, php::Int, php::Int>) {
             result = step(total, Z_LVAL_P(slot), static_cast<php::Int>(i));
         } else {
             result = step(total, Z_LVAL_P(slot));
@@ -577,19 +583,25 @@ static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::
         }
     }
     if (table->nNumUsed) {
-        if (key) {
-            ZVAL_LONG(key->ptr(), last);
+        if constexpr (KeyLength) {
+            zval_ptr_dtor(key->ptr());
+            ZVAL_STR_COPY(key->ptr(), table->arData[last].key);
+            ZVAL_LONG(target.ptr(), Z_LVAL(table->arData[last].val));
+        } else {
+            if (key) {
+                ZVAL_LONG(key->ptr(), last);
+            }
+            ZVAL_LONG(target.ptr(), Z_LVAL(table->arPacked[last]));
         }
-        ZVAL_LONG(target.ptr(), Z_LVAL(table->arPacked[last]));
         sum = total;
     }
     return true;
 }
 
-template <typename Step>
+template <bool KeyLength = false, typename Step>
 static zend_always_inline bool typephp_try_fold_integers(const php::Variant &source, php::Int &sum,
                                                          php::Variant &target, Step step, php::Variant *key = nullptr) {
-    return typephp_try_fold_integers(source.const_ptr(), sum, target, step, key);
+    return typephp_try_fold_integers<KeyLength>(source.const_ptr(), sum, target, step, key);
 }
 
 // Bounds and the last binding become observable together. A later mixed
@@ -755,22 +767,28 @@ static zend_always_inline php::Int typephp_integer_length(php::Int number) {
     return length;
 }
 
+// A failed probe has no side effects. The caller then evaluates the
+// original expression once, including notices, conversions and overflow.
+struct TypePhpIntegerTerm {
+    php::Int value;
+    bool valid;
+};
+
 // A fixed capture can be read once only when no callback can execute PHP.
 // Partial results contain plain integers and are private on every guard miss.
 template <bool Map, typename Operation, typename Fallback>
-static inline php::Array typephp_integer_property_callback(const php::Array &source, const php::Variant &receiver,
-        zend_class_entry *owner, uint32_t offset, Operation operation, Fallback fallback) {
-    const auto *property = php::detail::probeScalarProperty(receiver, owner, offset);
+static inline php::Array typephp_integer_bound_callback(const php::Array &source, TypePhpIntegerTerm operand,
+        Operation operation, Fallback fallback) {
     const auto *input = source.isArray() ? source.array() : nullptr;
-    if (!property || Z_TYPE_P(property) != IS_LONG || !input
-        || !HT_IS_PACKED(input) || !HT_IS_WITHOUT_HOLES(input)
-        || EG(exception)) {
+    if (!operand.valid || !input || !HT_IS_WITHOUT_HOLES(input)
+        || (HT_FLAGS(input) & HASH_FLAG_HAS_EMPTY_IND) || EG(exception)) {
         return fallback();
     }
-    const php::Int bound = Z_LVAL_P(property);
+    const php::Int bound = operand.value;
     auto result = php::Array::adoptArray(zend_new_array(input->nNumUsed));
     for (uint32_t i = 0; i < input->nNumUsed; ++i) {
-        const auto *item = &input->arPacked[i];
+        const auto *bucket = HT_IS_PACKED(input) ? nullptr : &input->arData[i];
+        const auto *item = bucket ? &bucket->val : &input->arPacked[i];
         if (UNEXPECTED(Z_TYPE_P(item) != IS_LONG)) {
             return fallback();
         }
@@ -784,9 +802,23 @@ static inline php::Array typephp_integer_property_callback(const php::Array &sou
         }
         zval element;
         ZVAL_LONG(&element, value);
-        zend_hash_index_add_new(result.array(), i, &element);
+        if (bucket && bucket->key) {
+            zend_hash_add_new(result.array(), bucket->key, &element);
+        } else {
+            zend_hash_index_add_new(result.array(), bucket ? bucket->h : i, &element);
+        }
     }
     return result;
+}
+
+template <bool Map, typename Operation, typename Fallback>
+static inline php::Array typephp_integer_property_callback(const php::Array &source, const php::Variant &receiver,
+        zend_class_entry *owner, uint32_t offset, Operation operation, Fallback fallback) {
+    const auto *property = php::detail::probeScalarProperty(receiver, owner, offset);
+    if (!property || Z_TYPE_P(property) != IS_LONG) {
+        return fallback();
+    }
+    return typephp_integer_bound_callback<Map>(source, {Z_LVAL_P(property), true}, operation, fallback);
 }
 
 // Only commit the final key and value once every bucket has been checked.
@@ -838,13 +870,6 @@ static inline bool typephp_try_sum_associative(const php::Array &source, php::In
     }
     return true;
 }
-
-// A failed probe has no side effects. The caller then evaluates the
-// original expression once, including notices, conversions and overflow.
-struct TypePhpIntegerTerm {
-    php::Int value;
-    bool valid;
-};
 
 // strlen((string) $value) can consume integers and strings without
 // allocating a temporary zend_string. Magnitude is unsigned for LONG_MIN.
@@ -1032,9 +1057,9 @@ static zend_always_inline bool typephp_exact_child(const php::Variant &receiver,
 }
 
 // Build privately so a late type or handler mismatch cannot expose partial results.
-template <typename Key, typename Fallback>
-static inline php::Array typephp_map_property_index(const php::Array &source, zend_class_entry *owner,
-        uint32_t offset, const Key &key, php::Int missing, Fallback fallback) {
+template <typename Project, typename Fallback>
+static inline php::Array typephp_map_property(const php::Array &source, zend_class_entry *owner,
+        uint32_t offset, Project project, Fallback fallback) {
     const auto *table = source.isArray() ? source.array() : nullptr;
     if (!table || !HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || EG(exception)) {
         return fallback();
@@ -1042,15 +1067,39 @@ static inline php::Array typephp_map_property_index(const php::Array &source, ze
     auto result = php::Array::adoptArray(zend_new_array(table->nNumUsed));
     for (uint32_t i = 0; i < table->nNumUsed; ++i) {
         const auto *field = php::detail::plainProperty<false>(&table->arPacked[i], owner, offset);
-        const auto *slot = field ? php::detail::probeDim(field, key) : nullptr;
-        if (!slot || (Z_TYPE_P(slot) > IS_NULL && Z_TYPE_P(slot) != IS_LONG)) {
+        zval element;
+        if (!field || !project(field, &element)) {
             return fallback();
         }
-        zval element;
-        ZVAL_LONG(&element, Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : missing);
         zend_hash_next_index_insert_new(result.array(), &element);
     }
     return result;
+}
+
+template <typename Key, typename Fallback>
+static inline php::Array typephp_map_property_index(const php::Array &source, zend_class_entry *owner,
+        uint32_t offset, const Key &key, php::Int missing, Fallback fallback) {
+    return typephp_map_property(source, owner, offset, [&](const zval *field, zval *out) {
+        const auto *slot = php::detail::probeDim(field, key);
+        if (!slot || (Z_TYPE_P(slot) > IS_NULL && Z_TYPE_P(slot) != IS_LONG)) {
+            return false;
+        }
+        ZVAL_LONG(out, Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : missing);
+        return true;
+    }, fallback);
+}
+
+template <typename Fallback>
+static inline php::Array typephp_map_property_prefix(const php::Array &source, zend_class_entry *owner,
+        uint32_t offset, const php::String &prefix, Fallback fallback) {
+    return typephp_map_property(source, owner, offset, [&](const zval *field, zval *out) {
+        if (Z_TYPE_P(field) != IS_LONG) {
+            return false;
+        }
+        php::detail::ConcatPart digits{Z_LVAL_P(field)};
+        ZVAL_STR(out, zend_string_concat2(prefix.data(), prefix.length(), digits.data(), digits.length));
+        return true;
+    }, fallback);
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slot,
@@ -1495,10 +1544,40 @@ static inline php::Array typephp_array_pad(Resolve resolve, php::VarList<3> &&ar
     return php::Array::adoptArray(result);
 }
 
+namespace typephp_detail {
+static inline zend_array *denseMixedArray(const php::Variant &input) {
+    const auto *slot = input.unwrap_ptr();
+    if (Z_TYPE_P(slot) != IS_ARRAY || EG(exception)) {
+        return nullptr;
+    }
+    auto *table = Z_ARRVAL_P(slot);
+    return !HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table) && !(HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)
+        ? table : nullptr;
+}
+
+template <bool Reverse>
+static inline php::Array copyMixedRange(zend_array *table, uint32_t start, uint32_t length) {
+    auto *result = zend_new_array(length);
+    for (uint32_t i = 0; i < length; ++i) {
+        auto *bucket = &table->arData[start + (Reverse ? length - 1 - i : i)];
+        auto *value = php::fn::detail::copyArrayEntry(&bucket->val);
+        if (bucket->key) {
+            zend_hash_add_new(result, bucket->key, value);
+        } else {
+            zend_hash_next_index_insert_new(result, value);
+        }
+    }
+    return php::Array::adoptArray(result);
+}
+} // namespace typephp_detail
+
 template <typename Resolve>
 static inline php::Array typephp_array_reverse(Resolve resolve, const php::Variant &input) {
     if (auto *table = typephp_detail::denseList(input)) {
         return typephp_detail::copyPackedRange<true>(table, 0, zend_hash_num_elements(table));
+    }
+    if (auto *table = typephp_detail::denseMixedArray(input)) {
+        return typephp_detail::copyMixedRange<true>(table, 0, table->nNumUsed);
     }
     return php::callArray(resolve(), php::VarList{input});
 }
@@ -1564,23 +1643,9 @@ static inline php::Array typephp_array_slice(Resolve resolve, const php::Variant
         auto range = typephp_detail::sliceRange(zend_hash_num_elements(table), offset, limit...);
         return typephp_detail::copyPackedRange<false>(table, range.start, range.length);
     }
-    const auto *slot = input.unwrap_ptr();
-    if (Z_TYPE_P(slot) == IS_ARRAY) {
-        auto *table = Z_ARRVAL_P(slot);
-        if (!HT_IS_PACKED(table) && HT_IS_WITHOUT_HOLES(table) && !(HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)) {
-            const auto range = typephp_detail::sliceRange(zend_hash_num_elements(table), offset, limit...);
-            auto *result = zend_new_array(range.length);
-            for (uint32_t i = range.start; i < range.start + range.length; ++i) {
-                auto *bucket = &table->arData[i];
-                auto *value = php::fn::detail::copyArrayEntry(&bucket->val);
-                if (bucket->key) {
-                    zend_hash_add_new(result, bucket->key, value);
-                } else {
-                    zend_hash_next_index_insert_new(result, value);
-                }
-            }
-            return php::Array::adoptArray(result);
-        }
+    if (auto *table = typephp_detail::denseMixedArray(input)) {
+        const auto range = typephp_detail::sliceRange(table->nNumUsed, offset, limit...);
+        return typephp_detail::copyMixedRange<false>(table, range.start, range.length);
     }
     return php::callArray(resolve(), php::VarList{input, offset, limit...});
 }
@@ -1861,13 +1926,13 @@ static inline php::Int typephp_count_common_keys(const php::Array &first, const 
 }
 
 template <php::Int Mask = -1, typename... Keys>
-static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, php::Int end, php::Int &sum,
-                                         const Keys &...keys) {
+static inline bool typephp_try_sum_offset_range(const php::Array &source, php::Int &cursor, php::Int end,
+                                               php::Int &sum, TypePhpIntegerTerm offset, const Keys &...keys) {
     const auto *value = source.const_ptr();
     if constexpr (sizeof...(Keys)) {
         value = php::detail::probeDim(value, keys...);
     }
-    if (!value || Z_TYPE_P(value) != IS_ARRAY || &cursor == &sum || cursor < 0 || cursor >= end || EG(exception)) {
+    if (!offset.valid || !value || Z_TYPE_P(value) != IS_ARRAY || &cursor == &sum || cursor < 0 || cursor >= end || EG(exception)) {
         return false;
     }
     auto *table = Z_ARRVAL_P(value);
@@ -1877,13 +1942,28 @@ static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cur
     auto total = sum;
     for (auto i = cursor; i < end; ++i) {
         const auto *slot = &table->arPacked[i];
-        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot) & Mask, &total)) {
+        php::Int term;
+        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(offset.value, Z_LVAL_P(slot), &term)
+            || php::detail::intAddOverflow(total, term & Mask, &total)) {
             return false;
         }
     }
     sum = total;
     cursor = end;
     return true;
+}
+
+template <php::Int Mask = -1, typename... Keys>
+static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, php::Int end, php::Int &sum,
+                                         const Keys &...keys) {
+    return typephp_try_sum_offset_range<Mask>(source, cursor, end, sum, {0, true}, keys...);
+}
+
+template <typename... Keys>
+static inline bool typephp_try_sum_offset_range(const php::Array &source, php::Int &cursor, const php::Array &limit,
+                                               php::Int &sum, TypePhpIntegerTerm offset, const Keys &...keys) {
+    const auto end = typephp_array_count_term(limit);
+    return end.valid && typephp_try_sum_offset_range(source, cursor, end.value, sum, offset, keys...);
 }
 
 template <php::Int Mask = -1, typename... Keys>

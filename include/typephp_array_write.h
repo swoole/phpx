@@ -778,6 +778,10 @@ static zend_always_inline TypePhpIntegerTerm typephp_try_store_scalar_index(
         auto *table = Z_ARRVAL_P(property);
         auto *slot = key.isInt() ? php::detail::findDim(table, Z_LVAL_P(key.const_ptr()))
                                  : zend_symtable_find(table, Z_STR_P(key.const_ptr()));
+        // A completed by-reference foreach can leave private, untyped cells.
+        if (slot && Z_ISREF_P(slot) && Z_REFCOUNT_P(slot) == 1 && !ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(slot))) {
+            slot = Z_REFVAL_P(slot);
+        }
         if (EXPECTED(slot && Z_TYPE_P(slot) == IS_LONG)) {
             Z_LVAL_P(slot) = Z_LVAL_P(value.const_ptr());
             return {Z_LVAL_P(slot), true};
@@ -861,13 +865,23 @@ static zend_always_inline void typephp_assign_index(php::Array &array, php::deta
 
 namespace php::detail {
 
+static zend_always_inline bool exclusiveArray(const zval *value) {
+    return Z_TYPE_P(value) == IS_ARRAY && GC_REFCOUNT(Z_ARRVAL_P(value)) == 1
+        && !(GC_FLAGS(Z_ARRVAL_P(value)) & IS_ARRAY_IMMUTABLE);
+}
+
 // All participants are checked before the first assignment. A sequence
 // of integer copies cannot invalidate a slot, change an index or invoke PHP.
 struct PackedIntegerTransfers {
     zend_array *table;
 
     bool valid(Int index) const {
-        return static_cast<zend_ulong>(index) < table->nNumUsed && Z_TYPE(table->arPacked[index]) == IS_LONG;
+        return HT_IS_PACKED(table) && static_cast<zend_ulong>(index) < table->nNumUsed &&
+               Z_TYPE(table->arPacked[index]) == IS_LONG;
+    }
+    bool valid(const String &key) const {
+        auto *value = zend_hash_find(table, key.str());
+        return value && Z_TYPE_P(value) == IS_LONG;
     }
     bool valid(const Variant &local) const {
         return Z_TYPE_P(local.const_ptr()) == IS_LONG;
@@ -875,22 +889,44 @@ struct PackedIntegerTransfers {
     Int &slot(Int index) const {
         return Z_LVAL(table->arPacked[index]);
     }
+    Int &slot(const String &key) const {
+        return Z_LVAL_P(zend_hash_find(table, key.str()));
+    }
     Int &slot(Variant &local) const {
         return Z_LVAL_P(local.ptr());
     }
     template <typename Dest, typename Source>
     void copy(Dest &&dest, Source &&source) const {
-        ValueCapture value{php::copyValue(slot(source))};
-        if constexpr (std::is_integral_v<std::decay_t<Dest>>) {
+        if constexpr (std::is_same_v<std::decay_t<Dest>, String>) {
+            ValueCapture key{php::copyValue(dest)};
+            ValueCapture value{php::copyValue(slot(source))};
+            auto *target = zend_hash_find(table, Z_STR_P(key.get().const_ptr()));
+            Z_LVAL_P(target) = Z_LVAL_P(value.get().const_ptr());
+        } else if constexpr (std::is_integral_v<std::decay_t<Dest>>) {
+            ValueCapture value{php::copyValue(slot(source))};
             ValueCapture key{php::copyValue(dest)};
             slot(Z_LVAL_P(key.get().const_ptr())) = Z_LVAL_P(value.get().const_ptr());
         } else {
+            ValueCapture value{php::copyValue(slot(source))};
             slot(dest) = Z_LVAL_P(value.get().const_ptr());
         }
     }
 };
 
 }  // namespace php::detail
+
+template <typename Copy, typename... Slots>
+static zend_always_inline bool typephp_try_packed_transfers(zval *field, Copy copy, const Slots &...slots) {
+    if (!field || !php::detail::exclusiveArray(field) || EG(exception)) {
+        return false;
+    }
+    php::detail::PackedIntegerTransfers transfers{Z_ARRVAL_P(field)};
+    if (!(transfers.valid(slots) && ...)) {
+        return false;
+    }
+    copy(transfers);
+    return true;
+}
 
 template <typename Copy, typename... Slots>
 static zend_always_inline bool typephp_try_packed_transfers(php::Array &array, Copy copy, const Slots &...slots) {
@@ -984,12 +1020,35 @@ static zend_always_inline bool typephp_try_update_index(php::Array &array, const
     return Z_TYPE_P(key) == IS_LONG && typephp_try_update_index<Subtract>(array, Z_LVAL_P(key), fallback, amount);
 }
 
-template <bool Subtract, typename Key>
-static zend_always_inline bool typephp_try_update_property_index(const php::Variant &receiver,
-    zend_class_entry *expected, uint32_t offset, const Key &index, php::Int fallback, php::Int amount) {
+static zend_always_inline zval *typephp_array_field(const php::Variant &receiver, zend_class_entry *owner,
+                                                    uint32_t offset) {
+    return php::detail::plainProperty<true>(receiver.const_ptr(), owner, offset);
+}
+
+template <auto CheckedOp>
+static zend_always_inline bool typephp_try_update_integer_property(const php::Variant &receiver,
+        zend_class_entry *expected, uint32_t offset, php::Int amount) {
     auto *field = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
+    php::Int result;
+    if (!field || Z_TYPE_P(field) != IS_LONG || EG(exception) || CheckedOp(Z_LVAL_P(field), amount, &result)) {
+        return false;
+    }
+    ZVAL_LONG(field, result);
+    return true;
+}
+
+template <bool Subtract, typename Key>
+static zend_always_inline bool typephp_try_update_property_index(zval *field, const Key &index,
+        php::Int fallback, php::Int amount) {
     return field && Z_TYPE_P(field) == IS_ARRAY && !EG(exception)
         && php::detail::updateIntegerIndex<Subtract>(Z_ARRVAL_P(field), index, fallback, amount, field);
+}
+
+template <bool Subtract, typename Key>
+static zend_always_inline bool typephp_try_update_property_index(const php::Variant &receiver,
+        zend_class_entry *expected, uint32_t offset, const Key &index, php::Int fallback, php::Int amount) {
+    return typephp_try_update_property_index<Subtract>(typephp_array_field(receiver, expected, offset),
+                                                       index, fallback, amount);
 }
 
 // Even a zero-length splice renumbers integer keys and resets the cursor.
@@ -1021,12 +1080,16 @@ static inline bool typephp_try_update_references(zval *root, php::Variant *targe
         return false;
     }
     auto *table = Z_ARRVAL_P(root);
-    if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || HT_HAS_ITERATORS(table) || !table->nNumUsed) {
+    if (!HT_IS_WITHOUT_HOLES(table) || HT_HAS_ITERATORS(table) || !table->nNumUsed ||
+        (!HT_IS_PACKED(table) && (!target || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)))) {
         return false;
     }
+    auto element = [&table](uint32_t i) {
+        return HT_IS_PACKED(table) ? &table->arPacked[i] : &table->arData[i].val;
+    };
     uint32_t limit = table->nNumUsed;
     for (uint32_t i = 0; i < limit; i++) {
-        const auto *slot = &table->arPacked[i];
+        const auto *slot = element(i);
         // A previous by-reference loop can leave unaliased references. Never
         // write through shared cells or bypass typed property references.
         if (!field && Z_ISREF_P(slot)) {
@@ -1057,7 +1120,7 @@ static inline bool typephp_try_update_references(zval *root, php::Variant *targe
     SEPARATE_ARRAY(root);
     table = Z_ARRVAL_P(root);
     for (uint32_t i = 0; i < limit; i++) {
-        auto *item = &table->arPacked[i];
+        auto *item = element(i);
         auto *slot = item;
         ZVAL_DEREF(slot);
         if (field) {
@@ -1072,7 +1135,7 @@ static inline bool typephp_try_update_references(zval *root, php::Variant *targe
         }
     }
     if (target) {
-        target->rebindReference(php::Variant(&table->arPacked[limit - 1], php::Ctor::CopyRef));
+        target->rebindReference(php::Variant(element(limit - 1), php::Ctor::CopyRef));
     }
     return true;
 }
@@ -1258,11 +1321,6 @@ static zend_always_inline void typephp_store_dim(php::Variant &base, const php::
 }
 
 namespace php::detail {
-
-static zend_always_inline bool exclusiveArray(const zval *value) {
-    return Z_TYPE_P(value) == IS_ARRAY && GC_REFCOUNT(Z_ARRVAL_P(value)) == 1
-        && !(GC_FLAGS(Z_ARRVAL_P(value)) & IS_ARRAY_IMMUTABLE);
-}
 
 static zend_always_inline zval *writableChildArray(const Variant &receiver, zend_class_entry *owner,
         uint32_t link, zend_class_entry *child, uint32_t offset) {
