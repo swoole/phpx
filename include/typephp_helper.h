@@ -184,6 +184,12 @@ static inline bool refWrapIdentical(const Variant &left, const Variant &right) n
         const_cast<zval *>(right.unwrap_ptr()));
 }
 
+static inline void commitRefWrapValue(Reference &target, const Variant &proxy) {
+    // A native call can turn the proxy into a reference (e.g. foreach by
+    // reference). Write its value through the original typed reference.
+    target.copyFrom(proxy.unwrap_ptr());
+}
+
 // Called only after verifying that the current slot still holds the
 // corresponding scalar. Property-backed references need Zend's type checks.
 template <typename T>
@@ -504,7 +510,7 @@ class RefWrap<String> final {
             const bool proxy_changed = !detail::refWrapIdentical(proxy_, initial_);
             if (proxy_changed && (!source_changed || detail::refWrapIdentical(reference_, proxy_))) {
                 PHPX_TRY {
-                    reference_ = proxy_;
+                    detail::commitRefWrapValue(reference_, proxy_);
                 } PHPX_CATCH_ALL {
                 }
             }
@@ -561,7 +567,7 @@ class RefWrap<String> final {
                 detail::refWrapConflictError("string");
             }
             if (proxy_changed) {
-                reference_ = proxy_;
+                detail::commitRefWrapValue(reference_, proxy_);
             }
         }
         committed_ = true;
@@ -595,7 +601,7 @@ class RefWrap<Array> final {
                 || !detail::refWrapIdentical(proxy_, initial_);
             if (proxy_changed && (!source_changed || detail::refWrapIdentical(reference_, proxy_))) {
                 PHPX_TRY {
-                    reference_ = proxy_;
+                    detail::commitRefWrapValue(reference_, proxy_);
                 } PHPX_CATCH_ALL {
                 }
             }
@@ -652,7 +658,7 @@ class RefWrap<Array> final {
                 detail::refWrapConflictError("array");
             }
             if (proxy_changed) {
-                reference_ = proxy_;
+                detail::commitRefWrapValue(reference_, proxy_);
             }
         }
         committed_ = true;
