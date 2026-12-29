@@ -386,3 +386,86 @@ TEST(string_assignment, mapped_trim_and_slice_compact_only_the_final_span) {
         }
     }
 }
+
+TEST(string_assignment, chained_replacements_validate_all_inputs_before_any_write) {
+    String text("  old-old  "), from("old"), to("new"), shortValue("x"), empty("");
+    auto *original = text.str();
+    const auto hash = zend_string_hash_val(original);
+    GC_ADD_FLAGS(original, IS_STR_VALID_UTF8);
+    const auto first = TypePhpReplaceSpan<3>{from, to};
+    auto reject = [&](const auto &last) {
+        EXPECT_FALSE(typephp_try_string_chain_in_place(text, nullptr, TypePhpTrimSpan{3}, first, last));
+        EXPECT_EQ(text.str(), original);
+        EXPECT_EQ(text.toStdString(), "  old-old  ");
+        EXPECT_EQ(ZSTR_H(original), hash);
+        EXPECT_TRUE(ZSTR_IS_VALID_UTF8(original));
+    };
+    reject(TypePhpReplaceSpan<0>{to, shortValue});
+    reject(TypePhpReplaceSpan<0, true>{empty, empty});
+    reject(TypePhpReplaceSpan<2>{to, from});
+    reject(TypePhpReplaceSpan<0>{text, text});
+    String other("01234567890");
+    reject(TypePhpReplaceSpan<0>{text, other});
+    reject(TypePhpReplaceSpan<0>{other, text});
+    String shared(text);
+    reject(TypePhpReplaceSpan<3>{to, from});
+    EXPECT_EQ(shared.toStdString(), "  old-old  ");
+}
+
+TEST(string_assignment, replacements_search_only_the_current_span_and_observe_previous_writes) {
+    String aa("aa"), ab("ab"), target("XY"), binary("A\0", 2), bytes("\0b", 2);
+    for (const auto &source : {std::string("aaaaaaa"), std::string(" aAABaA "), std::string(" A\0a\0A\0 ", 8),
+                               std::string(8200, ' ') + "aaaaaa"}) {
+        for (Int length : {-1, 0, 1, 2, 3, 5, 20}) {
+            String text(source);
+            const auto trimmed = call("ltrim", {text}).toStdString();
+            const auto slice = call("substr", {String(trimmed), Variant(1), Variant(length)});
+            const auto first = call("str_replace", {aa, ab, slice});
+            const auto second = call("str_ireplace", {ab, target, first});
+            const auto expected = call("str_ireplace", {binary, bytes, second}).toStdString();
+            ASSERT_TRUE(typephp_try_string_chain_in_place(text, nullptr, TypePhpTrimSpan{1},
+                TypePhpSubstrSpan{1, length}, TypePhpReplaceSpan<2>{aa, ab},
+                TypePhpReplaceSpan<0, true>{ab, target}, TypePhpReplaceSpan<2, true>{binary, bytes}));
+            EXPECT_EQ(text.toStdString(), expected);
+            EXPECT_EQ(text.data()[text.length()], '\0');
+        }
+    }
+}
+
+TEST(string_assignment, maps_and_dynamic_replacements_run_in_order_on_the_same_buffer) {
+    char lower[257] = {}, translate[257] = {};
+    for (int i = 0; i < 256; ++i) {
+        lower[i] = static_cast<char>(zend_tolower_ascii(i));
+        translate[i] = static_cast<char>(i);
+    }
+    translate['X'] = 'Y';
+    translate['Y'] = 'X';
+    const TypePhpByteMap before(lower), after(translate);
+    String text("!ABab!"), from("ab"), to("XY");
+    auto *buffer = text.str();
+    zend_string_hash_val(buffer);
+    GC_ADD_FLAGS(buffer, IS_STR_VALID_UTF8);
+    ASSERT_TRUE(typephp_try_string_chain_in_place(text, &after, TypePhpSubstrSpan{1, -1},
+        TypePhpMapSpan{before}, TypePhpReplaceSpan<0>{from, to}));
+    EXPECT_EQ(text.str(), buffer);
+    EXPECT_EQ(text.toStdString(), "YXYX");
+    EXPECT_EQ(ZSTR_H(buffer), 0u);
+    EXPECT_FALSE(ZSTR_IS_VALID_UTF8(buffer));
+
+    String padded("aaOKaa"), edges("aa"), spaces("  ");
+    ASSERT_TRUE(typephp_try_string_chain_in_place(padded, nullptr, TypePhpReplaceSpan<2>{edges, spaces},
+        TypePhpTrimSpan{3}));
+    EXPECT_EQ(padded.toStdString(), "OK");
+}
+
+TEST(string_assignment, adjacent_matches_stop_at_the_slice_end_and_resume_after_gaps) {
+    String from("aaa"), to("baa");
+    for (Int tail = 0; tail <= 5; ++tail) {
+        String text("!aaaaaaXaaaaaaaa");
+        const auto slice = call("substr", {text, Variant(1), Variant(15 - tail)});
+        const auto expected = call("str_replace", {from, to, slice}).toStdString();
+        ASSERT_TRUE(typephp_try_string_chain_in_place(text, nullptr, TypePhpSubstrSpan{1, 15 - tail},
+            TypePhpReplaceSpan<3>{from, to}));
+        EXPECT_EQ(text.toStdString(), expected);
+    }
+}

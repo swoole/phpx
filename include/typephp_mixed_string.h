@@ -555,12 +555,10 @@ static inline bool typephp_borrows_distinct_string(const php::String &operand, c
     return Z_TYPE_P(slot) == IS_STRING && Z_STR_P(slot) != subject;
 }
 
-static inline void typephp_replace_byte_in_place(zend_string *s, char needle, char byte) {
+static inline void typephp_replace_byte_in_place(zend_string *s, char *cursor, const char *end, char needle, char byte) {
     if (needle == byte) {
         return;
     }
-    char *cursor = ZSTR_VAL(s);
-    const char *end = cursor + ZSTR_LEN(s);
     auto *first = static_cast<char *>(std::memchr(cursor, needle, end - cursor));
     if (!first) {
         return;
@@ -581,32 +579,26 @@ static inline void typephp_replace_byte_in_place(zend_string *s, char needle, ch
     }
 }
 
-// A failed probe leaves all operands untouched for the ordinary assignment.
-template <size_t Width = 0, bool IgnoreCase = false>
-static inline bool typephp_try_replace_in_place(php::Variant &subject, const php::String &search,
-                                                const php::String &replacement) {
-    auto *s = typephp_try_writable_string(subject);
-    if (!s || !typephp_borrows_distinct_string(search, s) || !typephp_borrows_distinct_string(replacement, s)) {
-        return false;
-    }
-    const auto *from = search.const_ptr();
-    const auto *to = replacement.const_ptr();
-    const size_t width = Width ? Width : Z_STRLEN_P(from);
-    if (!width || width != Z_STRLEN_P(from) || width != Z_STRLEN_P(to)) {
-        return false;
-    }
+// The span is always a subrange of the exclusive buffer checked by the caller.
+static inline char *typephp_span_start(zend_string *s, php::detail::StringSpan span) {
+    return ZSTR_VAL(s) + (span.data - ZSTR_VAL(s));
+}
 
-    char *cursor = ZSTR_VAL(s);
-    const char *end = cursor + ZSTR_LEN(s);
+template <size_t Width, bool IgnoreCase>
+static inline void typephp_replace_span(zend_string *s, php::detail::StringSpan span, const zval *from,
+                                        const zval *to) {
+    const size_t width = Width ? Width : Z_STRLEN_P(from);
+    if (width > span.length) {
+        return;
+    }
+    char *cursor = typephp_span_start(s, span);
+    const char *end = cursor + span.length;
     if constexpr (IgnoreCase) {
-        if (width > ZSTR_LEN(s)) {
-            return true;
-        }
         const char *needle = Z_STRVAL_P(from);
         const auto lower = zend_tolower_ascii(*needle);
         const auto upper = zend_toupper_ascii(*needle);
         const auto last = zend_tolower_ascii(needle[width - 1]);
-        char *stop = cursor + (ZSTR_LEN(s) - width + 1);
+        char *stop = cursor + (span.length - width + 1);
         char *nextLower = cursor, *nextUpper = lower == upper ? stop : cursor;
         // Keep both searches monotonic, even if one case never occurs.
         // A write can only change cached hits behind the new cursor.
@@ -642,23 +634,60 @@ static inline bool typephp_try_replace_in_place(php::Variant &subject, const php
         if (changed) {
             zend_string_forget_hash_val(s);
         }
-        return true;
+        return;
     }
     if (width == 1) {
-        typephp_replace_byte_in_place(s, *Z_STRVAL_P(from), *Z_STRVAL_P(to));
-        return true;
+        typephp_replace_byte_in_place(s, cursor, end, *Z_STRVAL_P(from), *Z_STRVAL_P(to));
+        return;
     }
     const char *match = zend_memnstr(cursor, Z_STRVAL_P(from), width, end);
     if (!match) {
-        return true;
+        return;
     }
     zend_string_forget_hash_val(s);
     do {
         cursor += match - cursor;
         std::memcpy(cursor, Z_STRVAL_P(to), width);
         cursor += width;
+        // Adjacent short literals can be checked inline without another memchr.
+        if constexpr (Width >= 2 && Width <= 8) {
+            while (static_cast<size_t>(end - cursor) >= Width && std::memcmp(cursor, Z_STRVAL_P(from), Width) == 0) {
+                std::memcpy(cursor, Z_STRVAL_P(to), Width);
+                cursor += Width;
+            }
+        }
         match = zend_memnstr(cursor, Z_STRVAL_P(from), width, end);
     } while (match);
+}
+
+template <size_t Width = 0, bool IgnoreCase = false>
+struct TypePhpReplaceSpan {
+    const php::String &search;
+    const php::String &replacement;
+
+    bool valid(const zend_string *s) const {
+        if (!typephp_borrows_distinct_string(search, s) || !typephp_borrows_distinct_string(replacement, s)) {
+            return false;
+        }
+        const size_t width = Z_STRLEN_P(search.const_ptr());
+        return width && (!Width || width == Width) && width == Z_STRLEN_P(replacement.const_ptr());
+    }
+
+    php::detail::StringSpan operator()(zend_string *s, php::detail::StringSpan span) const {
+        typephp_replace_span<Width, IgnoreCase>(s, span, search.const_ptr(), replacement.const_ptr());
+        return span;
+    }
+};
+
+template <size_t Width = 0, bool IgnoreCase = false>
+static inline bool typephp_try_replace_in_place(php::Variant &subject, const php::String &search,
+                                                const php::String &replacement) {
+    auto *s = typephp_try_writable_string(subject);
+    const TypePhpReplaceSpan<Width, IgnoreCase> step{search, replacement};
+    if (!s || !step.valid(s)) {
+        return false;
+    }
+    step(s, {ZSTR_VAL(s), ZSTR_LEN(s)});
     return true;
 }
 
@@ -694,7 +723,9 @@ struct TypePhpTrimSpan {
     int mode;
     const php::fn::TrimMask *mask = nullptr;
 
-    php::detail::StringSpan operator()(php::detail::StringSpan input) const {
+    bool valid(const zend_string *) const { return true; }
+
+    php::detail::StringSpan operator()(zend_string *, php::detail::StringSpan input) const {
         return php::detail::trimSpan(input, mode, [this](unsigned char byte) {
             return mask ? mask->bytes[byte] != 0 : php::detail::defaultTrimByte(byte);
         });
@@ -705,14 +736,16 @@ struct TypePhpSubstrSpan {
     php::Int offset;
     std::optional<php::Int> length = std::nullopt;
 
-    php::detail::StringSpan operator()(php::detail::StringSpan input) const {
+    bool valid(const zend_string *) const { return true; }
+
+    php::detail::StringSpan operator()(zend_string *, php::detail::StringSpan input) const {
         return php::detail::substringSpan(input, offset, length);
     }
 };
 
 static inline bool typephp_try_trim_in_place(php::Variant &subject, int mode, const php::fn::TrimMask *mask = nullptr) {
     auto *s = typephp_try_writable_string(subject);
-    return s && typephp_keep_string_span(subject, s, TypePhpTrimSpan{mode, mask}({ZSTR_VAL(s), ZSTR_LEN(s)}));
+    return s && typephp_keep_string_span(subject, s, TypePhpTrimSpan{mode, mask}(s, {ZSTR_VAL(s), ZSTR_LEN(s)}));
 }
 
 // A small map can use the existing case conversion and sparse byte search.
@@ -763,47 +796,66 @@ struct TypePhpByteMap {
     }
 };
 
-// Every step reads the current subrange of the original buffer. Only the
-// final range is moved or mapped, after all borrowed spans have been read.
-template <typename... Steps>
-static inline bool typephp_try_string_chain_in_place(php::Variant &subject, const TypePhpByteMap *mapping,
-                                                    const Steps &...steps) {
-    auto *s = typephp_try_writable_string(subject);
-    if (!s) {
-        return false;
-    }
-    php::detail::StringSpan span{ZSTR_VAL(s), ZSTR_LEN(s)};
-    ((span = steps(span)), ...);
-    if (!mapping) {
-        return typephp_keep_string_span(subject, s, span);
-    }
-    const auto &map = *mapping;
+// Intermediate maps stay at the current offset. Only the last map may
+// compact the result to the beginning of the string.
+static inline void typephp_map_span(zend_string *s, php::detail::StringSpan span, const TypePhpByteMap &map, char *out) {
     if (map.base != TypePhpByteMap::Base::Table) {
-        typephp_keep_string_span(subject, s, span);
         if (!span.length) {
-            return true;
+            return;
         }
-        s = Z_STR_P(subject.ptr());
+        if (span.data != out) {
+            std::memmove(out, span.data, span.length);
+        }
         if (map.base != TypePhpByteMap::Base::Identity) {
             zend_string_forget_hash_val(s);
             if (map.base == TypePhpByteMap::Base::Lower) {
-                zend_str_tolower(ZSTR_VAL(s), ZSTR_LEN(s));
+                zend_str_tolower(out, span.length);
             } else {
-                zend_str_toupper(ZSTR_VAL(s), ZSTR_LEN(s));
+                zend_str_toupper(out, span.length);
             }
         }
         for (size_t i = 0; i < map.count; ++i) {
             const auto key = map.keys[i];
-            typephp_replace_byte_in_place(s, static_cast<char>(key), map.bytes[key]);
+            typephp_replace_byte_in_place(s, out, out + span.length, static_cast<char>(key), map.bytes[key]);
         }
-        return true;
+        return;
     }
     // The source starts at or after the destination, so forward writes are safe.
-    char *out = ZSTR_VAL(s);
     for (size_t i = 0; i < span.length; ++i) {
         out[i] = map.bytes[static_cast<unsigned char>(span.data[i])];
     }
-    typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
+    zend_string_forget_hash_val(s);
+}
+
+struct TypePhpMapSpan {
+    const TypePhpByteMap &map;
+
+    bool valid(const zend_string *) const { return true; }
+
+    php::detail::StringSpan operator()(zend_string *s, php::detail::StringSpan span) const {
+        typephp_map_span(s, span, map, typephp_span_start(s, span));
+        return span;
+    }
+};
+
+// Validate the complete chain before writing any byte. A late rejection
+// must still see the original input on the ordinary PHP path.
+template <typename... Steps>
+static inline bool typephp_try_string_chain_in_place(php::Variant &subject, const TypePhpByteMap *mapping,
+                                                    const Steps &...steps) {
+    auto *s = typephp_try_writable_string(subject);
+    if (!s || !(steps.valid(s) && ...)) {
+        return false;
+    }
+    php::detail::StringSpan span{ZSTR_VAL(s), ZSTR_LEN(s)};
+    ((span = steps(s, span)), ...);
+    if (!mapping) {
+        return typephp_keep_string_span(subject, s, span);
+    }
+    typephp_map_span(s, span, *mapping, ZSTR_VAL(s));
+    if (span.length != ZSTR_LEN(s)) {
+        typephp_finish_string_write(subject, s, ZSTR_LEN(s), span.length);
+    }
     return true;
 }
 
