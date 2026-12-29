@@ -168,7 +168,7 @@ static zend_always_inline void typephp_copy_for_write(php::Array &to, const php:
         if (src != dst && GC_REFCOUNT(dst) == 1 && !(GC_FLAGS(dst) & IS_ARRAY_IMMUTABLE) &&
             HT_IS_PACKED(dst) && HT_IS_PACKED(src) && HT_IS_WITHOUT_HOLES(dst) && HT_IS_WITHOUT_HOLES(src) &&
             !HT_HAS_ITERATORS(dst) && !HT_HAS_ITERATORS(src) && dst->pDestructor == ZVAL_PTR_DTOR &&
-            src->pDestructor == ZVAL_PTR_DTOR && dst->nNumUsed == src->nNumUsed && src->nNumUsed <= 64 &&
+            src->pDestructor == ZVAL_PTR_DTOR && dst->nNumUsed >= src->nNumUsed && dst->nNumUsed <= 64 &&
             src->nInternalPointer < src->nNumUsed && src->nTableSize == dst->nTableSize) {
             const auto count = src->nNumUsed;
             uint32_t i = 0;
@@ -177,8 +177,18 @@ static zend_always_inline void typephp_copy_for_write(php::Array &to, const php:
                     break;
                 }
             }
-            if (i == count) {
+            // A previous append may have left a longer destination. Only
+            // discard its tail when none of those slots needs destruction.
+            if (i != count) {
+                to = from;
+                return;
+            }
+            while (i < dst->nNumUsed && Z_TYPE(dst->arPacked[i]) <= IS_DOUBLE) {
+                ++i;
+            }
+            if (i == dst->nNumUsed) {
                 memcpy(dst->arPacked, src->arPacked, count * sizeof(zval));
+                dst->nNumUsed = dst->nNumOfElements = count;
                 dst->nNextFreeElement = src->nNextFreeElement;
                 dst->nInternalPointer = src->nInternalPointer;
                 return;
@@ -482,6 +492,43 @@ static zend_always_inline php::Int typephp_push_property(
     return count ? count : fallback();
 }
 
+template <typename Key, typename Fallback>
+static zend_always_inline bool typephp_property_key_exists(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, const Key &key, Fallback fallback) {
+    const auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    return property ? php::detail::findDim(Z_ARRVAL_P(property), key) != nullptr : fallback();
+}
+
+// Strict comparison with an integer cannot invoke user code, so no copy
+// of the array is needed even when it contains objects or references.
+template <typename Fallback>
+static zend_always_inline bool typephp_property_contains_int(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int needle, Fallback fallback) {
+    const auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    if (!property) {
+        return fallback();
+    }
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(property), item) {
+        ZVAL_DEREF(item);
+        if (Z_TYPE_P(item) == IS_LONG && Z_LVAL_P(item) == needle) {
+            return true;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return false;
+}
+
+static zend_always_inline const zval *typephp_probe_property_count_offset(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int distance) {
+    auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    if (!property) {
+        return nullptr;
+    }
+    // Numeric offset, not the last insertion. Preserve holes and string keys.
+    const php::Int count = zend_hash_num_elements(Z_ARRVAL_P(property));
+    return php::detail::probeDim(property, count - distance);
+}
+
 template <typename Fallback>
 static zend_always_inline php::Array typephp_property_values(
     const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, Fallback fallback) {
@@ -777,7 +824,7 @@ static inline bool typephp_try_update_references(php::Array &source, php::Varian
 
 // Compound assignment must report missing keys, and overflow may change
 // the result type. Only commit an existing integer after both checks.
-template <bool Subtract, typename Key>
+template <bool (*Operation)(php::Int, php::Int, php::Int *), typename Key>
 static zend_always_inline bool typephp_try_adjust_property_index(
     const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, const Key &key, php::Int amount) {
     auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
@@ -786,12 +833,19 @@ static zend_always_inline bool typephp_try_adjust_property_index(
         return false;
     }
     php::Int result;
-    if (Subtract ? php::detail::intSubOverflow(Z_LVAL_P(slot), amount, &result)
-                 : php::detail::intAddOverflow(Z_LVAL_P(slot), amount, &result)) {
+    if (Operation(Z_LVAL_P(slot), amount, &result)) {
         return false;
     }
     Z_LVAL_P(slot) = result;
     return true;
+}
+
+// Older generated code selects addition or subtraction with a boolean.
+template <bool Subtract, typename Key>
+static zend_always_inline bool typephp_try_adjust_property_index(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, const Key &key, php::Int amount) {
+    return typephp_try_adjust_property_index<Subtract ? php::detail::intSubOverflow : php::detail::intAddOverflow>(
+        receiver, expected, offset, key, amount);
 }
 
 // A variable key is read at assignment time, after capturing the RHS.

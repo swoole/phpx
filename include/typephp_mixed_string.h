@@ -164,6 +164,8 @@ PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::Str
                                          const php::Variant &subject);
 PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
                                          const php::Variant &subject, php::Reference *matches);
+PHPX_API php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
+                                         const php::Variant &subject, php::Array &matches);
 
 // Keep large allocations, invalid counts and overflow on the ordinary path.
 // The small-result limit matches the compiler's literal repeat folding budget.
@@ -185,6 +187,23 @@ static inline php::Int typephp_substr_replace_length(const php::String &source, 
         zend_error_noreturn(E_ERROR, "String size overflow");
     }
     return static_cast<php::Int>(retained + replacement.length());
+}
+
+static inline php::String typephp_substr_replace(const php::String &source, const php::String &replacement,
+                                                 php::Int offset, std::optional<php::Int> length = std::nullopt) {
+    const auto span = php::detail::substringSpan(source.str(), offset, length);
+    const size_t prefix = span.data - source.data();
+    const size_t retained = source.length() - span.length;
+    if (UNEXPECTED(replacement.length() > ZSTR_MAX_LEN - retained)) {
+        zend_error_noreturn(E_ERROR, "String size overflow");
+    }
+    auto *result = zend_string_alloc(retained + replacement.length(), false);
+    auto *out = ZSTR_VAL(result);
+    memcpy(out, source.data(), prefix);
+    memcpy(out + prefix, replacement.data(), replacement.length());
+    memcpy(out + prefix + replacement.length(), span.data + span.length, retained - prefix);
+    out[ZSTR_LEN(result)] = '\0';
+    return php::String(result, php::Ctor::Move);
 }
 
 // Only borrow the string when the argument already has the required type.
@@ -561,6 +580,16 @@ static inline php::Variant typephp_mixed_replace(TypePhpBuiltinResolver resolve,
     }
     return php::String(php_str_to_str(Z_STRVAL_P(slot), Z_STRLEN_P(slot), search.data(), search.length(),
                                       replacement.data(), replacement.length()), php::Ctor::Move);
+}
+
+template <typename Fallback>
+static inline php::Variant typephp_replace_needle(TypePhpBuiltinResolver resolve, const zval *needle,
+                                                 const php::String &replacement, const php::String &subject,
+                                                 Fallback fallback) {
+    if (!needle || Z_TYPE_P(needle) != IS_STRING) {
+        return fallback();
+    }
+    return typephp_mixed_replace(resolve, php::String(Z_STR_P(needle)), replacement, subject);
 }
 
 enum class TypePhpStringTransform { Trim, Lower, Upper, LowerFirst, UpperFirst };

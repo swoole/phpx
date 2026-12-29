@@ -336,6 +336,16 @@ static zend_always_inline bool typephp_try_read_integer(php::Int &out, const php
     return true;
 }
 
+static zend_always_inline bool typephp_try_read_integer(php::Int &out, const php::Object &receiver,
+                                                        zend_class_entry *expected, uint32_t offset, php::Int fallback) {
+    const auto *slot = php::detail::plainProperty<false>(receiver.const_ptr(), expected, offset);
+    if (!slot || EG(exception) || (Z_TYPE_P(slot) != IS_LONG && Z_TYPE_P(slot) != IS_NULL)) {
+        return false;
+    }
+    out = Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : fallback;
+    return true;
+}
+
 // The step touches only the temporary accumulator. On a guard miss the
 // original loop starts with all bindings intact, even after a continue.
 template <typename Step>
@@ -1188,6 +1198,19 @@ static inline bool typephp_empty_dim(const php::Variant &base, const Keys &...ke
         return php::empty(base, {{php::ArrayDimFetch, php::Variant(keys)}...});
     }
     return !zend_is_true(value);
+}
+
+template <typename Key>
+static zend_always_inline bool typephp_try_snapshot_integer(php::Variant &out, const php::Array &array,
+                                                            const Key &key, php::Int fallback) {
+    if (EG(exception) || Z_TYPE_P(out.ptr()) > IS_DOUBLE) {
+        return false;
+    }
+    const auto term = typephp_integer_dim(php::detail::probeDim(array.const_ptr(), key), {fallback, true});
+    if (term.valid) {
+        ZVAL_LONG(out.ptr(), term.value);
+    }
+    return term.valid;
 }
 
 template <typename... Keys>

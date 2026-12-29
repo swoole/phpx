@@ -462,15 +462,17 @@ php::Variant typephp_preg_match(zend_function *function, const php::String &patt
 
 // Overwriting a previous match must not invoke destructors while PCRE
 // borrows its input. Aliased or typed references also require Zend binding.
-static bool plainMatchOutput(php::Reference *matches) {
+static bool plainMatchOutput(const zval *matches) {
     if (!matches) {
         return true;
     }
-    const auto *ref = matches->const_ptr();
-    if (!Z_ISREF_P(ref) || Z_REFCOUNT_P(ref) != 1 || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(ref))) {
-        return false;
+    const auto *old = matches;
+    if (Z_ISREF_P(matches)) {
+        if (Z_REFCOUNT_P(matches) != 1 || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(matches))) {
+            return false;
+        }
+        old = Z_REFVAL_P(matches);
     }
-    const auto *old = Z_REFVAL_P(ref);
     if (Z_TYPE_P(old) <= IS_STRING) {
         return true;
     }
@@ -496,8 +498,8 @@ static bool plainMatchOutput(php::Reference *matches) {
 
 // A cache miss must leave the output and preg_last_error() untouched.
 // Borrow the subject only for a cached match that cannot call back into PHP.
-bool typephp_try_preg_match(zend_function *function, const php::String &pattern, zend_string *subject,
-                            zval *result, php::Reference *matches) {
+static bool tryCachedMatch(zend_function *function, const php::String &pattern, zend_string *subject,
+                           zval *result, zval *matches) {
 #if !defined(PHPX_NANO) && PHP_VERSION_ID >= 80400 && PHP_VERSION_ID < 80600
     // pcre_get_compiled_regex_cache_ex prefixes the key for non-C locales.
     if (EXPECTED(!BG(ctype_string) && !zend_execute_internal && !ZEND_OBSERVER_ENABLED &&
@@ -506,7 +508,7 @@ bool typephp_try_preg_match(zend_function *function, const php::String &pattern,
         auto *entry = static_cast<pcre_cache_entry *>(zend_hash_find_ptr(&PCRE_G(pcre_cache), pattern.str()));
         if (EXPECTED(entry != nullptr && !EG(exception) && plainMatchOutput(matches))) {
             php_pcre_pce_incref(entry);
-            php_pcre_match_impl(entry, subject, result, matches ? matches->ptr() : nullptr, false, 0, 0);
+            php_pcre_match_impl(entry, subject, result, matches, false, 0, 0);
             php_pcre_pce_decref(entry);
             php::throwErrorIfOccurred();
             return true;
@@ -514,6 +516,29 @@ bool typephp_try_preg_match(zend_function *function, const php::String &pattern,
     }
 #endif
     return false;
+}
+
+bool typephp_try_preg_match(zend_function *function, const php::String &pattern, zend_string *subject,
+                            zval *result, php::Reference *matches) {
+    if (matches && !Z_ISREF_P(matches->const_ptr())) {
+        return false;
+    }
+    return tryCachedMatch(function, pattern, subject, result, matches ? matches->ptr() : nullptr);
+}
+
+php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
+                                const php::Variant &subject, php::Array &matches) {
+    const auto *input = subject.unwrap_ptr();
+    if (Z_TYPE_P(input) == IS_STRING && Z_TYPE_P(matches.ptr()) == IS_ARRAY) {
+        php::Variant result;
+        if (tryCachedMatch(function, pattern, Z_STR_P(input), result.ptr(), matches.ptr())) {
+            return result;
+        }
+    }
+    php::RefWrap<php::Array> bridge(matches);
+    auto result = php::call(function, php::VarList{pattern, subject, &bridge.ref()});
+    bridge.commit();
+    return result;
 }
 
 php::Variant typephp_preg_match(zend_function *function, const php::String &pattern,
