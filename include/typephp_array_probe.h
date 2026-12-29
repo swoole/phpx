@@ -860,6 +860,76 @@ static zend_always_inline TypePhpIntegerTerm typephp_cast_length(
     return {typephp_integer_length(Z_LVAL_P(value)), true};
 }
 
+// Only plain strings and integers can bypass the ordinary conversions.
+static inline bool typephp_add_join_length(size_t &bytes, size_t separator, TypePhpIntegerTerm part) {
+    if (!part.valid || separator > ZSTR_MAX_LEN - bytes ||
+        static_cast<size_t>(part.value) > ZSTR_MAX_LEN - bytes - separator) {
+        return false;
+    }
+    bytes += separator + part.value;
+    return true;
+}
+
+template <typename Fallback>
+static inline php::Int typephp_implode_length(size_t width, const zval *array, Fallback fallback) {
+    if (!array || EG(exception)) {
+        return fallback();
+    }
+    size_t bytes = 0, separator = 0;
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(array), entry) {
+        if (!typephp_add_join_length(bytes, separator, typephp_cast_length(entry))) {
+            return fallback();
+        }
+        separator = width;
+    } ZEND_HASH_FOREACH_END();
+    return static_cast<php::Int>(bytes);
+}
+
+template <typename Fallback>
+static inline php::Int typephp_implode_length(size_t width, std::initializer_list<TypePhpIntegerTerm> parts,
+                                             Fallback fallback) {
+    size_t bytes = 0, separator = 0;
+    for (auto part : parts) {
+        if (!typephp_add_join_length(bytes, separator, part)) {
+            return fallback();
+        }
+        separator = width;
+    }
+    return static_cast<php::Int>(bytes);
+}
+
+static inline bool typephp_try_sum_lookups(const php::Array &keys, const php::Array &map, php::Int missing,
+                                            php::Int &sum, php::Variant &target) {
+    if (!keys.isArray() || !map.isArray() || Z_TYPE_P(target.ptr()) > IS_STRING || EG(exception)) {
+        return false;
+    }
+    auto *table = keys.array();
+    if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table)) {
+        return false;
+    }
+    php::Int total = sum;
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        const auto *key = &table->arPacked[i];
+        if (Z_TYPE_P(key) != IS_STRING && Z_TYPE_P(key) != IS_LONG) {
+            return false;
+        }
+        const auto *slot = Z_TYPE_P(key) == IS_LONG ? php::detail::findDim(map.array(), Z_LVAL_P(key))
+                                                    : php::detail::findStringOffset(map.array(), Z_STR_P(key));
+        if (slot && Z_TYPE_P(slot) > IS_NULL && Z_TYPE_P(slot) != IS_LONG) {
+            return false;
+        }
+        if (php::detail::intAddOverflow(total, slot && Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : missing, &total)) {
+            return false;
+        }
+    }
+    if (table->nNumUsed) {
+        php::detail::tryAssignPlainValue(target.ptr(), &table->arPacked[table->nNumUsed - 1]);
+        sum = total;
+    }
+    return true;
+}
+
 static inline bool typephp_try_sum_lengths(const php::Array &source, php::Int &sum, php::Variant &target) {
     if (!source.isArray() || Z_TYPE_P(target.ptr()) > IS_STRING || EG(exception)) {
         return false;
@@ -886,12 +956,15 @@ static zend_always_inline const zval *typephp_probe_integer_dim(const php::Array
     return php::detail::probeDim(base.const_ptr(), keys...);
 }
 
-static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php::Variant &array) {
-    auto *slot = array.unwrap_ptr();
-    if (Z_TYPE_P(slot) != IS_ARRAY || HT_FLAGS(Z_ARRVAL_P(slot)) & HASH_FLAG_HAS_EMPTY_IND) {
+static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const zval *slot) {
+    if (!slot || Z_TYPE_P(slot) != IS_ARRAY || HT_FLAGS(Z_ARRVAL_P(slot)) & HASH_FLAG_HAS_EMPTY_IND) {
         return {0, false};
     }
     return {static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(slot))), true};
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php::Variant &array) {
+    return typephp_array_count_term(array.unwrap_ptr());
 }
 
 template <typename Fallback>
@@ -936,6 +1009,36 @@ static zend_always_inline php::Int typephp_cast_dim_int(const zval *value, Fallb
         return fallback();
     }
     return zval_get_long(value);
+}
+
+static zend_always_inline bool typephp_exact_child(const php::Variant &receiver, zend_class_entry *owner,
+                                                uint32_t offset, zend_class_entry *expected) {
+    const auto *child = php::detail::plainProperty<false>(receiver.const_ptr(), owner, offset);
+    return child && Z_TYPE_P(child) == IS_OBJECT && Z_OBJCE_P(child) == expected &&
+           Z_OBJ_HT_P(child)->get_method == zend_std_get_method &&
+           !(OBJ_EXTRA_FLAGS(Z_OBJ_P(child)) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY));
+}
+
+// Build privately so a late type or handler mismatch cannot expose partial results.
+template <typename Key, typename Fallback>
+static inline php::Array typephp_map_property_index(const php::Array &source, zend_class_entry *owner,
+        uint32_t offset, const Key &key, php::Int missing, Fallback fallback) {
+    const auto *table = source.isArray() ? source.array() : nullptr;
+    if (!table || !HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || EG(exception)) {
+        return fallback();
+    }
+    auto result = php::Array::adoptArray(zend_new_array(table->nNumUsed));
+    for (uint32_t i = 0; i < table->nNumUsed; ++i) {
+        const auto *field = php::detail::plainProperty<false>(&table->arPacked[i], owner, offset);
+        const auto *slot = field ? php::detail::probeDim(field, key) : nullptr;
+        if (!slot || (Z_TYPE_P(slot) > IS_NULL && Z_TYPE_P(slot) != IS_LONG)) {
+            return fallback();
+        }
+        zval element;
+        ZVAL_LONG(&element, Z_TYPE_P(slot) == IS_LONG ? Z_LVAL_P(slot) : missing);
+        zend_hash_next_index_insert_new(result.array(), &element);
+    }
+    return result;
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slot,
@@ -1707,7 +1810,7 @@ static inline php::Int typephp_count_common_keys(const php::Array &first, const 
     return count;
 }
 
-template <typename... Keys>
+template <php::Int Mask = -1, typename... Keys>
 static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, php::Int end, php::Int &sum,
                                          const Keys &...keys) {
     const auto *value = source.const_ptr();
@@ -1724,7 +1827,7 @@ static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cur
     auto total = sum;
     for (auto i = cursor; i < end; ++i) {
         const auto *slot = &table->arPacked[i];
-        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+        if (Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, Z_LVAL_P(slot) & Mask, &total)) {
             return false;
         }
     }
@@ -1733,11 +1836,11 @@ static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cur
     return true;
 }
 
-template <typename... Keys>
+template <php::Int Mask = -1, typename... Keys>
 static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cursor, const php::Array &limit,
                                          php::Int &sum, const Keys &...keys) {
     const auto end = typephp_array_count_term(limit);
-    return end.valid && typephp_try_sum_range(source, cursor, end.value, sum, keys...);
+    return end.valid && typephp_try_sum_range<Mask>(source, cursor, end.value, sum, keys...);
 }
 
 // isset() stops at the first hole or null. A packed table may still have

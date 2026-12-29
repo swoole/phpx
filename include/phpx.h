@@ -3428,17 +3428,18 @@ class ForeachIterator {
     Reference valueRef();
     void assignValueRef(Variant &target);
     bool nextValueRef(Variant &target) {
-        if (!next()) {
-            return false;
-        }
-        bindCurrentReference(target);
-        return true;
+        return nextReference(nullptr, target);
     }
 
     bool nextKeyValueRef(Variant &keyTarget, Variant &valueTarget) {
+        return nextReference(&keyTarget, valueTarget);
+    }
+
+  private:
+    bool nextReference(Variant *keyTarget, Variant &valueTarget) {
         // Only plain integer key writes can precede binding without invoking
         // user code. Consult Zend's live position on every iteration.
-        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && Z_TYPE_P(keyTarget.ptr()) <= IS_DOUBLE &&
+        if (by_ref_ && mode_ == Mode::HashTable && !plain_object_ && (!keyTarget || Z_TYPE_P(keyTarget->ptr()) <= IS_DOUBLE) &&
             hash_iterator_ != UINT32_MAX && EG(ht_iterators)[hash_iterator_].ht == hash_table_ && HT_IS_PACKED(hash_table_) && !EG(exception)) {
             auto &pos = EG(ht_iterators)[hash_iterator_].pos;
             while (pos < hash_table_->nNumUsed) {
@@ -3450,7 +3451,9 @@ class ForeachIterator {
                 key_ready_ = false;
                 current_position_ = pos++;
                 value_ = slot;
-                ZVAL_LONG(keyTarget.ptr(), current_position_);
+                if (keyTarget) {
+                    ZVAL_LONG(keyTarget->ptr(), current_position_);
+                }
                 bindCurrentReference(valueTarget);
                 return true;
             }
@@ -3460,12 +3463,13 @@ class ForeachIterator {
         if (!next()) {
             return false;
         }
-        keyTarget = key();
+        if (keyTarget) {
+            *keyTarget = key();
+        }
         bindCurrentReference(valueTarget);
         return true;
     }
 
-  private:
     void bindCurrentReference(Variant &target) {
         // Only a real array slot can be wrapped directly. Dropping the
         // previous binding must not invoke a destructor or a property hook.

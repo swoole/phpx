@@ -2229,6 +2229,48 @@ class IntegerPropertyCache final {
         return true;
     }
 
+    // A previous by-reference traversal may have already wrapped every element.
+    // Validate the entire update before writing. The same object may occur in
+    // every bucket, so bound the total adjustment, not just a single step.
+    template <bool Subtract>
+    inline bool tryAdjustReferences(Array &source, Variant &target, const String &member, Int amount) {
+        if (!source.isArray() || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception)) {
+            return false;
+        }
+        auto *table = source.array();
+        const auto count = table->nNumUsed;
+        Int bound;
+        if (!count || GC_REFCOUNT(table) != 1 || !HT_IS_PACKED(table) || HT_HAS_ITERATORS(table) ||
+            !HT_IS_WITHOUT_HOLES(table) || detail::intMulOverflow(amount, count, &bound)) {
+            return false;
+        }
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto *item = &table->arPacked[i];
+            if (!Z_ISREF_P(item) || Z_REFCOUNT_P(item) != 1 || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(item))) {
+                return false;
+            }
+            auto *object = Z_REFVAL_P(item);
+            const auto *slot = lookup<true>(object, member);
+            Int limit;
+            if (!slot || (Subtract ? detail::intSubOverflow(Z_LVAL_P(slot), bound, &limit)
+                                   : detail::intAddOverflow(Z_LVAL_P(slot), bound, &limit))) {
+                return false;
+            }
+            const auto current = (Z_OBJCE_P(object) == ce_ ? info_ : other_info_)->offset;
+            if (i && current != offset) {
+                return false;
+            }
+            offset = current;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            auto *slot = OBJ_PROP(Z_OBJ_P(Z_REFVAL(table->arPacked[i])), offset);
+            Z_LVAL_P(slot) = Subtract ? Z_LVAL_P(slot) - amount : Z_LVAL_P(slot) + amount;
+        }
+        target.rebindReference(Variant(&table->arPacked[count - 1], Ctor::CopyRef));
+        return true;
+    }
+
     zend_always_inline void write(const Variant &receiver, const String &member, Int value) {
         if (auto *slot = lookup<true>(receiver.const_ptr(), member)) {
             ZVAL_LONG(slot, value);

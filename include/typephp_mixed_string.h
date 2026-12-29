@@ -18,6 +18,15 @@ extern "C" {
 #include <ext/standard/url.h>
 }
 
+template <bool Reverse>
+static zend_always_inline php::Variant typephp_find_string(const zend_string *source, const zend_string *needle) {
+    const std::string_view text(ZSTR_VAL(source), ZSTR_LEN(source));
+    const std::string_view search(ZSTR_VAL(needle), ZSTR_LEN(needle));
+    const auto pos = search.size() == 1 ? (Reverse ? text.rfind(search.front()) : text.find(search.front()))
+                                        : (Reverse ? text.rfind(search) : text.find(search));
+    return pos == std::string_view::npos ? php::Variant(false) : php::Variant(static_cast<php::Int>(pos));
+}
+
 // The compiler has proved a one-byte needle. Keep offset diagnostics in strpos.
 static zend_always_inline php::Variant typephp_strpos_byte(
     const php::String &source, const php::String &needle, php::Int offset) {
