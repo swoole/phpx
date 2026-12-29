@@ -146,6 +146,21 @@ TEST(std_math, abs) {
     ASSERT_TRUE(fn::abs(minInt).isFloat());
 }
 
+TEST(std_math, capped_abs_matches_both_zend_operand_orders) {
+    const Int inputs[] = {ZEND_LONG_MIN, ZEND_LONG_MIN + 1, -101, -100, -99, -1, 0, 1, 99, 100, 101, ZEND_LONG_MAX};
+    for (Int input : inputs) {
+        const auto magnitude = call("abs", {Variant(input)});
+        for (Int limit : {Int{0}, Int{1}, Int{100}, Int{ZEND_LONG_MAX / 2}}) {
+            const auto left = call("min", {magnitude, Variant(limit)});
+            const auto right = call("min", {Variant(limit), magnitude});
+            ASSERT_TRUE(left.isInt());
+            ASSERT_TRUE(right.isInt());
+            EXPECT_EQ(fn::cappedAbs(input, limit), left.toInt());
+            EXPECT_EQ(fn::cappedAbs(input, limit), right.toInt());
+        }
+    }
+}
+
 TEST(std_math, pow) {
     var e = 3;
     var d = 4;

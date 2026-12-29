@@ -44,6 +44,16 @@ inline Float abs(Float v) {
     return std::fabs(v);
 }
 
+// The compiler proves the integer limit compares strictly below
+// abs(PHP_INT_MIN). Never negate the unrepresentable signed minimum.
+inline Int cappedAbs(Int value, Int limit) {
+    if (UNEXPECTED(value == ZEND_LONG_MIN)) {
+        return limit;
+    }
+    const Int magnitude = value < 0 ? -value : value;
+    return magnitude < limit ? magnitude : limit;
+}
+
 // round(mixed $num, int $precision = 0, int $mode = PHP_ROUND_HALF_UP): float
 Float round(const Variant &value, Int precision = 0, Int mode = PHP_ROUND_HALF_UP);
 
