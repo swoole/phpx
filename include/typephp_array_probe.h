@@ -162,6 +162,81 @@ static inline zval *findDim(HashTable *table, const String &key) {
     return findStringOffset(table, key.str());
 }
 
+enum class FilterResult { Values, Keys, Count, Column };
+
+// The compiler supplies a pure predicate. A negative result means the
+// original PHP expression must handle a conversion, warning or callback.
+template <FilterResult Mode, typename Predicate, typename Fallback, typename Key = Int>
+inline auto filterRows(const Array &source, Predicate accept, Fallback fallback, const Key &column = 0) {
+    if (source.isArray()) {
+        std::conditional_t<Mode == FilterResult::Count, Int, Array> output{};
+        bool valid = true;
+        zend_ulong index;
+        zend_string *key;
+        zval *item;
+        ZEND_HASH_FOREACH_KEY_VAL(source.array(), index, key, item) {
+            const int keep = accept(item);
+            if (UNEXPECTED(keep < 0)) {
+                valid = false;
+                break;
+            }
+            if (!keep) {
+                continue;
+            }
+            if constexpr (Mode == FilterResult::Count) {
+                ++output;
+            } else {
+                zval value;
+                if constexpr (Mode == FilterResult::Keys) {
+                    if (key) {
+                        ZVAL_STR_COPY(&value, key);
+                    } else {
+                        ZVAL_LONG(&value, static_cast<Int>(index));
+                    }
+                } else if constexpr (Mode == FilterResult::Column) {
+                    if (UNEXPECTED(Z_TYPE_P(item) != IS_ARRAY)) {
+                        valid = false;
+                        break;
+                    }
+                    auto *field = findDim(Z_ARRVAL_P(item), column);
+                    if (!field) {
+                        continue;
+                    }
+                    if (UNEXPECTED(Z_TYPE_P(field) >= IS_REFERENCE)) {
+                        valid = false;
+                        break;
+                    }
+                    ZVAL_COPY(&value, field);
+                } else {
+                    ZVAL_COPY(&value, item);
+                }
+                zend_hash_next_index_insert_new(output.array(), &value);
+            }
+        } ZEND_HASH_FOREACH_END();
+        if (valid) {
+            return output;
+        }
+    }
+    // Release partially collected values before invoking the original callback.
+    return fallback();
+}
+
+template <typename Project, typename Fallback>
+inline Variant sumMappedIntegers(const Array &source, Project project, Fallback fallback) {
+    if (UNEXPECTED(!source.isArray())) {
+        return fallback();
+    }
+    Int sum = 0;
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(source.array(), item) {
+        Int mapped;
+        if (UNEXPECTED(!project(item, mapped) || intAddOverflow(sum, mapped, &sum))) {
+            return fallback();
+        }
+    } ZEND_HASH_FOREACH_END();
+    return sum;
+}
+
 // A missing bucket is a definitive miss. A non-array requires the original
 // walker (string offsets, ArrayAccess), before any user code has executed.
 template <typename Key, typename... Rest>
