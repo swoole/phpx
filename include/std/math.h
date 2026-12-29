@@ -311,6 +311,21 @@ inline Variant octdec(const String &s) {
     return Variant(&ret, Ctor::Move);
 }
 
+template <unsigned Bits>
+inline Variant base_round_trip(Int value) {
+    static_assert(Bits == 1 || Bits == 3 || Bits == 4);
+    if (value >= 0) {
+        return Variant(value);
+    }
+    if constexpr (Bits == 4) {
+        return hexdec(dechex(value));
+    } else if constexpr (Bits == 3) {
+        return octdec(decoct(value));
+    } else {
+        return bindec(decbin(value));
+    }
+}
+
 // Append the shortest unsigned digit sequence, including one digit for zero.
 // Delegate negative inputs and promoted results to Zend for its exact rounding.
 template <unsigned Bits>

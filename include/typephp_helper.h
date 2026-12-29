@@ -2305,12 +2305,42 @@ class IntegerPropertyCache final {
         typephp_write_property_scoped(base.get(key), member, Variant(value), nullptr);
     }
 
-    zend_always_inline bool tryStoreIndex(const Array &base, Int key, const String &member,
-                                          const detail::ArrayDimAssignment &operands) {
+    zend_always_inline zval *writableArrayAt(const Array &base, Int key, const String &member) {
         auto *object = detail::probeDim(base.const_ptr(), key);
         auto *field = lookup<true, IS_ARRAY>(object, member);
-        return field && Z_OBJ_HT_P(object)->get_property_ptr_ptr == zend_std_get_property_ptr_ptr &&
-            detail::exclusiveArray(field) &&
+        return field && Z_OBJ_HT_P(object)->get_property_ptr_ptr == zend_std_get_property_ptr_ptr ? field : nullptr;
+    }
+
+    template <typename Key>
+    zend_always_inline const zval *probeIndexAt(const Array &base, Int key, const String &member, const Key &index) {
+        const auto *entry = detail::probeDim(base.const_ptr(), key);
+        if (!entry || Z_TYPE_P(entry) != IS_OBJECT || Z_OBJ_HT_P(entry)->has_property != zend_std_has_property) {
+            return nullptr;
+        }
+        if (auto *field = lookup<false, IS_ARRAY>(entry, member)) {
+            return detail::probeDim(field, index);
+        }
+        // A missing declared member is conclusive only for ordinary objects
+        // without dynamic properties, lazy initialization or magic accessors.
+        auto *obj = Z_OBJ_P(entry);
+        auto *ce = obj->ce;
+        if (!obj->properties && !ce->__isset && !ce->__get && obj->handlers->read_property == zend_std_read_property &&
+            !(OBJ_EXTRA_FLAGS(obj) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)) && !EG(exception) &&
+            !zend_hash_exists(&ce->properties_info, Z_STR_P(member.const_ptr()))) {
+            return php::undef();
+        }
+        return nullptr;
+    }
+
+    zend_always_inline const zval *columnInteger(const zval *entry, const String &member) {
+        const auto *slot = lookup<false>(entry, member);
+        return slot && Z_OBJ_HT_P(entry)->has_property == zend_std_has_property ? slot : nullptr;
+    }
+
+    zend_always_inline bool tryStoreIndex(const Array &base, Int key, const String &member,
+                                          const detail::ArrayDimAssignment &operands) {
+        auto *field = writableArrayAt(base, key, member);
+        return field && detail::exclusiveArray(field) &&
             typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid;
     }
 
@@ -2323,8 +2353,8 @@ class IntegerPropertyCache final {
         ZEND_HASH_FILL_PACKED(result) {
             for (uint32_t i = 0; i < rows->nNumUsed; ++i) {
                 const auto *entry = &rows->arPacked[i];
-                const auto *slot = lookup<false>(entry, member);
-                if (!slot || Z_OBJ_HT_P(entry)->has_property != zend_std_has_property) {
+                const auto *slot = columnInteger(entry, member);
+                if (!slot) {
                     zend_array_destroy(result);
                     return fallback();
                 }

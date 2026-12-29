@@ -22,10 +22,10 @@ static inline zval *findDim(HashTable *table, Int key) {
 
 static inline zval *findDim(HashTable *table, const String &key);
 
-// A failed probe has not invoked any user code. Let Zend handle objects,
-// conversions, warnings and overflow in the original two calls.
-template <typename Key, typename Fallback>
-inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback) {
+// A failed probe has not invoked user code. Replay both calls for magic
+// properties, conversions, warnings and overflow.
+template <typename Key, typename Fallback, typename Cache = std::nullptr_t>
+inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback, Cache cache = nullptr) {
     if (UNEXPECTED(!rows.isArray())) {
         return fallback();
     }
@@ -33,10 +33,17 @@ inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback) {
     zval *row;
     ZEND_HASH_FOREACH_VAL(rows.array(), row) {
         ZVAL_DEREF(row);
-        if (UNEXPECTED(Z_TYPE_P(row) != IS_ARRAY)) {
+        const zval *field;
+        if (Z_TYPE_P(row) == IS_ARRAY) {
+            field = findDim(Z_ARRVAL_P(row), key);
+        } else if constexpr (std::is_pointer_v<Cache>) {
+            field = cache->columnInteger(row, key);
+            if (!field) {
+                return fallback();
+            }
+        } else {
             return fallback();
         }
-        auto *field = findDim(Z_ARRVAL_P(row), key);
         if (field) {
             ZVAL_DEREF(field);
             if (UNEXPECTED(Z_TYPE_P(field) != IS_LONG || intAddOverflow(sum, Z_LVAL_P(field), &sum))) {
@@ -1629,9 +1636,10 @@ static inline SliceRange sliceRange(php::Int size, php::Int offset, Length... li
 
 // Never coerce or dereference elements during the probe. A failed operation
 // has no visible effects, so Zend can replay it with its original diagnostics.
-template <bool Product>
+template <bool Product, bool Reverse = false>
 static inline bool reduceIntegers(zend_array *table, SliceRange range, php::Int &total) {
-    for (uint32_t i = range.start; i < range.start + range.length; ++i) {
+    for (uint32_t n = 0; n < range.length; ++n) {
+        const auto i = range.start + (Reverse ? range.length - 1 - n : n);
         auto *value = HT_IS_PACKED(table) ? &table->arPacked[i] : &table->arData[i].val;
         if (Z_TYPE_P(value) != IS_LONG ||
             (Product ? php::detail::intMulOverflow(total, Z_LVAL_P(value), &total)
@@ -1645,7 +1653,8 @@ static inline bool reduceIntegers(zend_array *table, SliceRange range, php::Int 
 
 // All validation precedes the first mutation. Null, references, holes, live
 // iterators and overflow must run the original loop, including its stopping test.
-static inline bool typephp_try_shift_sum(php::Array &source, php::Variant &target, php::Int &sum) {
+template <bool Pop>
+static inline bool typephp_try_drain_sum(php::Array &source, php::Variant &target, php::Int &sum) {
     if (EG(exception) || Z_TYPE_P(source.ptr()) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE) {
         return false;
     }
@@ -1653,7 +1662,8 @@ static inline bool typephp_try_shift_sum(php::Array &source, php::Variant &targe
     auto total = sum;
     if (!HT_IS_PACKED(table) || !HT_IS_WITHOUT_HOLES(table) || HT_HAS_ITERATORS(table)
         || !table->nNumUsed || GC_REFCOUNT(table) != 1 || (GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)
-        || !typephp_detail::reduceIntegers<false>(table, {0, table->nNumUsed}, total)) {
+        || (Pop && table->nNextFreeElement != static_cast<zend_long>(table->nNumUsed))
+        || !typephp_detail::reduceIntegers<false, Pop>(table, {0, table->nNumUsed}, total)) {
         return false;
     }
     zend_hash_clean(table);
@@ -1661,6 +1671,11 @@ static inline bool typephp_try_shift_sum(php::Array &source, php::Variant &targe
     ZVAL_NULL(target.ptr());
     sum = total;
     return true;
+}
+
+// Also accept code emitted by compilers predating the shared drain helper.
+static inline bool typephp_try_shift_sum(php::Array &source, php::Variant &target, php::Int &sum) {
+    return typephp_try_drain_sum<false>(source, target, sum);
 }
 
 template <typename Resolve, typename... Length>
@@ -1997,6 +2012,37 @@ static inline bool typephp_try_sum_range(const php::Array &source, php::Int &cur
                                          php::Int &sum, const Keys &...keys) {
     const auto end = typephp_array_count_term(limit);
     return end.valid && typephp_try_sum_range<Mask>(source, cursor, end.value, sum, keys...);
+}
+
+// Keep the cursor on the first failed comparison. Never inspect a later
+// element or commit a partial sum before all visited values are validated.
+template <typename Predicate>
+static inline bool typephp_try_sum_prefix(const php::Array &source, php::Int &cursor, php::Int &sum,
+                                          php::Int bound, Predicate accept) {
+    if (!source.isArray() || cursor < 0 || &cursor == &sum || EG(exception)) {
+        return false;
+    }
+    auto *table = source.array();
+    if (!HT_IS_PACKED(table)) {
+        return false;
+    }
+    auto total = sum;
+    auto i = cursor;
+    for (; i < static_cast<php::Int>(table->nNumOfElements); ++i) {
+        const auto *slot = &table->arPacked[i];
+        if (Z_TYPE_P(slot) != IS_LONG) {
+            return false;
+        }
+        if (!accept(Z_LVAL_P(slot), bound)) {
+            break;
+        }
+        if (php::detail::intAddOverflow(total, Z_LVAL_P(slot), &total)) {
+            return false;
+        }
+    }
+    cursor = i;
+    sum = total;
+    return true;
 }
 
 // isset() stops at the first hole or null. A packed table may still have
