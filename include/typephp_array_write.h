@@ -518,6 +518,53 @@ static zend_always_inline bool typephp_property_contains_int(
     return false;
 }
 
+template <typename Fallback>
+static zend_always_inline php::Variant typephp_property_search_int(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int needle, Fallback fallback) {
+    const auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    if (!property) {
+        return fallback();
+    }
+    zend_ulong index;
+    zend_string *key;
+    zval *item;
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(property), index, key, item) {
+        ZVAL_DEREF(item);
+        if (Z_TYPE_P(item) == IS_LONG && Z_LVAL_P(item) == needle) {
+            return key ? php::Variant(key) : php::Variant(static_cast<php::Int>(index));
+        }
+    } ZEND_HASH_FOREACH_END();
+    return false;
+}
+
+template <typename Fallback>
+static zend_always_inline php::Int typephp_property_join_length(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, size_t separator, Fallback fallback) {
+    const auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    if (!property) {
+        return fallback();
+    }
+    auto *table = Z_ARRVAL_P(property);
+    const size_t count = zend_hash_num_elements(table);
+    if (count > 1 && separator > ZSTR_MAX_LEN / (count - 1)) {
+        return fallback();
+    }
+    size_t length = count > 1 ? separator * (count - 1) : 0;
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(table, item) {
+        ZVAL_DEREF(item);
+        if (Z_TYPE_P(item) != IS_LONG && Z_TYPE_P(item) != IS_STRING) {
+            return fallback();
+        }
+        const size_t bytes = Z_TYPE_P(item) == IS_LONG ? typephp_integer_length(Z_LVAL_P(item)) : Z_STRLEN_P(item);
+        if (UNEXPECTED(bytes > ZSTR_MAX_LEN - length)) {
+            return fallback();
+        }
+        length += bytes;
+    } ZEND_HASH_FOREACH_END();
+    return static_cast<php::Int>(length);
+}
+
 static zend_always_inline const zval *typephp_probe_property_count_offset(
     const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int distance) {
     auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
@@ -578,10 +625,8 @@ static zend_always_inline bool typephp_try_coalesce_property_index(
     return true;
 }
 
-static zend_always_inline TypePhpIntegerTerm typephp_store_property_index(
-    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
-    const php::Variant &key, const php::Variant &value) {
-    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+static zend_always_inline TypePhpIntegerTerm typephp_try_store_scalar_index(
+    zval *property, const php::Variant &key, const php::Variant &value) {
     if (property && value.isInt() && (key.isInt() || key.isString())) {
         auto *table = Z_ARRVAL_P(property);
         auto *slot = key.isInt() ? php::detail::findDim(table, Z_LVAL_P(key.const_ptr()))
@@ -596,6 +641,17 @@ static zend_always_inline TypePhpIntegerTerm typephp_store_property_index(
             zend_symtable_update(table, Z_STR_P(key.const_ptr()), &inserted);
             return {Z_LVAL_P(value.const_ptr()), true};
         }
+    }
+    return {0, false};
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_store_property_index(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset,
+    const php::Variant &key, const php::Variant &value) {
+    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+    auto stored = typephp_try_store_scalar_index(property, key, value);
+    if (stored.valid) {
+        return stored;
     }
     auto owner = php::copyValue(receiver);
     owner.attr(php::detail::arrayPropertyName(expected, offset), php::AttrMode::Update).item(key, true) = value;
@@ -617,10 +673,7 @@ static zend_always_inline TypePhpIntegerTerm typephp_store_property_index_cv(
 }
 
 // Do not destroy user values while borrowing an unpinned property slot.
-static zend_always_inline bool typephp_try_unset_property_key(const php::Variant &receiver,
-                                                              zend_class_entry *expected, uint32_t offset,
-                                                              zend_string *key) {
-    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+static zend_always_inline bool typephp_try_unset_scalar_key(zval *property, zend_string *key) {
     if (!property) {
         return false;
     }
@@ -633,6 +686,12 @@ static zend_always_inline bool typephp_try_unset_property_key(const php::Variant
         zend_symtable_del(table, key);
     }
     return true;
+}
+
+static zend_always_inline bool typephp_try_unset_property_key(const php::Variant &receiver,
+                                                              zend_class_entry *expected, uint32_t offset,
+                                                              zend_string *key) {
+    return typephp_try_unset_scalar_key(php::detail::propertyArray<true>(receiver, expected, offset), key);
 }
 
 // Capture CV keys after evaluating the RHS. The all-integer path is
@@ -782,7 +841,7 @@ static zend_always_inline bool typephp_try_update_property_index(const php::Vari
 // iterators and promotion to double require the ordinary by-reference loop.
 template <bool Subtract>
 static inline bool typephp_try_update_references(php::Array &source, php::Variant &target,
-                                                 php::Int amount, zend_string *field = nullptr) {
+                                                 php::Int amount, zend_string *field = nullptr, php::Int mask = -1) {
     auto *root = source.unwrap_ptr();
     if (EG(exception) || Z_TYPE_P(root) != IS_ARRAY || target.isIndirect() || Z_TYPE_P(target.unwrap_ptr()) > IS_DOUBLE) {
         return false;
@@ -793,6 +852,14 @@ static inline bool typephp_try_update_references(php::Array &source, php::Varian
     }
     for (uint32_t i = 0; i < table->nNumUsed; i++) {
         const auto *slot = &table->arPacked[i];
+        // A previous by-reference loop can leave unaliased references. Never
+        // write through shared cells or bypass typed property references.
+        if (!field && Z_ISREF_P(slot)) {
+            if (GC_REFCOUNT(table) != 1 || Z_REFCOUNT_P(slot) != 1 || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(slot))) {
+                return false;
+            }
+            slot = Z_REFVAL_P(slot);
+        }
         if (field) {
             if (Z_TYPE_P(slot) != IS_ARRAY || HT_HAS_ITERATORS(Z_ARRVAL_P(slot))) {
                 return false;
@@ -811,14 +878,59 @@ static inline bool typephp_try_update_references(php::Array &source, php::Varian
     for (uint32_t i = 0; i < table->nNumUsed; i++) {
         auto *item = &table->arPacked[i];
         auto *slot = item;
+        ZVAL_DEREF(slot);
         if (field) {
             SEPARATE_ARRAY(item);
             slot = php::detail::findDim(Z_ARRVAL_P(item), field);
         }
-        Z_LVAL_P(slot) = Subtract ? Z_LVAL_P(slot) - amount : Z_LVAL_P(slot) + amount;
+        Z_LVAL_P(slot) = (Subtract ? Z_LVAL_P(slot) - amount : Z_LVAL_P(slot) + amount) & mask;
         ZVAL_MAKE_REF(item);
     }
     target.rebindReference(php::Variant(&table->arPacked[table->nNumUsed - 1], php::Ctor::CopyRef));
+    return true;
+}
+
+// Verify the entire snapshot before touching loop targets. With no references,
+// destructors or active iterators, deleting the current key cannot re-enter PHP.
+template <typename Predicate>
+static inline bool typephp_try_erase_current(php::Array &source, php::Variant &key, php::Variant &value, Predicate erase) {
+    if (EG(exception) || !source.isArray() || &key == &value || key.isIndirect() || value.isIndirect()
+        || Z_TYPE_P(key.ptr()) > IS_STRING || Z_TYPE_P(value.ptr()) > IS_DOUBLE) {
+        return false;
+    }
+    auto *table = source.array();
+    if (!table->nNumUsed || HT_HAS_ITERATORS(table) || !HT_IS_WITHOUT_HOLES(table)) {
+        return false;
+    }
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(table, item) {
+        if (Z_TYPE_P(item) != IS_LONG) {
+            return false;
+        }
+    } ZEND_HASH_FOREACH_END();
+    auto *root = source.unwrap_ptr();
+    SEPARATE_ARRAY(root);
+    table = Z_ARRVAL_P(root);
+    const auto last = table->nNumUsed - 1;
+    zval finalKey;
+    if (!HT_IS_PACKED(table) && table->arData[last].key) {
+        ZVAL_STR(&finalKey, table->arData[last].key);
+    } else {
+        ZVAL_LONG(&finalKey, HT_IS_PACKED(table) ? last : static_cast<php::Int>(table->arData[last].h));
+    }
+    php::detail::tryAssignPlainValue(key.ptr(), &finalKey);
+    ZVAL_LONG(value.ptr(), Z_LVAL_P(HT_IS_PACKED(table) ? &table->arPacked[last] : &table->arData[last].val));
+    zend_ulong index;
+    zend_string *name;
+    ZEND_HASH_FOREACH_KEY_VAL(table, index, name, item) {
+        if (erase(Z_LVAL_P(item))) {
+            if (name) {
+                zend_hash_del(table, name);
+            } else {
+                zend_hash_index_del(table, index);
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
     return true;
 }
 
@@ -885,6 +997,20 @@ namespace php::detail {
 static zend_always_inline bool exclusiveArray(const zval *value) {
     return Z_TYPE_P(value) == IS_ARRAY && GC_REFCOUNT(Z_ARRVAL_P(value)) == 1
         && !(GC_FLAGS(Z_ARRVAL_P(value)) & IS_ARRAY_IMMUTABLE);
+}
+
+static zend_always_inline zval *writableChildArray(const Variant &receiver, zend_class_entry *owner,
+        uint32_t link, zend_class_entry *child, uint32_t offset) {
+    auto *value = probeChildProperty<true>(receiver, owner, link, child, offset);
+    return value && !EG(exception) && exclusiveArray(value) ? value : nullptr;
+}
+
+template <typename Key>
+static zend_always_inline bool tryStoreChildIndex(const Variant &receiver, zend_class_entry *owner,
+        uint32_t link, zend_class_entry *child, uint32_t offset, ValueCapture &&rhs, const Key &key) {
+    auto *property = writableChildArray(receiver, owner, link, child, offset);
+    ValueCapture captured{php::copyValue(key)};
+    return typephp_try_store_scalar_index(property, captured.get(), rhs.get()).valid;
 }
 
 // Only native integers and non-numeric literal strings reach these helpers.

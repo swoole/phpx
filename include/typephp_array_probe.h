@@ -210,10 +210,23 @@ static zend_always_inline zval *plainProperty(const zval *value, zend_class_entr
     return Z_ISUNDEF_P(property) || Z_PROP_FLAG_P(property) ? nullptr : property;
 }
 
+static zend_always_inline const zval *probeScalarProperty(const Variant &receiver, zend_class_entry *owner,
+                                                         uint32_t offset) {
+    auto *value = plainProperty<false>(receiver.const_ptr(), owner, offset);
+    return value && (Z_TYPE_P(value) == IS_STRING || Z_TYPE_P(value) == IS_LONG) ? value : nullptr;
+}
+
 template <bool Write>
 static zend_always_inline zval *probeChildProperty(const Variant &receiver, zend_class_entry *owner,
                                                     uint32_t linkOffset, zend_class_entry *child, uint32_t offset) {
     auto *link = plainProperty<false>(receiver.const_ptr(), owner, linkOffset);
+    return link ? plainProperty<Write>(link, child, offset) : nullptr;
+}
+
+template <bool Write>
+static zend_always_inline zval *probeChildProperty(const Variant &receiver, zend_class_entry *owner,
+        uint32_t first, zend_class_entry *middle, uint32_t second, zend_class_entry *child, uint32_t offset) {
+    auto *link = probeChildProperty<false>(receiver, owner, first, middle, second);
     return link ? plainProperty<Write>(link, child, offset) : nullptr;
 }
 
@@ -228,10 +241,7 @@ static zend_always_inline const zval *probeChildIndex(const Variant &receiver, z
 // A borrowed link never survives a callback. Failed checks leave the
 // complete expression (including a possible virtual getter) to the caller.
 template <bool Write>
-static zend_always_inline bool tryChildInteger(
-    const Variant &receiver, zend_class_entry *owner, uint32_t linkOffset,
-    zend_class_entry *child, uint32_t offset, std::conditional_t<Write, Int, Int &> value) {
-    auto *slot = probeChildProperty<Write>(receiver, owner, linkOffset, child, offset);
+static zend_always_inline bool tryChildInteger(zval *slot, std::conditional_t<Write, Int, Int &> value) {
     if (UNEXPECTED(!slot || Z_TYPE_P(slot) != IS_LONG || EG(exception))) {
         return false;
     }
@@ -245,6 +255,20 @@ static zend_always_inline bool tryChildInteger(
         value = result;
     }
     return true;
+}
+
+template <bool Write>
+static zend_always_inline bool tryChildInteger(
+    const Variant &receiver, zend_class_entry *owner, uint32_t linkOffset,
+    zend_class_entry *child, uint32_t offset, std::conditional_t<Write, Int, Int &> value) {
+    return tryChildInteger<Write>(probeChildProperty<Write>(receiver, owner, linkOffset, child, offset), value);
+}
+
+template <bool Write>
+static zend_always_inline bool tryChildInteger(const Variant &receiver, zend_class_entry *owner,
+        uint32_t first, zend_class_entry *middle, uint32_t second, zend_class_entry *child, uint32_t offset,
+        std::conditional_t<Write, Int, Int &> value) {
+    return tryChildInteger<Write>(probeChildProperty<Write>(receiver, owner, first, middle, second, child, offset), value);
 }
 
 enum class IntegerStep { Next, Stop, Retry };
@@ -554,6 +578,40 @@ static zend_always_inline php::Int typephp_integer_length(php::Int number) {
     return length;
 }
 
+// A fixed capture can be read once only when no callback can execute PHP.
+// Partial results contain plain integers and are private on every guard miss.
+template <bool Map, typename Operation, typename Fallback>
+static inline php::Array typephp_integer_property_callback(const php::Array &source, const php::Variant &receiver,
+        zend_class_entry *owner, uint32_t offset, Operation operation, Fallback fallback) {
+    const auto *property = php::detail::probeScalarProperty(receiver, owner, offset);
+    const auto *input = source.isArray() ? source.array() : nullptr;
+    if (!property || Z_TYPE_P(property) != IS_LONG || !input
+        || !HT_IS_PACKED(input) || !HT_IS_WITHOUT_HOLES(input)
+        || EG(exception)) {
+        return fallback();
+    }
+    const php::Int bound = Z_LVAL_P(property);
+    auto result = php::Array::adoptArray(zend_new_array(input->nNumUsed));
+    for (uint32_t i = 0; i < input->nNumUsed; ++i) {
+        const auto *item = &input->arPacked[i];
+        if (UNEXPECTED(Z_TYPE_P(item) != IS_LONG)) {
+            return fallback();
+        }
+        php::Int value = Z_LVAL_P(item);
+        if constexpr (Map) {
+            if (UNEXPECTED(operation(value, bound, &value))) {
+                return fallback();
+            }
+        } else if (!operation(value, bound)) {
+            continue;
+        }
+        zval element;
+        ZVAL_LONG(&element, value);
+        zend_hash_index_add_new(result.array(), i, &element);
+    }
+    return result;
+}
+
 // Only commit the final key and value once every bucket has been checked.
 // A hole, reference, promotion or potentially observable assignment leaves
 // the iterator and both targets untouched for the ordinary foreach.
@@ -717,6 +775,15 @@ static zend_always_inline TypePhpIntegerTerm typephp_integer_dim(const zval *slo
         return missing;
     }
     return Z_TYPE_P(slot) == IS_LONG ? TypePhpIntegerTerm{Z_LVAL_P(slot), true} : TypePhpIntegerTerm{0, false};
+}
+
+template <bool (*Operation)(php::Int, php::Int, php::Int *)>
+static zend_always_inline TypePhpIntegerTerm typephp_integer_binary(TypePhpIntegerTerm left, TypePhpIntegerTerm right) {
+    php::Int result;
+    if (!left.valid || !right.valid || Operation(left.value, right.value, &result)) {
+        return {0, false};
+    }
+    return {result, true};
 }
 
 // A null pointer requests ordinary evaluation. Only null and missing

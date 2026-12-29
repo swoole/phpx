@@ -1711,6 +1711,20 @@ static zend_always_inline php::Int typephp_int_add(const php::Int &left, const p
     return php::toInt(left + php::Variant(right));
 }
 
+template <typename Default>
+static zend_always_inline bool typephp_accumulate_default(php::Int &sum, const zval *slot, Default otherwise) {
+    if (!slot || EG(exception)) {
+        return false;
+    }
+    if (Z_TYPE_P(slot) > IS_NULL) {
+        return typephp_accumulate_integers(sum, typephp_integer_dim(slot));
+    }
+    // The call may invalidate slot. Never probe it again or retry the call.
+    auto value = otherwise();
+    sum = typephp_int_add(sum, php::Variant(value));
+    return true;
+}
+
 template <typename Key>
 static zend_always_inline php::Int typephp_add_property_index(const php::Int &sum, const php::Variant &receiver,
                                                              zend_class_entry *expected, uint32_t offset, const Key &key) {
