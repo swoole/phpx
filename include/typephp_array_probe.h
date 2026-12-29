@@ -150,13 +150,16 @@ static inline zval *findDim(HashTable *table, zend_string *key) {
 
 // Preserve symtable semantics before using the same first-bucket probe
 // as a literal. Only canonical decimal strings become integer offsets.
-static inline zval *findDim(HashTable *table, const String &key) {
+static inline zval *findStringOffset(HashTable *table, zend_string *name) {
     zend_ulong index;
-    auto *name = key.str();
     if (ZEND_HANDLE_NUMERIC(name, index)) {
         return findDim(table, static_cast<Int>(index));
     }
     return findDim(table, name);
+}
+
+static inline zval *findDim(HashTable *table, const String &key) {
+    return findStringOffset(table, key.str());
 }
 
 // A missing bucket is a definitive miss. A non-array requires the original
@@ -170,7 +173,7 @@ static inline const zval *probeDim(const zval *base, const Key &key, const Rest 
     if constexpr (std::is_same_v<Key, Variant>) {
         const auto *offset = key.unwrap_ptr();
         if (Z_TYPE_P(offset) == IS_STRING) {
-            value = zend_symtable_find(Z_ARRVAL_P(base), Z_STR_P(offset));
+            value = findStringOffset(Z_ARRVAL_P(base), Z_STR_P(offset));
         } else if (Z_TYPE_P(offset) == IS_LONG) {
             value = findDim(Z_ARRVAL_P(base), Z_LVAL_P(offset));
         } else {
@@ -1321,6 +1324,25 @@ static inline bool typephp_isset_dim(const php::Variant &base, const Keys &...ke
         return php::exists(base, {{php::ArrayDimFetch, php::Variant(keys)}...});
     }
     return Z_TYPE_P(value) > IS_NULL;
+}
+
+// A single offset on an array only needs presence, not a sentinel for a
+// missing bucket. Keep indirect views on the ordinary Zend path.
+template <typename Key, std::enable_if_t<std::is_same_v<Key, php::String> ||
+                                         std::is_same_v<Key, zend_string *>, int> = 0>
+static zend_always_inline bool typephp_isset_dim(const php::Array &base, const Key &key) {
+    const auto *root = base.const_ptr();
+    if (EXPECTED(Z_TYPE_P(root) == IS_ARRAY)) {
+        const auto *slot = php::detail::findDim(Z_ARRVAL_P(root), key);
+        if (!slot) {
+            return false;
+        }
+        if (EXPECTED(Z_TYPE_P(slot) != IS_INDIRECT)) {
+            ZVAL_DEREF(slot);
+            return Z_TYPE_P(slot) > IS_NULL;
+        }
+    }
+    return typephp_isset_dim(static_cast<const php::Variant &>(base), key);
 }
 
 template <typename... Keys>

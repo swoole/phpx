@@ -2266,6 +2266,27 @@ class IntegerPropertyCache final {
             typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid;
     }
 
+    // Only public, initialized integer fields are safe to copy without a
+    // handler call. Discard the private partial result before replaying PHP.
+    template <typename Fallback>
+    inline Array integerColumn(zend_array *rows, const String &member, Fallback fallback) {
+        auto *result = zend_new_array(rows->nNumUsed);
+        zend_hash_real_init_packed(result);
+        ZEND_HASH_FILL_PACKED(result) {
+            for (uint32_t i = 0; i < rows->nNumUsed; ++i) {
+                const auto *entry = &rows->arPacked[i];
+                const auto *slot = lookup<false>(entry, member);
+                if (!slot || Z_OBJ_HT_P(entry)->has_property != zend_std_has_property) {
+                    zend_array_destroy(result);
+                    return fallback();
+                }
+                ZEND_HASH_FILL_SET_LONG(Z_LVAL_P(slot));
+                ZEND_HASH_FILL_NEXT();
+            }
+        } ZEND_HASH_FILL_END();
+        return Array::adoptArray(result);
+    }
+
     template <typename Key>
     inline bool trySumIndex(const Array &source, Variant &target, Int &sum, const String &member, const Key &index,
                             Int fallback) {

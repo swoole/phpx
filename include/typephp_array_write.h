@@ -26,6 +26,22 @@ static zend_always_inline void typephp_unset_index(php::Array &array, const php:
     php::throwErrorIfOccurred();
 }
 
+// Keep the original expression for out-of-range keys (including its warning).
+static zend_always_inline bool typephp_select_literal_string(php::Variant &dest, php::Int index,
+                                                             std::initializer_list<zend_string *> values) {
+    if (static_cast<zend_ulong>(index) >= values.size() || EG(exception)) {
+        return false;
+    }
+    auto *selected = values.begin()[index];
+    if (Z_TYPE_INFO_P(dest.ptr()) == IS_INTERNED_STRING_EX && ZSTR_IS_INTERNED(selected)) {
+        Z_STR_P(dest.ptr()) = selected;
+        return true;
+    }
+    zval value;
+    ZVAL_STR(&value, selected);
+    return php::detail::tryAssignPlainValue(dest.ptr(), &value);
+}
+
 // Swapping interned strings needs no reference count changes.
 static zend_always_inline void typephp_assign_literal_string(php::String &dest, zend_string *value) {
     auto *slot = dest.ptr();
@@ -659,6 +675,64 @@ static zend_always_inline bool typephp_try_coalesce_property_index(
     if (Z_TYPE_P(slot) <= IS_NULL) {
         ZVAL_LONG(slot, Z_LVAL_P(operands.rhs.get().const_ptr()));
     }
+    return true;
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_property_count_term(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset) {
+    auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
+    return property ? TypePhpIntegerTerm{static_cast<php::Int>(zend_hash_num_elements(Z_ARRVAL_P(property))), true}
+                    : TypePhpIntegerTerm{0, false};
+}
+
+// A previous binding already registered the typed property as a reference
+// source. Reuse it only if the current slot still owns that exact reference.
+static zend_always_inline bool typephp_try_rebind_array(php::Reference &dest, const php::Reference &previous,
+        const php::Variant &receiver, zend_class_entry *expected, uint32_t offset) {
+    auto *slot = php::detail::plainProperty<true>(receiver.const_ptr(), expected, offset);
+    if (EG(exception) || !slot || !Z_ISREF_P(slot) || !Z_ISREF_P(previous.const_ptr()) ||
+        Z_REF_P(slot) != Z_REF_P(previous.const_ptr()) || Z_TYPE_P(dest.ptr()) > IS_NULL) {
+        return false;
+    }
+    ZVAL_COPY(dest.ptr(), slot);
+    return true;
+}
+
+static zend_always_inline TypePhpIntegerTerm typephp_store_reference_index(
+    php::Variant &base, php::detail::ValueCapture &&rhs, php::Int index) {
+    php::detail::ValueCapture key{php::copyValue(index)};
+    auto *root = base.unwrap_ptr();
+    if (Z_TYPE_P(root) == IS_ARRAY && rhs.get().isInt() && !EG(exception)) {
+        auto *table = Z_ARRVAL_P(root);
+        auto *slot = php::detail::findDim(table, index);
+        if (slot && Z_TYPE_P(slot) == IS_LONG && GC_REFCOUNT(table) == 1 && !(GC_FLAGS(table) & IS_ARRAY_IMMUTABLE)) {
+            Z_LVAL_P(slot) = Z_LVAL_P(rhs.get().const_ptr());
+            return {Z_LVAL_P(slot), true};
+        }
+    }
+    php::detail::assignDim<false>(base, key.get(), rhs.value);
+    return {0, false};
+}
+
+// Only an existing, unaliased integer can be overwritten without invoking PHP.
+// On every miss leave both the accumulator and the destination unchanged.
+static zend_always_inline bool typephp_try_accumulate_index(
+    php::Int &sum, TypePhpIntegerTerm first, const php::Variant &receiver, zend_class_entry *expected,
+    uint32_t offset, const php::detail::ArrayDimAssignment &operands) {
+    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+    const auto &key = operands.key.get();
+    const auto &rhs = operands.rhs.get();
+    if (!property || !first.valid || !rhs.isInt() || (!key.isInt() && !key.isString())) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(property);
+    auto *slot = key.isInt() ? php::detail::findDim(table, Z_LVAL_P(key.const_ptr()))
+                             : zend_symtable_find(table, Z_STR_P(key.const_ptr()));
+    const auto value = Z_LVAL_P(rhs.const_ptr());
+    if (!slot || Z_TYPE_P(slot) != IS_LONG || !typephp_accumulate_integers(sum, first, TypePhpIntegerTerm{value, true})) {
+        return false;
+    }
+    Z_LVAL_P(slot) = value;
     return true;
 }
 
