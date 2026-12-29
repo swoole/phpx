@@ -19,12 +19,21 @@ extern "C" {
 }
 
 template <bool Reverse>
-static zend_always_inline php::Variant typephp_find_string(const zend_string *source, const zend_string *needle) {
+static zend_always_inline php::Variant typephp_find_string(const zend_string *source, const zend_string *needle,
+                                                          size_t start = 0) {
     const std::string_view text(ZSTR_VAL(source), ZSTR_LEN(source));
     const std::string_view search(ZSTR_VAL(needle), ZSTR_LEN(needle));
-    const auto pos = search.size() == 1 ? (Reverse ? text.rfind(search.front()) : text.find(search.front()))
-                                        : (Reverse ? text.rfind(search) : text.find(search));
+    const auto pos = search.size() == 1 ? (Reverse ? text.rfind(search.front()) : text.find(search.front(), start))
+                                        : (Reverse ? text.rfind(search) : text.find(search, start));
     return pos == std::string_view::npos ? php::Variant(false) : php::Variant(static_cast<php::Int>(pos));
+}
+
+template <typename Fallback>
+static zend_always_inline php::Variant typephp_find_string_at(const zend_string *source, const zend_string *needle,
+                                                            php::Int offset, Fallback fallback) {
+    const auto length = static_cast<php::Int>(ZSTR_LEN(source));
+    const auto start = offset < 0 ? length + offset : offset;
+    return start < 0 || start > length ? fallback() : typephp_find_string<false>(source, needle, start);
 }
 
 template <bool Reverse>

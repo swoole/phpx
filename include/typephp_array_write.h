@@ -1025,6 +1025,131 @@ static zend_always_inline zval *typephp_array_field(const php::Variant &receiver
     return php::detail::plainProperty<true>(receiver.const_ptr(), owner, offset);
 }
 
+template <typename Key>
+static zend_always_inline zval *typephp_writable_array_row(zval *field, const Key &key) {
+    if (!field || Z_TYPE_P(field) != IS_ARRAY || EG(exception) || HT_HAS_ITERATORS(Z_ARRVAL_P(field))) {
+        return nullptr;
+    }
+    auto *row = php::detail::findDim(Z_ARRVAL_P(field), key);
+    if (!row || Z_TYPE_P(row) != IS_ARRAY) {
+        return nullptr;
+    }
+    if (!php::detail::exclusiveArray(field)) {
+        SEPARATE_ARRAY(field);
+        row = php::detail::findDim(Z_ARRVAL_P(field), key);
+    }
+    return row;
+}
+
+static zend_always_inline bool typephp_try_array_append(zval *field, php::Int value) {
+    if (!field || Z_TYPE_P(field) != IS_ARRAY || EG(exception) || HT_HAS_ITERATORS(Z_ARRVAL_P(field))) {
+        return false;
+    }
+    php::detail::ValueCapture rhs{php::copyValue(value)};
+    SEPARATE_ARRAY(field);
+    auto *table = Z_ARRVAL_P(field);
+    return php::detail::tryAppendPacked(table, rhs.value.ptr()) || zend_hash_next_index_insert(table, rhs.value.ptr());
+}
+
+// A scalar tail cannot invoke PHP. Preserve the next free index and the
+// internal cursor just as array_pop does, including on mixed tables.
+static zend_always_inline TypePhpIntegerTerm typephp_try_array_pop(zval *field) {
+    if (!field || !php::detail::exclusiveArray(field) || EG(exception)) {
+        return {0, false};
+    }
+    auto *table = Z_ARRVAL_P(field);
+    if (!table->nNumUsed || HT_HAS_ITERATORS(table) || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)) {
+        return {0, false};
+    }
+    const auto last = table->nNumUsed - 1;
+    auto *bucket = HT_IS_PACKED(table) ? nullptr : &table->arData[last];
+    auto *slot = bucket ? &bucket->val : &table->arPacked[last];
+    if (Z_TYPE_P(slot) != IS_LONG) {
+        return {0, false};
+    }
+    const auto result = Z_LVAL_P(slot);
+    if (bucket && bucket->key) {
+        zend_hash_del(table, bucket->key);
+    } else {
+        const auto index = bucket ? bucket->h : static_cast<zend_ulong>(last);
+        if (table->nNextFreeElement != ZEND_LONG_MIN && static_cast<zend_long>(index) == table->nNextFreeElement - 1) {
+            --table->nNextFreeElement;
+        }
+        zend_hash_index_del(table, index);
+    }
+    zend_hash_internal_pointer_reset(table);
+    return {result, true};
+}
+
+template <typename Key>
+static zend_always_inline bool typephp_try_array_erase(zval *field, const Key &key) {
+    if (!field || !php::detail::exclusiveArray(field) || EG(exception)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(field);
+    const auto *slot = php::detail::findDim(table, key);
+    if (!slot) {
+        return true;
+    }
+    if (Z_TYPE_P(slot) > IS_STRING || HT_HAS_ITERATORS(table)) {
+        return false;
+    }
+    if constexpr (std::is_integral_v<Key>) {
+        zend_hash_index_del(table, key);
+    } else {
+        zend_symtable_del(table, key.str());
+    }
+    return true;
+}
+
+template <typename First, typename Second>
+static zend_always_inline bool typephp_try_array_exchange(zval *field, const First &first, const Second &second) {
+    if (!field || !php::detail::exclusiveArray(field) || EG(exception)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(field);
+    php::detail::ValueCapture firstKey{php::copyValue(first)};
+    php::detail::ValueCapture secondKey{php::copyValue(second)};
+    auto lookup = [table](const php::Variant &key) {
+        return key.isInt() ? zend_hash_index_find(table, Z_LVAL_P(key.const_ptr()))
+                           : zend_symtable_find(table, Z_STR_P(key.const_ptr()));
+    };
+    auto *a = lookup(firstKey.get());
+    auto *b = lookup(secondKey.get());
+    if (!a || !b || Z_TYPE_P(a) != IS_LONG || Z_TYPE_P(b) != IS_LONG) {
+        return false;
+    }
+    // Both slots are stable and neither write can change the other key.
+    php::detail::ValueCapture saved{php::copyValue(Z_LVAL_P(a))};
+    php::detail::ValueCapture value{php::copyValue(Z_LVAL_P(b))};
+    Z_LVAL_P(a) = Z_LVAL_P(value.get().const_ptr());
+    Z_LVAL_P(b) = Z_LVAL_P(saved.get().const_ptr());
+    return true;
+}
+
+static inline bool typephp_try_array_merge(zval *field, const php::Array &other) {
+    if (!field || Z_TYPE_P(field) != IS_ARRAY || EG(exception) || Z_TYPE_P(other.const_ptr()) != IS_ARRAY) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(field);
+    if (HT_HAS_ITERATORS(table) || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)
+        || (HT_FLAGS(other.array()) & HASH_FLAG_HAS_EMPTY_IND)
+        || static_cast<uint64_t>(table->nNumOfElements) + other.array()->nNumOfElements >= HT_MAX_SIZE) {
+        return false;
+    }
+    // Replacing the original array must not run a destructor or release a referenced cell.
+    zval *value;
+    ZEND_HASH_FOREACH_VAL(table, value) {
+        if (Z_TYPE_P(value) > IS_STRING) {
+            return false;
+        }
+    } ZEND_HASH_FOREACH_END();
+    auto merged = php::fn::detail::mergeArrayPair(field, other.const_ptr());
+    zval_ptr_dtor(field);
+    ZVAL_COPY(field, merged.const_ptr());
+    return true;
+}
+
 template <auto CheckedOp>
 static zend_always_inline bool typephp_try_update_integer_property(const php::Variant &receiver,
         zend_class_entry *expected, uint32_t offset, php::Int amount) {
