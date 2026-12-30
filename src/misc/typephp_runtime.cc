@@ -1,6 +1,10 @@
 #include <phpx.h>
 #include <typephp_runtime.h>
 #include <typephp_opcode_table.h>
+#if !defined(PHP_WIN32) && !defined(__wasi__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 BEGIN_EXTERN_C()
 #include "ext/standard/basic_functions.h"
@@ -12,16 +16,32 @@ END_EXTERN_C()
 
 static php_stream *s_in_process = nullptr;
 
+static void preserve_standard_stream(php_stream *stream) {
+    if (!stream) return;
+    // Extensions can still write diagnostics during module shutdown.
+    stream->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+#if !defined(PHP_WIN32) && !defined(__wasi__)
+    // Embed opens php://std* with dup(). Keep the copies usable by this
+    // runtime, but do not pass them to commands spawned by the application.
+    int fd = -1;
+    if (php_stream_cast(stream, PHP_STREAM_AS_FD_FOR_SELECT | PHP_STREAM_CAST_INTERNAL,
+                        reinterpret_cast<void **>(&fd), 0) == SUCCESS && fd > STDERR_FILENO) {
+        const int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0) {
+            fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+        }
+    }
+#endif
+}
+
 static void cli_register_file_handles() {
     php_stream *s_in = php_stream_open_wrapper_ex("php://stdin", "rb", 0, nullptr, nullptr);
     php_stream *s_out = php_stream_open_wrapper_ex("php://stdout", "wb", 0, nullptr, nullptr);
     php_stream *s_err = php_stream_open_wrapper_ex("php://stderr", "wb", 0, nullptr, nullptr);
 
-    /* Release stream resources, but don't free the underlying handles. Otherwise,
-     * extensions which write during mshutdown/gshutdown lose the standard streams. */
-    if (s_in) s_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-    if (s_out) s_out->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-    if (s_err) s_err->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    preserve_standard_stream(s_in);
+    preserve_standard_stream(s_out);
+    preserve_standard_stream(s_err);
 
     if (s_in == nullptr || s_out == nullptr || s_err == nullptr) {
         if (s_in) php_stream_close(s_in);
