@@ -5,7 +5,9 @@
 #include <array>
 #include <cmath>
 #include <iterator>
+#include <memory>
 #include <numeric>
+#include <utility>
 
 namespace php {
 
@@ -85,6 +87,61 @@ class StdContainerRef {
         // the new Box before destroying the old value (which may throw).
         ptr_ = &toStdContainer<T>(next, type_id);
         owner = std::move(next);
+    }
+};
+
+// Keep the container and its GC root at a stable address, even for large
+// fixed arrays. An unbound local owns no storage and registers no root.
+template <typename T, bool Trace = true>
+class NativeContainerSlot {
+    struct NoRoot {
+        explicit NoRoot(const T &) noexcept {}
+    };
+
+    struct Storage {
+        T items;
+        // Unregister before destroying the entries. Native enums have no edges.
+        std::conditional_t<Trace, NativeContainerRootFrame<T>, NoRoot> root;
+
+        template <typename... Args>
+        explicit Storage(Args &&...args) : items(std::forward<Args>(args)...), root(items) {}
+    };
+
+    std::unique_ptr<Storage> current_;
+
+  public:
+    bool isDefined() const noexcept {
+        return static_cast<bool>(current_);
+    }
+
+    T &value() const noexcept {
+        ZEND_ASSERT(isDefined());
+        return current_->items;
+    }
+
+    T &get(const char *name) const {
+        if (UNEXPECTED(!isDefined())) {
+            throwUninitializedStdContainer(name);
+        }
+        return value();
+    }
+
+    void reset() noexcept {
+        current_.reset();
+    }
+
+    template <typename... Args>
+    void emplace(Args &&...args) {
+        current_ = std::make_unique<Storage>(std::forward<Args>(args)...);
+    }
+
+    template <typename Populate>
+    void replace(Populate populate) {
+        // The RHS can read the old binding, trigger GC or throw after a
+        // partial write. Only publish a completely initialized result.
+        auto next = std::make_unique<Storage>();
+        populate(next->items);
+        current_.swap(next);
     }
 };
 
