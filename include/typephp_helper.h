@@ -2234,13 +2234,7 @@ class IntegerPropertyCache final {
         if (slot && Z_OBJ_HT_P(receiver)->get_property_ptr_ptr != zend_std_get_property_ptr_ptr) {
             return false;
         }
-        Int result;
-        if (!slot || (Subtract ? detail::intSubOverflow(Z_LVAL_P(slot), amount, &result)
-                               : detail::intAddOverflow(Z_LVAL_P(slot), amount, &result))) {
-            return false;
-        }
-        Z_LVAL_P(slot) = result;
-        return true;
+        return detail::tryAdjustInteger<Subtract>(slot, amount);
     }
 
     // A previous by-reference traversal may have already wrapped every element.
@@ -2439,6 +2433,20 @@ class IntegerPropertyCache final {
             return field;
         }
         return nullptr;
+    }
+
+    // A local subscript is read after evaluating the right-hand side.
+    template <typename Key>
+    zend_always_inline const zval *tryStoreLateIndex(const zval *entry, const String &member,
+                                                   detail::ValueCapture &&rhs, const Key &key) {
+        auto *field = exclusiveArrayAt(entry, member);
+        return field && typephp_try_store_scalar_index(field, copyValue(key), rhs.get()).valid ? field : nullptr;
+    }
+
+    template <typename Key>
+    zend_always_inline const zval *tryStoreLateIndex(const Array &base, Int index, const String &member,
+                                                   detail::ValueCapture &&rhs, const Key &key) {
+        return tryStoreLateIndex(detail::probeDim(base.const_ptr(), index), member, std::move(rhs), key);
     }
 
     zend_always_inline const zval *tryStoreNestedIndex(const zval *entry, const String &member,

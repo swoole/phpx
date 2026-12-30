@@ -1697,6 +1697,61 @@ static zend_always_inline void typephp_store_nested_index(php::Variant &base, co
     typephp_store_dim(row, inner, rhs);
 }
 
+// Copy into existing integer cells only. No inserts, table separation,
+// callbacks or reference writes are allowed while these slots are borrowed.
+static inline bool typephp_try_copy_sum(const zval *source, zval *destination, php::Variant &key,
+                                        php::Variant &value, php::Int &sum) {
+    struct Update {
+        zval *slot;
+        php::Int number;
+    };
+    Update updates[32];
+    if (!destination || !typephp_array_count_term(source).valid || EG(exception) ||
+        Z_ARRVAL_P(source) == Z_ARRVAL_P(destination) || &key == &value ||
+        Z_TYPE_P(key.ptr()) > IS_STRING || Z_TYPE_P(value.ptr()) > IS_STRING ||
+        zend_hash_num_elements(Z_ARRVAL_P(source)) > std::size(updates)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(destination);
+    php::Int total = sum;
+    size_t count = 0;
+    zend_ulong index, lastIndex = 0;
+    zend_string *name, *lastName = nullptr;
+    zval *entry;
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(source), index, name, entry) {
+        zend_ulong numeric;
+        if (Z_TYPE_P(entry) != IS_LONG || (name && ZEND_HANDLE_NUMERIC(name, numeric))) {
+            return false;
+        }
+        const auto rhs = php::copyValue(*entry);
+        const auto offset = name ? php::copyValue(name) : php::copyValue(static_cast<php::Int>(index));
+        auto *slot = name ? zend_hash_find(table, Z_STR_P(offset.const_ptr()))
+                          : zend_hash_index_find(table, Z_LVAL_P(offset.const_ptr()));
+        const auto number = Z_LVAL_P(rhs.const_ptr());
+        if (!slot || Z_TYPE_P(slot) != IS_LONG || php::detail::intAddOverflow(total, number, &total)) {
+            return false;
+        }
+        updates[count++] = {slot, number};
+        lastName = name;
+        lastIndex = index;
+    } ZEND_HASH_FOREACH_END();
+    if (count) {
+        for (size_t i = 0; i < count; ++i) {
+            Z_LVAL_P(updates[i].slot) = updates[i].number;
+        }
+        zval_ptr_dtor(key.ptr());
+        if (lastName) {
+            ZVAL_STR_COPY(key.ptr(), lastName);
+        } else {
+            ZVAL_LONG(key.ptr(), static_cast<php::Int>(lastIndex));
+        }
+        zval_ptr_dtor(value.ptr());
+        ZVAL_LONG(value.ptr(), updates[count - 1].number);
+        sum = total;
+    }
+    return true;
+}
+
 static zend_always_inline const zval *typephp_try_store_nested_index(
     zval *field, const php::detail::NestedAssignment &operands) {
     if (!field || !php::detail::exclusiveArray(field)) {

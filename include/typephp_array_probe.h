@@ -433,7 +433,9 @@ static zend_always_inline zval *plainProperty(const zval *value, zend_class_entr
     }
     auto *object = Z_OBJ_P(value);
     if (UNEXPECTED(object->ce != expected || object->handlers->read_property != zend_std_read_property ||
-                   (Write && object->handlers->write_property != zend_std_write_property) ||
+                   object->handlers->has_property != zend_std_has_property ||
+                   (Write && (object->handlers->write_property != zend_std_write_property ||
+                              object->handlers->get_property_ptr_ptr != zend_std_get_property_ptr_ptr)) ||
                    (OBJ_EXTRA_FLAGS(object) & (IS_OBJ_LAZY_UNINITIALIZED | IS_OBJ_LAZY_PROXY)))) {
         return nullptr;
     }
@@ -467,6 +469,18 @@ static zend_always_inline const zval *probeChildIndex(const Variant &receiver, z
                                                       uint32_t offset, const Keys &...keys) {
     const auto *field = probeChildProperty<false>(receiver, owner, linkOffset, child, offset);
     return field && !EG(exception) ? probeDim(field, keys...) : nullptr;
+}
+
+template <bool Subtract>
+static zend_always_inline bool tryAdjustInteger(zval *slot, Int amount) {
+    Int result;
+    if (!slot || Z_TYPE_P(slot) != IS_LONG || EG(exception) ||
+        (Subtract ? intSubOverflow(Z_LVAL_P(slot), amount, &result)
+                  : intAddOverflow(Z_LVAL_P(slot), amount, &result))) {
+        return false;
+    }
+    Z_LVAL_P(slot) = result;
+    return true;
 }
 
 // A borrowed link never survives a callback. Failed checks leave the
@@ -658,9 +672,9 @@ static inline bool typephp_try_fold_pairs(const zval *outer, const zval *inner, 
 }
 
 // Until the entire projection succeeds, no binding may change or run a destructor.
-template <typename Project>
+template <bool Scalar = false, typename Project>
 static inline bool typephp_try_fold_fields(const zval *source, php::Int &sum, php::Variant &target,
-                                           php::Variant *key, Project project) {
+                                           php::Variant *key, Project project, unsigned repeats = 1) {
     auto *previous = target.ptr();
     if (!source || Z_TYPE_P(source) != IS_ARRAY || EG(exception) ||
         (HT_FLAGS(Z_ARRVAL_P(source)) & HASH_FLAG_HAS_EMPTY_IND) ||
@@ -675,13 +689,19 @@ static inline bool typephp_try_fold_fields(const zval *source, php::Int &sum, ph
     zend_string *name, *lastName = nullptr;
     ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(source), index, name, entry) {
         zend_ulong numeric;
-        if ((Z_TYPE_P(entry) != IS_ARRAY && Z_TYPE_P(entry) != IS_OBJECT) ||
-            (key && name && ZEND_HANDLE_NUMERIC(name, numeric))) {
+        const bool supported = Scalar ? (Z_TYPE_P(entry) == IS_STRING || Z_TYPE_P(entry) == IS_LONG)
+                                      : (Z_TYPE_P(entry) == IS_ARRAY || Z_TYPE_P(entry) == IS_OBJECT);
+        if (!supported || (key && name && ZEND_HANDLE_NUMERIC(name, numeric))) {
             return false;
         }
         const auto part = project(entry);
-        if (!part.valid || php::detail::intAddOverflow(total, part.value, &total)) {
+        if (!part.valid) {
             return false;
+        }
+        for (unsigned i = 0; i < repeats; ++i) {
+            if (php::detail::intAddOverflow(total, part.value, &total)) {
+                return false;
+            }
         }
         last = entry;
         lastName = name;
@@ -2068,10 +2088,62 @@ static inline php::Variant typephp_sum_slice(Sum sum, Slice slice, const php::Ar
     return php::call(sum(), php::VarList{php::callArray(slice(), php::VarList{input, offset, limit...})});
 }
 
-template <typename Sum, typename Pad>
-static inline php::Variant typephp_sum_pad(Sum sum, Pad pad, const php::Array &input, php::Int size, php::Int value) {
-    auto *table = typephp_detail::denseList(input);
-    if (table && size >= -static_cast<php::Int>(HT_MAX_SIZE) && size <= static_cast<php::Int>(HT_MAX_SIZE)) {
+// Preserve array_sum's grouping and the final foreach binding. No PHP
+// callback, conversion or destructor may run before all chunks pass.
+static inline bool typephp_try_sum_chunks(const zval *source, uint32_t width, php::Int &sum, php::Variant &row) {
+    if (!width || EG(exception) || !typephp_array_count_term(source).valid) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(source);
+    if (!HT_IS_WITHOUT_HOLES(table) || !table->nNumUsed) {
+        return !table->nNumUsed;
+    }
+    auto *previous = row.ptr();
+    if (Z_TYPE_P(previous) == IS_ARRAY) {
+        zval *entry;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(previous), entry) {
+            if (Z_TYPE_P(entry) != IS_LONG) {
+                return false;
+            }
+        } ZEND_HASH_FOREACH_END();
+    } else if (Z_TYPE_P(previous) > IS_STRING) {
+        return false;
+    }
+
+    php::Int total = sum;
+    uint32_t start = 0, count;
+    for (;;) {
+        count = std::min(width, table->nNumUsed - start);
+        php::Int part = 0;
+        if (!typephp_detail::reduceIntegers<false>(table, {start, count}, part) ||
+            php::detail::intAddOverflow(total, part, &total)) {
+            return false;
+        }
+        if (start + count == table->nNumUsed) {
+            break;
+        }
+        start += count;
+    }
+    auto *last = zend_new_array(count);
+    zend_hash_real_init_packed(last);
+    ZEND_HASH_FILL_PACKED(last) {
+        for (uint32_t i = start; i < table->nNumUsed; ++i) {
+            const auto *value = HT_IS_PACKED(table) ? &table->arPacked[i] : &table->arData[i].val;
+            ZEND_HASH_FILL_ADD(value);
+        }
+    } ZEND_HASH_FILL_END();
+    zval_ptr_dtor(previous);
+    ZVAL_ARR(previous, last);
+    sum = total;
+    return true;
+}
+
+static inline TypePhpIntegerTerm typephp_sum_pad_term(const zval *input, php::Int size, php::Int value) {
+    if (!typephp_array_count_term(input).valid || EG(exception)) {
+        return {0, false};
+    }
+    auto *table = Z_ARRVAL_P(input);
+    if (HT_IS_WITHOUT_HOLES(table) && size >= -static_cast<php::Int>(HT_MAX_SIZE) && size <= static_cast<php::Int>(HT_MAX_SIZE)) {
         const auto count = zend_hash_num_elements(table);
         const auto extra = std::max<php::Int>(0, ZEND_ABS(size) - count);
         php::Int padding;
@@ -2080,9 +2152,18 @@ static inline php::Variant typephp_sum_pad(Sum sum, Pad pad, const php::Array &i
             php::Int total = size < 0 ? padding : 0;
             if (typephp_detail::reduceIntegers<false>(table, {0, count}, total)
                 && (size < 0 || !php::detail::intAddOverflow(total, padding, &total))) {
-                return total;
+                return {total, true};
             }
         }
+    }
+    return {0, false};
+}
+
+template <typename Sum, typename Pad>
+static inline php::Variant typephp_sum_pad(Sum sum, Pad pad, const php::Array &input, php::Int size, php::Int value) {
+    const auto total = typephp_sum_pad_term(input.const_ptr(), size, value);
+    if (total.valid) {
+        return total.value;
     }
     return php::call(sum(), php::VarList{php::callArray(pad(), php::VarList{input, size, value})});
 }
