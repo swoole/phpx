@@ -2297,23 +2297,38 @@ class IntegerPropertyCache final {
 
     // Borrow only for a non-reentrant scalar operation. Materialize an
     // owning receiver before any warning, magic method or conversion.
+    zend_always_inline bool tryWriteAt(const zval *entry, const String &member, Int value) {
+        auto *slot = lookup<true>(entry, member);
+        if (!slot) {
+            return false;
+        }
+        Z_LVAL_P(slot) = value;
+        return true;
+    }
+
     zend_always_inline void writeAt(const Array &base, Int key, const String &member, Int value) {
-        if (auto *slot = lookup<true>(detail::probeDim(base.const_ptr(), key), member)) {
-            Z_LVAL_P(slot) = value;
+        if (tryWriteAt(detail::probeDim(base.const_ptr(), key), member, value)) {
             return;
         }
         typephp_write_property_scoped(base.get(key), member, Variant(value), nullptr);
     }
 
     zend_always_inline zval *writableArrayAt(const Array &base, Int key, const String &member) {
-        auto *object = detail::probeDim(base.const_ptr(), key);
+        return writableArrayAt(detail::probeDim(base.const_ptr(), key), member);
+    }
+
+    zend_always_inline zval *writableArrayAt(const zval *object, const String &member) {
         auto *field = lookup<true, IS_ARRAY>(object, member);
         return field && Z_OBJ_HT_P(object)->get_property_ptr_ptr == zend_std_get_property_ptr_ptr ? field : nullptr;
     }
 
     template <typename Key>
     zend_always_inline const zval *probeIndexAt(const Array &base, Int key, const String &member, const Key &index) {
-        const auto *entry = detail::probeDim(base.const_ptr(), key);
+        return probeIndexAt(detail::probeDim(base.const_ptr(), key), member, index);
+    }
+
+    template <typename Key>
+    zend_always_inline const zval *probeIndexAt(const zval *entry, const String &member, const Key &index) {
         if (!entry || Z_TYPE_P(entry) != IS_OBJECT || Z_OBJ_HT_P(entry)->has_property != zend_std_has_property) {
             return nullptr;
         }
@@ -2339,7 +2354,12 @@ class IntegerPropertyCache final {
 
     zend_always_inline bool tryStoreIndex(const Array &base, Int key, const String &member,
                                           const detail::ArrayDimAssignment &operands) {
-        auto *field = writableArrayAt(base, key, member);
+        return tryStoreIndex(detail::probeDim(base.const_ptr(), key), member, operands);
+    }
+
+    zend_always_inline bool tryStoreIndex(const zval *entry, const String &member,
+                                          const detail::ArrayDimAssignment &operands) {
+        auto *field = writableArrayAt(entry, member);
         return field && detail::exclusiveArray(field) &&
             typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid;
     }

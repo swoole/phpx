@@ -435,14 +435,19 @@ static inline php::String typephp_mixed_substr(TypePhpBuiltinResolver resolve, c
 }
 
 // On a successful probe both strings remain live until php_explode returns.
-static inline php::Array typephp_explode_strings(zend_string *separator, const php::String &source,
+static inline php::Array typephp_explode_strings(zend_string *separator, zend_string *source,
                                                   php::Int limit = ZEND_LONG_MAX) {
-    if (UNEXPECTED(!ZSTR_LEN(separator) || limit <= 1 || source.empty())) {
-        return php::fn::explode(php::String(separator), source, limit);
+    if (UNEXPECTED(!ZSTR_LEN(separator) || limit <= 1 || !ZSTR_LEN(source))) {
+        return php::fn::explode(php::String(separator), php::String(source), limit);
     }
     php::Array result;
-    php_explode(separator, source.str(), result.ptr(), limit);
+    php_explode(separator, source, result.ptr(), limit);
     return result;
+}
+
+static inline php::Array typephp_explode_strings(zend_string *separator, const php::String &source,
+                                                  php::Int limit = ZEND_LONG_MAX) {
+    return typephp_explode_strings(separator, source.str(), limit);
 }
 
 template <typename... Limit>
@@ -504,6 +509,38 @@ static inline php::Int typephp_implode_length(const php::String &glue, const php
         separator = glue.length();
     } ZEND_HASH_FOREACH_END();
     return static_cast<php::Int>(length);
+}
+
+// A translation preserves byte length if every possible match does.
+// Empty keys can warn, and conversions of replacement values can call PHP.
+template <typename Fallback>
+static inline php::Int typephp_translation_length(zend_string *source, const zval *map, Fallback fallback) {
+    if (!map || Z_TYPE_P(map) != IS_ARRAY) {
+        return fallback();
+    }
+    zend_string *key;
+    zval *value;
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(map), key, value) {
+        if (!key || !ZSTR_LEN(key) || Z_TYPE_P(value) != IS_STRING || Z_STRLEN_P(value) != ZSTR_LEN(key)) {
+            return fallback();
+        }
+    } ZEND_HASH_FOREACH_END();
+    return static_cast<php::Int>(ZSTR_LEN(source));
+}
+
+// Short character lists need no mask. Leave ranges and malformed masks
+// to the ordinary trim implementation, including its diagnostics.
+template <typename Fallback>
+static inline php::Int typephp_trim_length(zend_string *source, zend_string *chars, int mode, Fallback fallback) {
+    const auto size = ZSTR_LEN(chars);
+    const auto *bytes = ZSTR_VAL(chars);
+    if (size > 16 || (size > 1 && php_memnstr(bytes, "..", 2, bytes + size))) {
+        return fallback();
+    }
+    auto span = php::detail::trimSpan({ZSTR_VAL(source), ZSTR_LEN(source)}, mode, [=](unsigned char byte) {
+        return size == 1 ? static_cast<unsigned char>(*bytes) == byte : std::memchr(bytes, byte, size) != nullptr;
+    });
+    return static_cast<php::Int>(span.length);
 }
 
 // Scalar replacements consume non-overlapping matches, including embedded NUL bytes.

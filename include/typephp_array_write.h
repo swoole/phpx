@@ -606,23 +606,52 @@ static zend_always_inline bool typephp_property_contains_int(
     return property ? typephp_array_contains_int(property, needle) : fallback();
 }
 
-template <typename Fallback>
-static zend_always_inline php::Variant typephp_property_search_int(
-    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int needle, Fallback fallback) {
-    const auto *property = php::detail::propertyArray<false>(receiver, expected, offset);
-    if (!property) {
+// A strict scalar search never calls user code. For a loose integer
+// comparison, restart in Zend before the first conversion or callback.
+// Reindex counts live entries, including those after holes in a packed array.
+template <bool ReturnKey, bool Strict, bool Reindex, typename Needle, typename Fallback>
+static zend_always_inline std::conditional_t<ReturnKey, php::Variant, bool> typephp_array_lookup(
+    const zval *values, Needle needle, Fallback fallback) {
+    if (UNEXPECTED(!values || Z_TYPE_P(values) != IS_ARRAY || EG(exception) ||
+                   (HT_FLAGS(Z_ARRVAL_P(values)) & HASH_FLAG_HAS_EMPTY_IND))) {
         return fallback();
     }
+    php::Int position = 0;
     zend_ulong index;
     zend_string *key;
     zval *item;
-    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(property), index, key, item) {
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(values), index, key, item) {
         ZVAL_DEREF(item);
-        if (Z_TYPE_P(item) == IS_LONG && Z_LVAL_P(item) == needle) {
-            return key ? php::Variant(key) : php::Variant(static_cast<php::Int>(index));
+        bool match;
+        if constexpr (std::is_same_v<Needle, zend_string *>) {
+            static_assert(Strict);
+            match = Z_TYPE_P(item) == IS_STRING && zend_string_equals(needle, Z_STR_P(item));
+        } else {
+            if (!Strict && Z_TYPE_P(item) != IS_LONG) {
+                return fallback();
+            }
+            match = Z_TYPE_P(item) == IS_LONG && Z_LVAL_P(item) == needle;
         }
+        if (match) {
+            if constexpr (!ReturnKey) {
+                return true;
+            } else if constexpr (Reindex) {
+                return position;
+            } else {
+                return key ? php::Variant(key) : php::Variant(static_cast<php::Int>(index));
+            }
+        }
+        ++position;
     } ZEND_HASH_FOREACH_END();
     return false;
+}
+
+// Retain the entry point used by previously generated translation units.
+template <typename Fallback>
+static zend_always_inline php::Variant typephp_property_search_int(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, php::Int needle, Fallback fallback) {
+    return typephp_array_lookup<true, true, false>(
+        php::detail::propertyArray<false>(receiver, expected, offset), needle, fallback);
 }
 
 template <typename Fallback>
@@ -777,7 +806,7 @@ static zend_always_inline TypePhpIntegerTerm typephp_try_store_scalar_index(
     if (property && value.isInt() && (key.isInt() || key.isString())) {
         auto *table = Z_ARRVAL_P(property);
         auto *slot = key.isInt() ? php::detail::findDim(table, Z_LVAL_P(key.const_ptr()))
-                                 : zend_symtable_find(table, Z_STR_P(key.const_ptr()));
+                                 : php::detail::findStringOffset(table, Z_STR_P(key.const_ptr()));
         // A completed by-reference foreach can leave private, untyped cells.
         if (slot && Z_ISREF_P(slot) && Z_REFCOUNT_P(slot) == 1 && !ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(slot))) {
             slot = Z_REFVAL_P(slot);
@@ -1565,10 +1594,9 @@ static zend_always_inline bool tryStoreNestedScalar(zval *root, const Variant &o
 // All operands are independent snapshots. Validate before either COW
 // separation and look up each bucket again after its table changes.
 template <auto CheckedOperation>
-static inline bool typephp_try_update_nested(php::Variant &base, const php::Variant &outer,
+static inline bool typephp_try_update_nested(zval *root, const php::Variant &outer,
                                               const php::Variant &inner, const php::Variant &step) {
-    auto *root = base.ptr();
-    if (EG(exception) || Z_TYPE_P(root) != IS_ARRAY || !step.isInt() ||
+    if (!root || EG(exception) || Z_TYPE_P(root) != IS_ARRAY || !step.isInt() ||
         (!outer.isInt() && !outer.isString()) || (!inner.isInt() && !inner.isString())) {
         return false;
     }
@@ -1597,6 +1625,12 @@ static inline bool typephp_try_update_nested(php::Variant &base, const php::Vari
     }
     Z_LVAL_P(slot) = result;
     return true;
+}
+
+template <auto CheckedOperation>
+static inline bool typephp_try_update_nested(php::Variant &base, const php::Variant &outer,
+                                              const php::Variant &inner, const php::Variant &step) {
+    return typephp_try_update_nested<CheckedOperation>(base.ptr(), outer, inner, step);
 }
 
 // Both keys and the RHS are already independent snapshots. A direct store

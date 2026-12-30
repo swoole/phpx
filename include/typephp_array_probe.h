@@ -465,7 +465,7 @@ static zend_always_inline bool tryChildInteger(const Variant &receiver, zend_cla
     return tryChildInteger<Write>(probeChildProperty<Write>(receiver, owner, first, middle, second, child, offset), value);
 }
 
-enum class IntegerStep { Next, Stop, Retry };
+enum class IntegerStep { Next, Stop, StopAll, Retry };
 
 
 // A step may write only to private scratch storage. No row, accumulator or
@@ -564,23 +564,74 @@ static zend_always_inline bool typephp_try_read_integer(php::Int &out, const php
     return true;
 }
 
+// The body is a checked integer expression with no writes beyond the
+// reduction and loop bindings. Commit both bindings only after a full
+// traversal or a successful break, so a miss can replay both loops.
+template <typename Step>
+static inline bool typephp_try_fold_pairs(const zval *outer, const zval *inner, php::Int &sum,
+                                           php::Variant &y, php::Variant &x, Step step) {
+    if (!outer || !inner || Z_TYPE_P(outer) != IS_ARRAY || Z_TYPE_P(inner) != IS_ARRAY ||
+        &x == &y || EG(exception) ||
+        Z_TYPE_P(x.ptr()) > IS_DOUBLE || Z_TYPE_P(y.ptr()) > IS_DOUBLE) {
+        return false;
+    }
+    using Action = php::detail::IntegerStep;
+    php::Int total = sum, lastX = 0, lastY = 0;
+    bool visited = false, paired = false, done = false;
+    zval *a, *b;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(outer), a) {
+        if (Z_TYPE_P(a) != IS_LONG) {
+            return false;
+        }
+        visited = true;
+        lastX = Z_LVAL_P(a);
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(inner), b) {
+            if (Z_TYPE_P(b) != IS_LONG) {
+                return false;
+            }
+            paired = true;
+            lastY = Z_LVAL_P(b);
+            auto action = step(total, lastY, lastX);
+            if (action == Action::Retry) {
+                return false;
+            }
+            if (action != Action::Next) {
+                done = action == Action::StopAll;
+                break;
+            }
+        } ZEND_HASH_FOREACH_END();
+        if (done) {
+            break;
+        }
+    } ZEND_HASH_FOREACH_END();
+    if (visited) {
+        ZVAL_LONG(x.ptr(), lastX);
+    }
+    if (paired) {
+        ZVAL_LONG(y.ptr(), lastY);
+        sum = total;
+    }
+    return true;
+}
+
 // The step touches only the temporary accumulator. On a guard miss the
 // original loop starts with all bindings intact, even after a continue.
 template <bool KeyLength = false, typename Step>
 static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::Int &sum,
                                                          php::Variant &target, Step step, php::Variant *key = nullptr) {
-    if (Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
+    if (!base || Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
         (key && (key == &target || Z_TYPE_P(key->ptr()) > (KeyLength ? IS_STRING : IS_DOUBLE)))) {
         return false;
     }
     const auto *table = Z_ARRVAL_P(base);
-    if (KeyLength ? (!key || HT_IS_PACKED(table) || (HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND)) : !HT_IS_PACKED(table)) {
+    const bool packed = HT_IS_PACKED(table);
+    if ((HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND) || (KeyLength ? (!key || packed) : (key && !packed))) {
         return false;
     }
     php::Int total = sum;
     uint32_t last = 0;
     for (uint32_t i = 0; i < table->nNumUsed; ++i) {
-        const auto *slot = KeyLength ? &table->arData[i].val : &table->arPacked[i];
+        const auto *slot = packed ? &table->arPacked[i] : &table->arData[i].val;
         if (Z_TYPE_P(slot) != IS_LONG) {
             return false;
         }
@@ -613,7 +664,7 @@ static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::
             if (key) {
                 ZVAL_LONG(key->ptr(), last);
             }
-            ZVAL_LONG(target.ptr(), Z_LVAL(table->arPacked[last]));
+            ZVAL_LONG(target.ptr(), packed ? Z_LVAL(table->arPacked[last]) : Z_LVAL(table->arData[last].val));
         }
         sum = total;
     }
@@ -1031,10 +1082,8 @@ static zend_always_inline TypePhpIntegerTerm typephp_array_count_term(const php:
     return typephp_array_count_term(array.unwrap_ptr());
 }
 
-template <typename Fallback>
-static zend_always_inline void typephp_read_object_link(php::Object &target, const php::Variant &receiver,
-                                                         zend_class_entry *expected, uint32_t offset, Fallback fallback) {
-    const auto *slot = php::detail::plainProperty<false>(receiver.const_ptr(), expected, offset);
+template <typename Target, typename Fallback>
+static zend_always_inline void typephp_read_object_link(Target &target, const zval *slot, Fallback fallback) {
     // A method can replace its own receiver. Retain it through the same
     // statement cleanup as a normally resolved property read.
     if (slot && Z_TYPE_P(slot) == IS_OBJECT && Z_TYPE_P(target.ptr()) <= IS_NULL && !EG(exception)) {
@@ -1042,6 +1091,12 @@ static zend_always_inline void typephp_read_object_link(php::Object &target, con
     } else {
         target = fallback();
     }
+}
+
+template <typename Fallback>
+static zend_always_inline void typephp_read_object_link(php::Object &target, const php::Variant &receiver,
+                                                         zend_class_entry *expected, uint32_t offset, Fallback fallback) {
+    typephp_read_object_link(target, php::detail::plainProperty<false>(receiver.const_ptr(), expected, offset), fallback);
 }
 
 template <typename Fallback>
@@ -1508,6 +1563,34 @@ static inline php::Array typephp_array_combine(Resolve resolve, TypePhpMergeOper
         return php::Array::adoptArray(result);
     }
     return php::callArray(resolve(), php::VarList{args.left, args.right});
+}
+
+// With no callback, only object truthiness may re-enter PHP. Keep the
+// original key and reference cell for each selected value.
+template <typename Fallback>
+static inline php::Array typephp_filter_truthy(const zval *input, Fallback fallback) {
+    auto *source = Z_ARRVAL_P(input);
+    auto *result = zend_new_array(0);
+    zend_ulong index;
+    zend_string *key;
+    zval *entry;
+    ZEND_HASH_FOREACH_KEY_VAL(source, index, key, entry) {
+        auto *value = entry;
+        ZVAL_DEREF(value);
+        if (UNEXPECTED(Z_TYPE_P(value) == IS_OBJECT || Z_TYPE_P(value) == IS_INDIRECT)) {
+            zend_array_destroy(result);
+            return fallback();
+        }
+        if (zend_is_true(value)) {
+            Z_TRY_ADDREF_P(entry);
+            if (key) {
+                zend_hash_add_new(result, key, entry);
+            } else {
+                zend_hash_index_add_new(result, index, entry);
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
+    return php::Array::adoptArray(result);
 }
 
 // As in ext/standard/array.c, numeric strings become integer keys and
