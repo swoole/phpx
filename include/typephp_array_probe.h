@@ -1125,7 +1125,8 @@ static inline bool typephp_add_join_length(size_t &bytes, size_t separator, Type
 }
 
 template <bool Keys = false, typename Fallback>
-static inline php::Int typephp_implode_length(size_t width, const zval *array, Fallback fallback) {
+static inline php::Int typephp_implode_length(size_t width, const zval *array, Fallback fallback,
+                                               uint32_t minimum = 0, size_t fillWidth = 0) {
     if (!array || Z_TYPE_P(array) != IS_ARRAY || (HT_FLAGS(Z_ARRVAL_P(array)) & HASH_FLAG_HAS_EMPTY_IND) || EG(exception)) {
         return fallback();
     }
@@ -1142,6 +1143,14 @@ static inline php::Int typephp_implode_length(size_t width, const zval *array, F
         }
         separator = width;
     } ZEND_HASH_FOREACH_END();
+    if (minimum > zend_hash_num_elements(Z_ARRVAL_P(array))) {
+        const auto extra = minimum - zend_hash_num_elements(Z_ARRVAL_P(array));
+        if (!typephp_add_join_length(bytes, separator, {static_cast<php::Int>(fillWidth), true}) ||
+            (extra > 1 && width + fillWidth > (ZSTR_MAX_LEN - bytes) / (extra - 1))) {
+            return fallback();
+        }
+        bytes += (extra - 1) * (width + fillWidth);
+    }
     return static_cast<php::Int>(bytes);
 }
 
@@ -1892,14 +1901,21 @@ static inline SliceRange sliceRange(php::Int size, php::Int offset, Length... li
 
 // Never coerce or dereference elements during the probe. A failed operation
 // has no visible effects, so Zend can replay it with its original diagnostics.
-template <bool Product, bool Reverse = false>
-static inline bool reduceIntegers(zend_array *table, SliceRange range, php::Int &total) {
+template <bool Product, bool Reverse = false, typename Predicate = std::nullptr_t>
+static inline bool reduceIntegers(zend_array *table, SliceRange range, php::Int &total, Predicate keep = nullptr) {
     for (uint32_t n = 0; n < range.length; ++n) {
         const auto i = range.start + (Reverse ? range.length - 1 - n : n);
         auto *value = HT_IS_PACKED(table) ? &table->arPacked[i] : &table->arData[i].val;
-        if (Z_TYPE_P(value) != IS_LONG ||
-            (Product ? php::detail::intMulOverflow(total, Z_LVAL_P(value), &total)
-                     : php::detail::intAddOverflow(total, Z_LVAL_P(value), &total))) {
+        if (Z_TYPE_P(value) != IS_LONG) {
+            return false;
+        }
+        if constexpr (!std::is_same_v<Predicate, std::nullptr_t>) {
+            if (!keep(Z_LVAL_P(value))) {
+                continue;
+            }
+        }
+        if (Product ? php::detail::intMulOverflow(total, Z_LVAL_P(value), &total)
+                    : php::detail::intAddOverflow(total, Z_LVAL_P(value), &total)) {
             return false;
         }
     }
@@ -1984,6 +2000,24 @@ struct TypePhpIntegerEntry {
     php::Int value;
 };
 
+// Match array_replace: duplicate the original table and overwrite in insertion
+// order. Overwriting a reference replaces the bucket, not the referenced value.
+template <typename Fallback>
+static inline php::Array typephp_replace_array_patch(const zval *input, std::initializer_list<TypePhpIntegerEntry> patch,
+                                                     Fallback fallback) {
+    if (!typephp_array_count_term(input).valid || EG(exception)) {
+        return fallback();
+    }
+    auto result = php::Array::adoptArray(zend_array_dup(Z_ARRVAL_P(input)));
+    for (const auto &item : patch) {
+        zval replacement;
+        ZVAL_LONG(&replacement, item.value);
+        zend_hash_update(result.array(), item.key, &replacement);
+    }
+    php::throwErrorIfOccurred();
+    return result;
+}
+
 // Only distinct, non-numeric string keys and integer values are emitted.
 // For scalar replacements there is no recursive descent. The associative
 // comparisons have exactly the same equality as decimal string conversion.
@@ -2011,13 +2045,13 @@ static inline php::Int typephp_count_array_patch(const zval *input, std::initial
     return Op == TypePhpArrayPatch::Difference ? size.value - hits : hits;
 }
 
-static inline TypePhpIntegerTerm typephp_array_sum_term(const zval *slot) {
+template <typename Predicate = std::nullptr_t>
+static inline TypePhpIntegerTerm typephp_array_sum_term(const zval *slot, php::Int sum = 0, Predicate keep = nullptr) {
     if (!slot || Z_TYPE_P(slot) != IS_ARRAY || !HT_IS_WITHOUT_HOLES(Z_ARRVAL_P(slot)) || EG(exception)) {
         return {0, false};
     }
     auto *table = Z_ARRVAL_P(slot);
-    php::Int sum = 0;
-    const bool valid = typephp_detail::reduceIntegers<false>(table, {0, zend_hash_num_elements(table)}, sum);
+    const bool valid = typephp_detail::reduceIntegers<false>(table, {0, zend_hash_num_elements(table)}, sum, keep);
     return {sum, valid};
 }
 

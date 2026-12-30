@@ -1485,8 +1485,7 @@ static inline bool typephp_try_erase_current(php::Array &source, php::Variant &k
 // the result type. Only commit an existing integer after both checks.
 template <bool (*Operation)(php::Int, php::Int, php::Int *), typename Key>
 static zend_always_inline bool typephp_try_adjust_property_index(
-    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, const Key &key, php::Int amount) {
-    auto *property = php::detail::propertyArray<true>(receiver, expected, offset);
+    zval *property, const Key &key, php::Int amount) {
     auto *slot = property ? php::detail::findDim(Z_ARRVAL_P(property), key) : nullptr;
     if (!slot || Z_TYPE_P(slot) != IS_LONG) {
         return false;
@@ -1497,6 +1496,13 @@ static zend_always_inline bool typephp_try_adjust_property_index(
     }
     Z_LVAL_P(slot) = result;
     return true;
+}
+
+template <bool (*Operation)(php::Int, php::Int, php::Int *), typename Key>
+static zend_always_inline bool typephp_try_adjust_property_index(
+    const php::Variant &receiver, zend_class_entry *expected, uint32_t offset, const Key &key, php::Int amount) {
+    return typephp_try_adjust_property_index<Operation>(php::detail::propertyArray<true>(receiver, expected, offset),
+                                                        key, amount);
 }
 
 // Older generated code selects addition or subtraction with a boolean.
@@ -1689,6 +1695,21 @@ static zend_always_inline void typephp_store_nested_index(php::Variant &base, co
     }
     auto row = typephp_writable_dim(base, outer);
     typephp_store_dim(row, inner, rhs);
+}
+
+static zend_always_inline const zval *typephp_try_store_nested_index(
+    zval *field, const php::detail::NestedAssignment &operands) {
+    if (!field || !php::detail::exclusiveArray(field)) {
+        return nullptr;
+    }
+    const auto *key = operands.outer.get().const_ptr();
+    auto *table = Z_ARRVAL_P(field);
+    auto *row = Z_TYPE_P(key) == IS_STRING ? php::detail::findStringOffset(table, Z_STR_P(key))
+              : Z_TYPE_P(key) == IS_LONG ? php::detail::findDim(table, Z_LVAL_P(key)) : nullptr;
+    if (!row || Z_TYPE_P(row) != IS_ARRAY || !php::detail::exclusiveArray(row)) {
+        return nullptr;
+    }
+    return typephp_try_store_scalar_index(row, operands.inner.get(), operands.rhs.get()).valid ? field : nullptr;
 }
 
 static zend_always_inline TypePhpIntegerTerm typephp_store_nested_property_index(

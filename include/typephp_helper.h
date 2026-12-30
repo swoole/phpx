@@ -2420,6 +2420,11 @@ class IntegerPropertyCache final {
         return true;
     }
 
+    zend_always_inline zval *exclusiveArrayAt(const zval *entry, const String &member) {
+        auto *field = writableArrayAt(entry, member);
+        return field && detail::exclusiveArray(field) ? field : nullptr;
+    }
+
     zend_always_inline const zval *tryStoreIndex(const Array &base, Int key, const String &member,
                                           const detail::ArrayDimAssignment &operands) {
         return tryStoreIndex(detail::probeDim(base.const_ptr(), key), member, operands);
@@ -2427,11 +2432,10 @@ class IntegerPropertyCache final {
 
     zend_always_inline const zval *tryStoreIndex(const zval *entry, const String &member,
                                           const detail::ArrayDimAssignment &operands) {
-        auto *field = writableArrayAt(entry, member);
+        auto *field = exclusiveArrayAt(entry, member);
         // Only a successful non-reentrant store can lend its array to an
         // immediate scalar read. Never hold this pointer across a statement.
-        if (field && detail::exclusiveArray(field) &&
-            typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid) {
+        if (field && typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid) {
             return field;
         }
         return nullptr;
@@ -2440,17 +2444,7 @@ class IntegerPropertyCache final {
     zend_always_inline const zval *tryStoreNestedIndex(const zval *entry, const String &member,
                                                         detail::NestedAssignment &&operands) {
         auto *field = writableArrayAt(entry, member);
-        if (!field || !detail::exclusiveArray(field)) {
-            return nullptr;
-        }
-        const auto *key = operands.outer.get().const_ptr();
-        auto *table = Z_ARRVAL_P(field);
-        auto *row = Z_TYPE_P(key) == IS_STRING ? detail::findStringOffset(table, Z_STR_P(key))
-                  : Z_TYPE_P(key) == IS_LONG ? detail::findDim(table, Z_LVAL_P(key)) : nullptr;
-        if (!row || Z_TYPE_P(row) != IS_ARRAY || !detail::exclusiveArray(row)) {
-            return nullptr;
-        }
-        return typephp_try_store_scalar_index(row, operands.inner.get(), operands.rhs.get()).valid ? field : nullptr;
+        return typephp_try_store_nested_index(field, operands);
     }
 
     // Only public, initialized integer fields are safe to copy without a
