@@ -672,7 +672,7 @@ static inline bool typephp_try_fold_pairs(const zval *outer, const zval *inner, 
 }
 
 // Until the entire projection succeeds, no binding may change or run a destructor.
-template <bool Scalar = false, typename Project>
+template <bool Scalar = false, bool ByKey = false, typename Project>
 static inline bool typephp_try_fold_fields(const zval *source, php::Int &sum, php::Variant &target,
                                            php::Variant *key, Project project, unsigned repeats = 1) {
     auto *previous = target.ptr();
@@ -691,10 +691,17 @@ static inline bool typephp_try_fold_fields(const zval *source, php::Int &sum, ph
         zend_ulong numeric;
         const bool supported = Scalar ? (Z_TYPE_P(entry) == IS_STRING || Z_TYPE_P(entry) == IS_LONG)
                                       : (Z_TYPE_P(entry) == IS_ARRAY || Z_TYPE_P(entry) == IS_OBJECT);
-        if (!supported || (key && name && ZEND_HANDLE_NUMERIC(name, numeric))) {
+        if ((ByKey ? Z_TYPE_P(entry) >= IS_REFERENCE : !supported) ||
+            (key && name && ZEND_HANDLE_NUMERIC(name, numeric))) {
             return false;
         }
-        const auto part = project(entry);
+        const auto part = [&]() {
+            if constexpr (ByKey) {
+                return project(index, name);
+            } else {
+                return project(entry);
+            }
+        }();
         if (!part.valid) {
             return false;
         }
@@ -721,6 +728,23 @@ static inline bool typephp_try_fold_fields(const zval *source, php::Int &sum, ph
         sum = total;
     }
     return true;
+}
+
+// Resolve the other table once. Only a plain bucket lookup may be repeated
+// without running PHP. The original loop handles references and ArrayAccess.
+template <typename Project>
+static inline bool typephp_try_fold_keys(const zval *source, const zval *other, php::Int &sum, php::Variant &key,
+                                         php::Variant *target, Project project) {
+    if (!other || Z_TYPE_P(other) != IS_ARRAY || (HT_FLAGS(Z_ARRVAL_P(other)) & HASH_FLAG_HAS_EMPTY_IND)) {
+        return false;
+    }
+    auto *table = Z_ARRVAL_P(other);
+    php::Variant ignored;
+    return typephp_try_fold_fields<false, true>(source, sum, target ? *target : ignored, &key,
+        [&](zend_ulong index, zend_string *name) {
+            auto *value = name ? zend_hash_find(table, name) : zend_hash_index_find(table, index);
+            return project(value ? value : php::undef());
+        });
 }
 
 // Each row is the next iterable. Keep both final bindings private until
@@ -1146,7 +1170,8 @@ static inline bool typephp_add_join_length(size_t &bytes, size_t separator, Type
 
 template <bool Keys = false, typename Fallback>
 static inline php::Int typephp_implode_length(size_t width, const zval *array, Fallback fallback,
-                                               uint32_t minimum = 0, size_t fillWidth = 0) {
+                                               uint32_t minimum = 0, size_t fillWidth = 0,
+                                               uint32_t skip = 0, uint32_t limit = UINT32_MAX) {
     if (!array || Z_TYPE_P(array) != IS_ARRAY || (HT_FLAGS(Z_ARRVAL_P(array)) & HASH_FLAG_HAS_EMPTY_IND) || EG(exception)) {
         return fallback();
     }
@@ -1155,6 +1180,14 @@ static inline php::Int typephp_implode_length(size_t width, const zval *array, F
     zend_ulong index;
     zend_string *name;
     ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(array), index, name, entry) {
+        if (skip) {
+            --skip;
+            continue;
+        }
+        if (!limit) {
+            break;
+        }
+        --limit;
         const auto part = Keys ? TypePhpIntegerTerm{name ? static_cast<php::Int>(ZSTR_LEN(name))
                                                         : typephp_integer_length(static_cast<php::Int>(index)), true}
                                : typephp_cast_length(entry);
@@ -1172,6 +1205,54 @@ static inline php::Int typephp_implode_length(size_t width, const zval *array, F
         bytes += (extra - 1) * (width + fillWidth);
     }
     return static_cast<php::Int>(bytes);
+}
+
+// A byte match cannot straddle two pieces. Validate even the tail after
+// a hit: a later conversion may warn, throw or run user code.
+template <typename Fallback>
+static inline php::Variant typephp_find_join_byte(const zval *source, const zend_string *glue,
+                                                  unsigned char needle, Fallback fallback) {
+    if (!source || Z_TYPE_P(source) != IS_ARRAY || EG(exception) ||
+        (HT_FLAGS(Z_ARRVAL_P(source)) & HASH_FLAG_HAS_EMPTY_IND)) {
+        return fallback();
+    }
+    size_t offset = 0;
+    php::Int match = -1;
+    auto scan = [&](const char *data, size_t length) {
+        if (length > ZSTR_MAX_LEN - offset) {
+            return false;
+        }
+        if (match < 0) {
+            if (auto *at = static_cast<const char *>(memchr(data, needle, length))) {
+                match = static_cast<php::Int>(offset + (at - data));
+            }
+        }
+        offset += length;
+        return true;
+    };
+    bool first = true;
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(source), item) {
+        if (!first && !scan(ZSTR_VAL(glue), ZSTR_LEN(glue))) {
+            return fallback();
+        }
+        first = false;
+        if (Z_TYPE_P(item) == IS_STRING) {
+            if (!scan(Z_STRVAL_P(item), Z_STRLEN_P(item))) {
+                return fallback();
+            }
+        } else if (Z_TYPE_P(item) == IS_LONG) {
+            char buffer[MAX_LENGTH_OF_LONG + 1];
+            auto *end = buffer + sizeof(buffer) - 1;
+            const char *start = zend_print_long_to_buf(end, Z_LVAL_P(item));
+            if (!scan(start, end - start)) {
+                return fallback();
+            }
+        } else {
+            return fallback();
+        }
+    } ZEND_HASH_FOREACH_END();
+    return match < 0 ? php::Var(false) : php::Var(match);
 }
 
 template <typename Fallback>
@@ -2073,6 +2154,22 @@ static inline TypePhpIntegerTerm typephp_array_sum_term(const zval *slot, php::I
     auto *table = Z_ARRVAL_P(slot);
     const bool valid = typephp_detail::reduceIntegers<false>(table, {0, zend_hash_num_elements(table)}, sum, keep);
     return {sum, valid};
+}
+
+static inline TypePhpIntegerTerm typephp_count_filtered_pad(const zval *source, php::Int width, php::Int fill) {
+    auto count = typephp_array_count_term(source);
+    if (!count.valid || EG(exception)) {
+        return {0, false};
+    }
+    php::Int total = fill && width > count.value ? width - count.value : 0;
+    zval *entry;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(source), entry) {
+        if (Z_TYPE_P(entry) > IS_STRING) {
+            return {0, false};
+        }
+        total += zend_is_true(entry);
+    } ZEND_HASH_FOREACH_END();
+    return {total, true};
 }
 
 template <typename Sum, typename Slice, typename... Length>
