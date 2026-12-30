@@ -2225,7 +2225,15 @@ class IntegerPropertyCache final {
   public:
     template <bool Subtract>
     zend_always_inline bool tryAdjust(const Variant &receiver, const String &member, Int amount) {
-        auto *slot = lookup<true>(receiver.unwrap_ptr(), member);
+        return tryAdjust<Subtract>(receiver.unwrap_ptr(), member, amount);
+    }
+
+    template <bool Subtract>
+    zend_always_inline bool tryAdjust(const zval *receiver, const String &member, Int amount) {
+        auto *slot = lookup<true>(receiver, member);
+        if (slot && Z_OBJ_HT_P(receiver)->get_property_ptr_ptr != zend_std_get_property_ptr_ptr) {
+            return false;
+        }
         Int result;
         if (!slot || (Subtract ? detail::intSubOverflow(Z_LVAL_P(slot), amount, &result)
                                : detail::intAddOverflow(Z_LVAL_P(slot), amount, &result))) {
@@ -2345,6 +2353,12 @@ class IntegerPropertyCache final {
             return php::undef();
         }
         return nullptr;
+    }
+
+    // A borrowed link is only valid until the next operation that can run PHP.
+    zend_always_inline const zval *objectLink(const zval *entry, const String &member) {
+        const auto *slot = lookup<false, IS_OBJECT>(entry, member);
+        return slot && Z_OBJ_HT_P(entry)->has_property == zend_std_has_property ? slot : nullptr;
     }
 
     zend_always_inline const zval *columnInteger(const zval *entry, const String &member) {

@@ -56,6 +56,7 @@ inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback, C
 
 // A loose comparison can still use the integer path until the first
 // non-integer. No earlier comparison could have run user code.
+template <bool StringNeedle = false>
 inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = true) {
     if (UNEXPECTED(!source.isArray())) {
         return fn::array_keys_filter(source, needle, strict);
@@ -72,6 +73,9 @@ inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = 
             }
             if (result) {
                 zend_array_destroy(result);
+            }
+            if constexpr (StringNeedle) {
+                return fn::array_keys_filter(source, php::toString(needle), false);
             }
             return fn::array_keys_filter(source, needle, false);
         }
@@ -270,6 +274,34 @@ inline Variant arrayCallbackArgument(uint32_t index) {
         php::throwErrorIfOccurred();
     }
     return value;
+}
+
+// Only a compiler-verified arithmetic leaf is callable here. Validate the
+// complete input before invoking it, retaining PHP's weak conversions on a miss.
+template <typename Project, typename Fallback>
+inline Array mapIntegerValues(const zval *source, Project project, Fallback fallback) {
+    if (!source || Z_TYPE_P(source) != IS_ARRAY || EG(exception)) {
+        return fallback();
+    }
+    Array snapshot(source);
+    auto *table = integerCallbackInput(snapshot);
+    if (!table) {
+        return fallback();
+    }
+    zval *entry;
+    auto result = Array::adoptArray(zend_new_array(zend_hash_num_elements(table)));
+    zend_string *key;
+    zend_ulong index;
+    ZEND_HASH_FOREACH_KEY_VAL(table, index, key, entry) {
+        zval mapped;
+        ZVAL_LONG(&mapped, project(Z_LVAL_P(entry)));
+        if (key) {
+            zend_hash_add_new(result.array(), key, &mapped);
+        } else {
+            zend_hash_index_add_new(result.array(), index, &mapped);
+        }
+    } ZEND_HASH_FOREACH_END();
+    return result;
 }
 
 enum class FilterResult { Values, Keys, Count, Column };

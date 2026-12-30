@@ -624,8 +624,13 @@ static zend_always_inline std::conditional_t<ReturnKey, php::Variant, bool> type
         ZVAL_DEREF(item);
         bool match;
         if constexpr (std::is_same_v<Needle, zend_string *>) {
-            static_assert(Strict);
-            match = Z_TYPE_P(item) == IS_STRING && zend_string_equals(needle, Z_STR_P(item));
+            if (Z_TYPE_P(item) == IS_STRING) {
+                match = Strict ? zend_string_equals(needle, Z_STR_P(item)) : zend_fast_equal_strings(needle, Z_STR_P(item));
+            } else if constexpr (!Strict) {
+                return fallback();
+            } else {
+                continue;
+            }
         } else {
             if (!Strict && Z_TYPE_P(item) != IS_LONG) {
                 return fallback();
