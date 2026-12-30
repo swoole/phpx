@@ -2327,7 +2327,8 @@ class IntegerPropertyCache final {
 
     zend_always_inline zval *writableArrayAt(const zval *object, const String &member) {
         auto *field = lookup<true, IS_ARRAY>(object, member);
-        return field && Z_OBJ_HT_P(object)->get_property_ptr_ptr == zend_std_get_property_ptr_ptr ? field : nullptr;
+        return field && Z_OBJ_HT_P(object)->get_property_ptr_ptr == zend_std_get_property_ptr_ptr &&
+               Z_OBJ_HT_P(object)->has_property == zend_std_has_property ? field : nullptr;
     }
 
     template <typename Key>
@@ -2335,13 +2336,13 @@ class IntegerPropertyCache final {
         return probeIndexAt(detail::probeDim(base.const_ptr(), key), member, index);
     }
 
-    template <typename Key>
-    zend_always_inline const zval *probeIndexAt(const zval *entry, const String &member, const Key &index) {
+    template <typename... Keys>
+    zend_always_inline const zval *probeIndexAt(const zval *entry, const String &member, const Keys &...indices) {
         if (!entry || Z_TYPE_P(entry) != IS_OBJECT || Z_OBJ_HT_P(entry)->has_property != zend_std_has_property) {
             return nullptr;
         }
         if (auto *field = lookup<false, IS_ARRAY>(entry, member)) {
-            return detail::probeDim(field, index);
+            return detail::probeDim(field, indices...);
         }
         // A missing declared member is conclusive only for ordinary objects
         // without dynamic properties, lazy initialization or magic accessors.
@@ -2369,6 +2370,36 @@ class IntegerPropertyCache final {
 
     zend_always_inline const zval *columnInteger(const zval *entry, const String &member) {
         return readAt<IS_LONG>(entry, member);
+    }
+
+    // For integer columns SORT_STRING equality is exactly integer equality.
+    // On a collision retry the whole expression before exposing a result.
+    template <typename Fallback>
+    inline Int countDistinctColumn(const zval *source, const String &member, Fallback fallback) {
+        if (!source || Z_TYPE_P(source) != IS_ARRAY || zend_hash_num_elements(Z_ARRVAL_P(source)) > 32 || EG(exception)) {
+            return fallback();
+        }
+        Int keys[32];
+        uint32_t seen = 0;
+        Int count = 0;
+        zval *entry;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(source), entry) {
+            auto *field = columnInteger(entry, member);
+            if (!field) {
+                return fallback();
+            }
+            const Int value = Z_LVAL_P(field);
+            const auto index = static_cast<zend_ulong>(value) & 31;
+            const uint32_t bit = 1u << index;
+            if (!(seen & bit)) {
+                keys[index] = value;
+                seen |= bit;
+                ++count;
+            } else if (keys[index] != value) {
+                return fallback();
+            }
+        } ZEND_HASH_FOREACH_END();
+        return count;
     }
 
     // Both probes are non-reentrant. Pin the new value before releasing the
@@ -2399,11 +2430,27 @@ class IntegerPropertyCache final {
         auto *field = writableArrayAt(entry, member);
         // Only a successful non-reentrant store can lend its array to an
         // immediate scalar read. Never hold this pointer across a statement.
-        if (field && Z_OBJ_HT_P(entry)->has_property == zend_std_has_property && detail::exclusiveArray(field) &&
+        if (field && detail::exclusiveArray(field) &&
             typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid) {
             return field;
         }
         return nullptr;
+    }
+
+    zend_always_inline const zval *tryStoreNestedIndex(const zval *entry, const String &member,
+                                                        detail::NestedAssignment &&operands) {
+        auto *field = writableArrayAt(entry, member);
+        if (!field || !detail::exclusiveArray(field)) {
+            return nullptr;
+        }
+        const auto *key = operands.outer.get().const_ptr();
+        auto *table = Z_ARRVAL_P(field);
+        auto *row = Z_TYPE_P(key) == IS_STRING ? detail::findStringOffset(table, Z_STR_P(key))
+                  : Z_TYPE_P(key) == IS_LONG ? detail::findDim(table, Z_LVAL_P(key)) : nullptr;
+        if (!row || Z_TYPE_P(row) != IS_ARRAY || !detail::exclusiveArray(row)) {
+            return nullptr;
+        }
+        return typephp_try_store_scalar_index(row, operands.inner.get(), operands.rhs.get()).valid ? field : nullptr;
     }
 
     // Only public, initialized integer fields are safe to copy without a

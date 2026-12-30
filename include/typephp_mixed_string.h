@@ -28,6 +28,16 @@ static zend_always_inline php::Variant typephp_find_string(const zend_string *so
     return pos == std::string_view::npos ? php::Variant(false) : php::Variant(static_cast<php::Int>(pos));
 }
 
+// strlen(strstr(...) ?: literal) must also reject the falsey suffix "0".
+static inline php::Int typephp_suffix_length(const zend_string *source, const zend_string *needle, php::Int missing) {
+    const std::string_view text(ZSTR_VAL(source), ZSTR_LEN(source));
+    const auto pos = text.find(std::string_view(ZSTR_VAL(needle), ZSTR_LEN(needle)));
+    if (pos == std::string_view::npos || pos == text.size() || (text.size() - pos == 1 && text[pos] == '0')) {
+        return missing;
+    }
+    return static_cast<php::Int>(text.size() - pos);
+}
+
 // strrchr uses only the first byte. An empty needle denotes NUL.
 template <bool LastByte>
 static inline php::Variant typephp_search_suffix(zend_string *source, const zend_string *needle) {

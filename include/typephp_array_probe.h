@@ -657,6 +657,52 @@ static inline bool typephp_try_fold_pairs(const zval *outer, const zval *inner, 
     return true;
 }
 
+// Until the entire projection succeeds, no binding may change or run a destructor.
+template <typename Project>
+static inline bool typephp_try_fold_fields(const zval *source, php::Int &sum, php::Variant &target,
+                                           php::Variant *key, Project project) {
+    auto *previous = target.ptr();
+    if (!source || Z_TYPE_P(source) != IS_ARRAY || EG(exception) ||
+        (HT_FLAGS(Z_ARRVAL_P(source)) & HASH_FLAG_HAS_EMPTY_IND) ||
+        (key && (key == &target || Z_TYPE_P(key->ptr()) > IS_STRING)) ||
+        (Z_TYPE_P(previous) > IS_STRING &&
+         !((Z_TYPE_P(previous) == IS_ARRAY || Z_TYPE_P(previous) == IS_OBJECT) && Z_REFCOUNT_P(previous) > 1))) {
+        return false;
+    }
+    php::Int total = sum;
+    zval *last = nullptr, *entry;
+    zend_ulong index, lastIndex = 0;
+    zend_string *name, *lastName = nullptr;
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(source), index, name, entry) {
+        zend_ulong numeric;
+        if ((Z_TYPE_P(entry) != IS_ARRAY && Z_TYPE_P(entry) != IS_OBJECT) ||
+            (key && name && ZEND_HANDLE_NUMERIC(name, numeric))) {
+            return false;
+        }
+        const auto part = project(entry);
+        if (!part.valid || php::detail::intAddOverflow(total, part.value, &total)) {
+            return false;
+        }
+        last = entry;
+        lastName = name;
+        lastIndex = index;
+    } ZEND_HASH_FOREACH_END();
+    if (last) {
+        zval_ptr_dtor(previous);
+        ZVAL_COPY(previous, last);
+        if (key) {
+            zval_ptr_dtor(key->ptr());
+            if (lastName) {
+                ZVAL_STR_COPY(key->ptr(), lastName);
+            } else {
+                ZVAL_LONG(key->ptr(), static_cast<zend_long>(lastIndex));
+            }
+        }
+        sum = total;
+    }
+    return true;
+}
+
 // Each row is the next iterable. Keep both final bindings private until
 // every visited item is validated, including a possible empty trailing row.
 template <typename Step>
@@ -1078,15 +1124,20 @@ static inline bool typephp_add_join_length(size_t &bytes, size_t separator, Type
     return true;
 }
 
-template <typename Fallback>
+template <bool Keys = false, typename Fallback>
 static inline php::Int typephp_implode_length(size_t width, const zval *array, Fallback fallback) {
-    if (!array || EG(exception)) {
+    if (!array || Z_TYPE_P(array) != IS_ARRAY || (HT_FLAGS(Z_ARRVAL_P(array)) & HASH_FLAG_HAS_EMPTY_IND) || EG(exception)) {
         return fallback();
     }
     size_t bytes = 0, separator = 0;
     zval *entry;
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(array), entry) {
-        if (!typephp_add_join_length(bytes, separator, typephp_cast_length(entry))) {
+    zend_ulong index;
+    zend_string *name;
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(array), index, name, entry) {
+        const auto part = Keys ? TypePhpIntegerTerm{name ? static_cast<php::Int>(ZSTR_LEN(name))
+                                                        : typephp_integer_length(static_cast<php::Int>(index)), true}
+                               : typephp_cast_length(entry);
+        if (!typephp_add_join_length(bytes, separator, part)) {
             return fallback();
         }
         separator = width;
@@ -1352,6 +1403,22 @@ static zend_always_inline TypePhpIntegerTerm typephp_empty_dim_select(
         return {0, false};
     }
     return {zend_is_true(slot) ? nonempty : empty, true};
+}
+
+// Repeated addition of one integer is monotonic. With all intermediates
+// checked, commit both loop variables only after proving the final sum fits.
+static zend_always_inline bool typephp_try_repeat_integer(php::Int &index, php::Int end, php::Int &sum,
+                                                         TypePhpIntegerTerm term) {
+    php::Int count, delta, result;
+    if (!term.valid || EG(exception) || &index == &sum || index >= end ||
+        php::detail::intSubOverflow(end, index, &count) ||
+        php::detail::intMulOverflow(count, term.value, &delta) ||
+        php::detail::intAddOverflow(sum, delta, &result)) {
+        return false;
+    }
+    index = end;
+    sum = result;
+    return true;
 }
 
 template <typename... Terms>
@@ -1892,6 +1959,68 @@ static inline php::Variant typephp_array_reduce_int(Resolve resolve, const php::
     return php::call(resolve(), php::VarList{input});
 }
 
+// strlen() as an internal callback sees a nonempty decimal string for
+// every integer (including zero). Other conversions may issue diagnostics.
+template <typename Fallback>
+static inline php::Int typephp_count_nonempty_strings(zend_array *table, Fallback fallback) {
+    php::Int count = 0;
+    zval *item;
+    ZEND_HASH_FOREACH_VAL(table, item) {
+        if (Z_TYPE_P(item) == IS_LONG) {
+            ++count;
+        } else if (Z_TYPE_P(item) == IS_STRING) {
+            count += Z_STRLEN_P(item) != 0;
+        } else {
+            return fallback();
+        }
+    } ZEND_HASH_FOREACH_END();
+    return count;
+}
+
+enum class TypePhpArrayPatch { Replace, Difference, Intersection };
+
+struct TypePhpIntegerEntry {
+    zend_string *key;
+    php::Int value;
+};
+
+// Only distinct, non-numeric string keys and integer values are emitted.
+// For scalar replacements there is no recursive descent. The associative
+// comparisons have exactly the same equality as decimal string conversion.
+template <TypePhpArrayPatch Op, typename Fallback>
+static inline php::Int typephp_count_array_patch(const zval *input, std::initializer_list<TypePhpIntegerEntry> patch,
+                                                 Fallback fallback) {
+    const auto size = typephp_array_count_term(input);
+    if (!size.valid) {
+        return fallback();
+    }
+    php::Int hits = 0;
+    for (const auto &item : patch) {
+        const auto *slot = zend_hash_find(Z_ARRVAL_P(input), item.key);
+        if (!slot) {
+            continue;
+        }
+        if (Z_TYPE_P(slot) != IS_LONG) {
+            return fallback();
+        }
+        hits += Op == TypePhpArrayPatch::Replace || Z_LVAL_P(slot) == item.value;
+    }
+    if constexpr (Op == TypePhpArrayPatch::Replace) {
+        return size.value + static_cast<php::Int>(patch.size()) - hits;
+    }
+    return Op == TypePhpArrayPatch::Difference ? size.value - hits : hits;
+}
+
+static inline TypePhpIntegerTerm typephp_array_sum_term(const zval *slot) {
+    if (!slot || Z_TYPE_P(slot) != IS_ARRAY || !HT_IS_WITHOUT_HOLES(Z_ARRVAL_P(slot)) || EG(exception)) {
+        return {0, false};
+    }
+    auto *table = Z_ARRVAL_P(slot);
+    php::Int sum = 0;
+    const bool valid = typephp_detail::reduceIntegers<false>(table, {0, zend_hash_num_elements(table)}, sum);
+    return {sum, valid};
+}
+
 template <typename Sum, typename Slice, typename... Length>
 static inline php::Variant typephp_sum_slice(Sum sum, Slice slice, const php::Array &input,
                                              php::Int offset, Length... limit) {
@@ -2256,6 +2385,38 @@ static zend_always_inline const zval *typephp_probe_count_offset(const php::Arra
     php::Int index;
     return end.valid && !php::detail::intSubOverflow(end.value, distance, &index)
         ? typephp_probe_integer_dim(source, index) : nullptr;
+}
+
+// Traverse array_keys(left) and array_values(right) in insertion order without
+// building either projection. PHP handles holes, references and unequal sizes.
+template <typename Fallback>
+static inline php::Array typephp_combine_keys_values(const zval *left, const zval *right, Fallback fallback) {
+    if (!left || !right || Z_TYPE_P(left) != IS_ARRAY || Z_TYPE_P(right) != IS_ARRAY || EG(exception)) {
+        return fallback();
+    }
+    auto *keys = Z_ARRVAL_P(left);
+    auto *values = Z_ARRVAL_P(right);
+    if (!HT_IS_WITHOUT_HOLES(keys) || !HT_IS_WITHOUT_HOLES(values) || keys->nNumUsed != values->nNumUsed ||
+        ((HT_FLAGS(keys) | HT_FLAGS(values)) & HASH_FLAG_HAS_EMPTY_IND)) {
+        return fallback();
+    }
+    auto result = php::Array::adoptArray(zend_new_array(keys->nNumUsed));
+    for (uint32_t i = 0; i < keys->nNumUsed; ++i) {
+        auto *item = HT_IS_PACKED(values) ? &values->arPacked[i] : &values->arData[i].val;
+        if (Z_TYPE_P(item) >= IS_REFERENCE) {
+            return fallback();
+        }
+        zval copy;
+        ZVAL_COPY(&copy, item);
+        if (HT_IS_PACKED(keys)) {
+            zend_hash_next_index_insert(result.array(), &copy);
+        } else if (auto *key = keys->arData[i].key) {
+            zend_symtable_update(result.array(), key, &copy);
+        } else {
+            zend_hash_index_update(result.array(), keys->arData[i].h, &copy);
+        }
+    }
+    return result;
 }
 
 // Missing fields can make the two column arrays differ in length or shift

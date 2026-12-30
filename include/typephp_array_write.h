@@ -1554,6 +1554,24 @@ static zend_always_inline void typephp_store_dim(php::Variant &base, const php::
 
 namespace php::detail {
 
+// Both operands are snapshots. Do not replace a reference, run a
+// destructor, or write through a table that still needs COW separation.
+static zend_always_inline TypePhpIntegerTerm tryStoreStringIndex(zval *field, const ArrayDimAssignment &operands) {
+    if (!field || !exclusiveArray(field) || !operands.rhs.get().isString()) {
+        return {0, false};
+    }
+    const auto *key = operands.key.get().const_ptr();
+    auto *table = Z_ARRVAL_P(field);
+    auto *slot = Z_TYPE_P(key) == IS_STRING ? findStringOffset(table, Z_STR_P(key))
+               : Z_TYPE_P(key) == IS_LONG ? findDim(table, Z_LVAL_P(key)) : nullptr;
+    if (!slot || Z_TYPE_P(slot) != IS_STRING) {
+        return {0, false};
+    }
+    zend_string_release(Z_STR_P(slot));
+    ZVAL_STR_COPY(slot, Z_STR_P(operands.rhs.get().const_ptr()));
+    return {static_cast<php::Int>(Z_STRLEN_P(slot)), true};
+}
+
 static zend_always_inline zval *writableChildArray(const Variant &receiver, zend_class_entry *owner,
         uint32_t link, zend_class_entry *child, uint32_t offset) {
     auto *value = probeChildProperty<true>(receiver, owner, link, child, offset);
