@@ -730,6 +730,25 @@ class StdVector : public StdContainerIterationState {
     void reserve(Int count) {
         reserveStorage(data_, count);
     }
+    template <typename Source>
+    void appendAll(const Source &other) {
+        assertStructureMutable();
+        const auto count = other.size();
+        if (UNEXPECTED(count > data_.max_size() - data_.size())) {
+            throwExceptionEx(zend_ce_value_error, 0, "Invalid std::vector size");
+        }
+        if constexpr (std::is_same_v<Source, StdVector<T>>) {
+            if (this == &other) {
+                // Range insertion cannot use iterators from its own destination.
+                data_.reserve(count * 2);
+                for (std::size_t i = 0; i < count; ++i) {
+                    data_.push_back(data_[i]);
+                }
+                return;
+            }
+        }
+        data_.insert(data_.end(), other.begin(), other.end());
+    }
     void push_back(const T &value) {
         assertStructureMutable();
         data_.push_back(value);
@@ -866,6 +885,7 @@ class StdOrderedMap : public StdContainerIterationState {
     std::map<K, T, Compare> data_;
 
   public:
+    using StdContainerIterationState::assertStructureMutable;
     using key_type = K;
 
     StdOrderedMap() = default;
@@ -1021,6 +1041,7 @@ class StdMap : public StdContainerIterationState {
     }
 
   public:
+    using StdContainerIterationState::assertStructureMutable;
     using key_type = K;
 
     StdMap() = default;

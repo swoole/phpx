@@ -730,3 +730,46 @@ TEST(std_container_init, array_import_owns_keys_and_dereferences_values) {
         ASSERT_EQ(local.size(), 0u);
     }
 }
+
+TEST(std_container_algorithms, aggregates_and_merge) {
+    StdArray<uint8_t, 3> input{200, 2, 200};
+    EXPECT_EQ(stdSum<Int>(input), 402);
+    EXPECT_EQ((stdExtremum<uint8_t, false>(input)), 2);
+    EXPECT_EQ((stdExtremum<uint8_t, true>(input)), 200);
+    using Vector = StdVector<uint8_t>;
+    auto unique = stdUnique<Vector, uint8_t>(input);
+    auto merged = stdMerge<Vector>(unique, input);
+    ASSERT_EQ(merged.size(), 5);
+    EXPECT_EQ(merged[1], 2);
+    unique.appendAll(unique);
+    ASSERT_EQ(unique.size(), 4);
+    EXPECT_EQ(unique[2], 200);
+    EXPECT_EQ(unique[3], 2);
+    try_call([] { stdExtremum<Int, true>(StdVector<Int>{}); }, "non-empty");
+    try_call([] { stdSum<Int>(StdVector<Int>{ZEND_LONG_MAX, 1}); }, "overflow");
+}
+
+TEST(std_container_algorithms, in_place_callbacks) {
+    StdVector<bool> flags{true, false, true};
+    stdTransformInPlace<bool>(flags, [](bool b) { return !b; });
+    EXPECT_EQ(stdRemoveIf<bool>(flags, [](bool b) { return !b; }), 2);
+    ASSERT_EQ(flags.size(), 1);
+    EXPECT_TRUE(flags[0]);
+    StdOrderedMap<Int, Int> items;
+    items.offsetSet(10, 2);
+    items.offsetSet(20, 3);
+    auto fail = [](Int value) {
+        if (value == 3) {
+            php::throwError("stop");
+        }
+        return value + 1;
+    };
+    try_call([&] { stdTransformInPlace<Int>(items, fail); }, "stop");
+    try_call([&] { stdRemoveIf<Int>(items, fail); }, "stop");
+    ASSERT_EQ(items.size(), 2);
+    EXPECT_EQ(items[10], 2);
+    EXPECT_EQ(stdRemoveIf<Int>(items, [](Int n) { return n == 2; }), 1);
+    EXPECT_EQ(stdSum<Int>(items), 3);
+    auto guard = items.iterationGuard();
+    try_call([&] { stdTransformInPlace<Int>(items, fail); }, "structurally modify");
+}

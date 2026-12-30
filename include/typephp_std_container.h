@@ -7,6 +7,7 @@
 #include <iterator>
 #include <memory>
 #include <numeric>
+#include <unordered_set>
 #include <utility>
 
 namespace php {
@@ -395,6 +396,36 @@ inline void stdReverse(Container &items) {
     std::reverse(items.begin(), items.end());
 }
 
+namespace detail {
+template <typename Container, typename Entry>
+inline const auto &stdEntryValue(const Entry &entry) {
+    if constexpr (is_std_vector<Container>::value || is_std_array<Container>::value) {
+        return entry;
+    } else {
+        return entry.second;
+    }
+}
+
+inline Int stdCombinedSize(size_t left, size_t right) {
+    if (UNEXPECTED(left > static_cast<size_t>(ZEND_LONG_MAX) || right > static_cast<size_t>(ZEND_LONG_MAX) - left)) {
+        throwExceptionEx(zend_ce_value_error, 0, "Combined container size exceeds PHP_INT_MAX");
+    }
+    return static_cast<Int>(left + right);
+}
+
+template <typename T>
+inline bool stdLess(const T &a, const T &b) {
+    if constexpr (std::is_same_v<T, String>) {
+        return StdStringLess{}(a, b);
+    } else if constexpr (std::is_floating_point_v<T>) {
+        // Place NaNs last so the ordering stays transitive.
+        return !std::isnan(a) && (std::isnan(b) || a < b);
+    } else {
+        return a < b;
+    }
+}
+}  // namespace detail
+
 template <typename Container>
 inline void stdSort(Container &items) {
     if constexpr (is_std_vector<Container>::value) {
@@ -402,16 +433,7 @@ inline void stdSort(Container &items) {
     }
     // Read through the const API to avoid comparing vector<bool> proxy objects.
     using T = std::decay_t<decltype(std::as_const(items).offsetGet(0))>;
-    std::stable_sort(items.begin(), items.end(), [](const T &a, const T &b) {
-        if constexpr (std::is_same_v<T, String>) {
-            return StdStringLess{}(a, b);
-        } else if constexpr (std::is_floating_point_v<T>) {
-            // Place NaNs last so the ordering stays transitive.
-            return !std::isnan(a) && (std::isnan(b) || a < b);
-        } else {
-            return a < b;
-        }
-    });
+    std::stable_sort(items.begin(), items.end(), [](const T &a, const T &b) { return detail::stdLess(a, b); });
 }
 
 namespace detail {
@@ -658,6 +680,153 @@ inline void visitStdValues(const Container &items, Visit visit) {
 template <size_t Windows, typename Container>
 inline auto stdSliceRange(const Container &items) {
     return detail::StdSliceRange<Container, Windows>(items);
+}
+
+// The input storage can be narrower than a PHP integer or float.
+template <typename Result, typename Container>
+inline Result stdSum(const Container &items) {
+    Result total = 0;
+    detail::visitFusedEntries(items, [&](const auto &entry) {
+        const auto &value = detail::stdEntryValue<Container>(entry);
+        if constexpr (std::is_integral_v<Result>) {
+            if (UNEXPECTED(detail::intAddOverflow(total, static_cast<Int>(value), &total))) {
+                throwExceptionEx(zend_ce_arithmetic_error, 0, "Integer overflow in sum()");
+            }
+        } else {
+            total += value;
+        }
+    });
+    return total;
+}
+
+template <typename T, bool Maximum, typename Container>
+inline T stdExtremum(const Container &items) {
+    if (UNEXPECTED(items.size() == 0)) {
+        throwExceptionEx(zend_ce_value_error, 0, "%s() requires a non-empty container", Maximum ? "max" : "min");
+    }
+    auto it = items.begin();
+    T best = detail::stdEntryValue<Container>(*it);
+    for (++it; it != items.end(); ++it) {
+        const auto &entry = *it;
+        const auto &value = detail::stdEntryValue<Container>(entry);
+        if (Maximum ? detail::stdLess<T>(best, value) : detail::stdLess<T>(value, best)) {
+            best = value;
+        }
+    }
+    return best;
+}
+
+template <typename Output, typename T, typename Container>
+inline Output stdUnique(const Container &items) {
+    using Seen = std::conditional_t<std::is_same_v<T, String>,
+                                    std::unordered_set<String, StdStringHash, StdStringEqual>,
+                                    std::unordered_set<T>>;
+    Seen seen;
+    Output result;
+    for (const auto &entry : items) {
+        const auto &value = detail::stdEntryValue<Container>(entry);
+        // NaN is never strictly equal, including to itself.
+        if constexpr (std::is_floating_point_v<T>) {
+            if (!std::isnan(value) && !seen.insert(value).second) {
+                continue;
+            }
+        } else if (!seen.insert(value).second) {
+            continue;
+        }
+        if constexpr (is_std_vector<Output>::value) {
+            result.push_back(value);
+        } else {
+            result.offsetSet(entry.first, value);
+        }
+    }
+    return result;
+}
+
+template <typename Output, typename Left, typename Right>
+inline Output stdMerge(const Left &left, const Right &right) {
+    Output result;
+    if constexpr (is_std_vector<Output>::value || is_std_map<Output>::value) {
+        result.reserve(detail::stdCombinedSize(left.size(), right.size()));
+    }
+    if constexpr (is_std_vector<Output>::value) {
+        result.appendAll(left);
+        result.appendAll(right);
+    } else {
+        auto append = [&](const auto &source) {
+            for (const auto &entry : source) {
+                // Preserve integer keys as well as strings. The right side wins.
+                result.offsetSet(entry.first, entry.second);
+            }
+        };
+        append(left);
+        append(right);
+    }
+    return result;
+}
+
+// Finish all callbacks before committing any algorithm writes. The callbacks
+// themselves can still update individual elements via an alias.
+template <typename T, typename Container, typename Predicate>
+inline Int stdRemoveIf(Container &items, Predicate predicate) {
+    items.assertStructureMutable();
+    if constexpr (is_std_vector<Container>::value) {
+        std::vector<bool> remove;
+        remove.reserve(items.size());
+        detail::visitStdValues<T>(items, [&](const T &value, auto) { remove.push_back(predicate(value)); });
+        size_t write = 0;
+        for (size_t read = 0; read < remove.size(); ++read) {
+            if (!remove[read]) {
+                if (write != read) {
+                    std::iter_swap(items.begin() + write, items.begin() + read);
+                }
+                ++write;
+            }
+        }
+        if (write != remove.size()) {
+            items.resize(static_cast<Int>(write));
+        }
+        return static_cast<Int>(remove.size() - write);
+    } else {
+        std::vector<typename Container::key_type> keys;
+        detail::visitStdValues<T>(items, [&](const T &value, const auto &key) {
+            if (predicate(value)) {
+                keys.push_back(key);
+            }
+        });
+        Int removed = 0;
+        for (const auto &key : keys) {
+            removed += items.remove(key);
+        }
+        return removed;
+    }
+}
+
+template <typename T, typename Container, typename Callback>
+inline void stdTransformInPlace(Container &items, Callback callback) {
+    if constexpr (!is_std_array<Container>::value) {
+        items.assertStructureMutable();
+    }
+    StdVector<T> next;
+    next.reserve(static_cast<Int>(items.size()));
+    detail::withStdContainerRoot<std::is_pointer_v<T>>(next, [&] {
+        detail::visitStdValues<T>(items, [&](const T &value, const auto &) {
+            next.push_back(static_cast<T>(callback(value)));
+        });
+        // Keep the original keys and capacity. Retire old Zend values only
+        // after the whole container is consistent again.
+        auto replacement = next.begin();
+        for (auto it = items.begin(); it != items.end(); ++it, ++replacement) {
+            if constexpr (is_std_array<Container>::value && std::is_same_v<T, bool>) {
+                *it = *replacement;
+            } else if constexpr (is_std_array<Container>::value || is_std_vector<Container>::value) {
+                std::iter_swap(it, replacement);
+            } else if constexpr (std::is_same_v<T, bool>) {
+                it->second = *replacement;
+            } else {
+                std::swap(it->second, *replacement);
+            }
+        }
+    });
 }
 
 // Merge indices instead of exposing the backing storage to a user comparator.
