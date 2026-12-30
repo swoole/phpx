@@ -434,6 +434,17 @@ static inline php::String typephp_mixed_substr(TypePhpBuiltinResolver resolve, c
     return php::call(resolve(), php::VarList{source, offset, length...}).toString();
 }
 
+// On a successful probe both strings remain live until php_explode returns.
+static inline php::Array typephp_explode_strings(zend_string *separator, const php::String &source,
+                                                  php::Int limit = ZEND_LONG_MAX) {
+    if (UNEXPECTED(!ZSTR_LEN(separator) || limit <= 1 || source.empty())) {
+        return php::fn::explode(php::String(separator), source, limit);
+    }
+    php::Array result;
+    php_explode(separator, source.str(), result.ptr(), limit);
+    return result;
+}
+
 template <typename... Limit>
 static inline php::Array typephp_mixed_explode(TypePhpBuiltinResolver resolve, const php::String &delimiter,
                                               const php::Variant &source, Limit... limit) {

@@ -447,6 +447,12 @@ static zend_always_inline bool tryChildInteger(zval *slot, std::conditional_t<Wr
 
 template <bool Write>
 static zend_always_inline bool tryChildInteger(
+    const Variant &receiver, zend_class_entry *owner, uint32_t offset, std::conditional_t<Write, Int, Int &> value) {
+    return tryChildInteger<Write>(plainProperty<Write>(receiver.const_ptr(), owner, offset), value);
+}
+
+template <bool Write>
+static zend_always_inline bool tryChildInteger(
     const Variant &receiver, zend_class_entry *owner, uint32_t linkOffset,
     zend_class_entry *child, uint32_t offset, std::conditional_t<Write, Int, Int &> value) {
     return tryChildInteger<Write>(probeChildProperty<Write>(receiver, owner, linkOffset, child, offset), value);

@@ -1635,7 +1635,14 @@ static zend_always_inline bool typephp_try_store_nested(zval *root, const php::V
     if (!root || EG(exception) || !php::detail::exclusiveArray(root) || !value.isInt()) {
         return false;
     }
-    auto *row = php::detail::literalIndex(Z_ARRVAL_P(root), outer.const_ptr());
+    // A local string key may be the decimal spelling of an integer index.
+    const auto *keyValue = outer.const_ptr();
+    if (UNEXPECTED(Z_TYPE_P(keyValue) != IS_STRING && Z_TYPE_P(keyValue) != IS_LONG)) {
+        return false;
+    }
+    auto *row = Z_TYPE_P(keyValue) == IS_STRING
+        ? php::detail::findStringOffset(Z_ARRVAL_P(root), Z_STR_P(keyValue))
+        : php::detail::findDim(Z_ARRVAL_P(root), Z_LVAL_P(keyValue));
     if (!row || !php::detail::exclusiveArray(row)) {
         return false;
     }
