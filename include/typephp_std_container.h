@@ -192,6 +192,32 @@ inline bool stdKeyExists(const Container &items, const Key &key) {
     }
 }
 
+// Evaluate the key even for an unbound local. Probe once and only visit a
+// present element, so property chains never need a second, throwing lookup.
+template <size_t Depth = 0, typename Container, typename Key, typename Test>
+inline bool stdTestElement(const Container *items, const Key &key, const Test &test) {
+    if (items == nullptr) {
+        return false;
+    }
+    if constexpr (is_std_array<Container>::value) {
+        const Int index = key[Depth];
+        if (!stdKeyExists(*items, index)) {
+            return false;
+        }
+        const auto &entry = (*items)[static_cast<size_t>(index)];
+        if constexpr (Depth + 1 < std::tuple_size_v<Key>) {
+            return stdTestElement<Depth + 1>(&entry, key, test);
+        } else {
+            return test(entry);
+        }
+    } else if constexpr (is_std_vector<Container>::value) {
+        return stdKeyExists(*items, key) && test(items->offsetGet(key));
+    } else {
+        const auto *entry = items->findValue(key);
+        return entry != nullptr && test(*entry);
+    }
+}
+
 // Return a value, never a reference into a temporary container or fallback.
 template <typename T, typename Container, typename Key>
 inline T stdGetOrDefault(const Container &items, const Key &key, const T &fallback) {
