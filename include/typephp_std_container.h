@@ -166,7 +166,7 @@ class LazyStdContainerSlot {
 
 // Keep the container and its GC root at a stable address, even for large
 // fixed arrays. An unbound local owns no storage and registers no root.
-template <typename T, bool Trace = true>
+template <typename T, bool Trace = true, bool Shared = Trace>
 class NativeContainerSlot {
     struct NoRoot {
         explicit NoRoot(const T &) noexcept {}
@@ -181,16 +181,56 @@ class NativeContainerSlot {
         explicit Storage(Args &&...args) : items(std::forward<Args>(args)...), root(items) {}
     };
 
-    std::unique_ptr<Storage> current_;
+    // Private scalar slots keep unique storage. Aliases of a Native slot
+    // share the allocation and its single root, even after the source rebinds.
+    using Owner = std::conditional_t<Shared, std::shared_ptr<T>, std::unique_ptr<T>>;
+    Owner current_;
+
+    template <typename... Args>
+    static Owner create(Args &&...args) {
+        if constexpr (!Shared) {
+            static_assert(!Trace);
+            return std::make_unique<T>(std::forward<Args>(args)...);
+        } else {
+            auto storage = std::make_shared<Storage>(std::forward<Args>(args)...);
+            return Owner(storage, &storage->items);
+        }
+    }
 
   public:
+    NativeContainerSlot() = default;
+    explicit NativeContainerSlot(T &items) noexcept {
+        borrow(items);
+    }
+
+    // A direct local or a caller-owned argument outlives all local bindings.
+    void borrow(T &items) noexcept {
+        current_ = Owner(Owner{}, &items);
+    }
+
+    void share(const NativeContainerSlot &source, const char *name) {
+        if (UNEXPECTED(!source.isDefined())) {
+            throwUninitializedStdContainer(name);
+        }
+        current_ = source.current_;
+    }
+
+    void returnInto(T &result, const char *name) {
+        auto &items = get(name);
+        if (current_.use_count() == 1) {
+            result = std::move(items);
+        } else {
+            result = items;
+        }
+    }
+
     bool isDefined() const noexcept {
         return static_cast<bool>(current_);
     }
 
     T &value() const noexcept {
         ZEND_ASSERT(isDefined());
-        return current_->items;
+        return *current_;
     }
 
     T &get(const char *name) const {
@@ -206,7 +246,7 @@ class NativeContainerSlot {
 
     template <typename... Args>
     void emplace(Args &&...args) {
-        current_ = std::make_unique<Storage>(std::forward<Args>(args)...);
+        current_ = create(std::forward<Args>(args)...);
     }
 
     // Only for unaliased Native vectors whose capacity is never observed.
@@ -214,8 +254,14 @@ class NativeContainerSlot {
     void reuseEmptyVector() {
         static_assert(is_std_vector<T>::value);
         constexpr std::size_t maxRetainedCapacity = 64;
-        if (current_ && current_->items.capacity() <= maxRetainedCapacity) {
-            current_->items.clear();
+        if (current_ && current_->capacity() <= maxRetainedCapacity) {
+            if constexpr (Shared) {
+                if (current_.use_count() != 1) {
+                    emplace();
+                    return;
+                }
+            }
+            current_->clear();
         } else {
             emplace();
         }
@@ -225,8 +271,8 @@ class NativeContainerSlot {
     void replace(Populate populate) {
         // The RHS can read the old binding, trigger GC or throw after a
         // partial write. Only publish a completely initialized result.
-        auto next = std::make_unique<Storage>();
-        populate(next->items);
+        auto next = create();
+        populate(*next);
         current_.swap(next);
     }
 };

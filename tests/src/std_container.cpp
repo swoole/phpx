@@ -773,3 +773,26 @@ TEST(std_container_algorithms, in_place_callbacks) {
     auto guard = items.iterationGuard();
     try_call([&] { stdTransformInPlace<Int>(items, fail); }, "structurally modify");
 }
+
+TEST(std_container_box, native_shared_bindings) {
+    using Vector = StdVector<Int>;
+    NativeContainerSlot<Vector, false, true> slot, alias;
+    slot.emplace();
+    slot.value().push_back(5);
+    alias.share(slot, "slot");
+    slot.reuseEmptyVector();
+    EXPECT_EQ(alias.value()[0], 5);
+    EXPECT_EQ(slot.value().size(), 0);
+    slot.reset();
+    try_call([&] { alias.share(slot, "slot"); }, "Uninitialized Std container $slot");
+    EXPECT_EQ(alias.value()[0], 5);
+    Vector input{7};
+    slot.borrow(input);
+    alias.share(slot, "slot");
+    alias.value()[0] = 9;
+    Vector result;
+    alias.returnInto(result, "alias");
+    EXPECT_EQ(result[0], 9);
+    ASSERT_EQ(input.size(), 1);
+    EXPECT_EQ(input[0], 9);
+}
