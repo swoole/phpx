@@ -135,6 +135,18 @@ class NativeContainerSlot {
         current_ = std::make_unique<Storage>(std::forward<Args>(args)...);
     }
 
+    // Only for unaliased Native vectors whose capacity is never observed.
+    // Bound retained storage after a large iteration to 64 entries per slot.
+    void reuseEmptyVector() {
+        static_assert(is_std_vector<T>::value);
+        constexpr std::size_t maxRetainedCapacity = 64;
+        if (current_ && current_->items.capacity() <= maxRetainedCapacity) {
+            current_->items.clear();
+        } else {
+            emplace();
+        }
+    }
+
     template <typename Populate>
     void replace(Populate populate) {
         // The RHS can read the old binding, trigger GC or throw after a
