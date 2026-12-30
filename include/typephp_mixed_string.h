@@ -62,6 +62,15 @@ static zend_always_inline php::Variant typephp_find_ascii_byte(const zend_string
 }
 
 // The compiler has proved a one-byte needle. Keep offset diagnostics in strpos.
+static zend_always_inline php::Variant typephp_strpos_strings(zend_string *source, zend_string *needle) {
+    if (!ZSTR_LEN(needle)) {
+        return php::Int{0};
+    }
+    const char *begin = ZSTR_VAL(source);
+    const char *hit = php_memnstr(begin, ZSTR_VAL(needle), ZSTR_LEN(needle), begin + ZSTR_LEN(source));
+    return hit ? php::Variant(static_cast<php::Int>(hit - begin)) : php::Variant(false);
+}
+
 static zend_always_inline php::Variant typephp_strpos_byte(
     const php::String &source, const php::String &needle, php::Int offset) {
     const auto length = source.length();

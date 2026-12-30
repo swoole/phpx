@@ -56,8 +56,8 @@ inline Variant sumColumn(const Array &rows, const Key &key, Fallback fallback, C
 
 // A loose comparison can still use the integer path until the first
 // non-integer. No earlier comparison could have run user code.
-template <bool StringNeedle = false>
-inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = true) {
+template <bool StringNeedle = false, typename Needle>
+inline Array keysForScalarValue(const Array &source, Needle needle, bool strict = true) {
     if (UNEXPECTED(!source.isArray())) {
         return fn::array_keys_filter(source, needle, strict);
     }
@@ -67,7 +67,8 @@ inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = 
     zval *entry;
     ZEND_HASH_FOREACH_KEY_VAL(source.array(), index, key, entry) {
         ZVAL_DEREF(entry);
-        if (Z_TYPE_P(entry) != IS_LONG) {
+        constexpr bool text = std::is_same_v<Needle, String>;
+        if (Z_TYPE_P(entry) != (text ? IS_STRING : IS_LONG)) {
             if (strict) {
                 continue;
             }
@@ -79,7 +80,12 @@ inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = 
             }
             return fn::array_keys_filter(source, needle, false);
         }
-        if (Z_LVAL_P(entry) != needle) {
+        if constexpr (text) {
+            if (!(strict ? zend_string_equals(needle.str(), Z_STR_P(entry))
+                         : zend_fast_equal_strings(needle.str(), Z_STR_P(entry)))) {
+                continue;
+            }
+        } else if (Z_LVAL_P(entry) != needle) {
             continue;
         }
         if (!result) {
@@ -94,6 +100,11 @@ inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = 
         zend_hash_next_index_insert_new(result, &value);
     } ZEND_HASH_FOREACH_END();
     return result ? Array::adoptArray(result) : Array::emptyValue();
+}
+
+template <bool StringNeedle = false>
+inline Array keysForIntegerValue(const Array &source, Int needle, bool strict = true) {
+    return keysForScalarValue<StringNeedle>(source, needle, strict);
 }
 
 // Validate the entire input before calling user code. Falling back after
@@ -646,18 +657,68 @@ static inline bool typephp_try_fold_pairs(const zval *outer, const zval *inner, 
     return true;
 }
 
+// Each row is the next iterable. Keep both final bindings private until
+// every visited item is validated, including a possible empty trailing row.
+template <typename Step>
+static inline bool typephp_try_fold_rows(const zval *source, php::Int &sum,
+                                         php::Variant &value, php::Variant &row, Step step) {
+    auto *previous = row.ptr();
+    if (!source || Z_TYPE_P(source) != IS_ARRAY || &value == &row || EG(exception) ||
+        Z_TYPE_P(value.ptr()) > IS_DOUBLE ||
+        (Z_TYPE_P(previous) > IS_DOUBLE && !(Z_TYPE_P(previous) == IS_ARRAY && Z_REFCOUNT_P(previous) > 1))) {
+        return false;
+    }
+    using Action = php::detail::IntegerStep;
+    php::Int total = sum;
+    zval *lastRow = nullptr, *lastValue = nullptr, *entry, *item;
+    bool done = false;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(source), entry) {
+        if (Z_TYPE_P(entry) != IS_ARRAY) {
+            return false;
+        }
+        lastRow = entry;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(entry), item) {
+            if (Z_TYPE_P(item) != IS_LONG) {
+                return false;
+            }
+            lastValue = item;
+            auto action = step(total, Z_LVAL_P(item));
+            if (action == Action::Retry) {
+                return false;
+            }
+            if (action != Action::Next) {
+                done = action == Action::StopAll;
+                break;
+            }
+        } ZEND_HASH_FOREACH_END();
+        if (done) {
+            break;
+        }
+    } ZEND_HASH_FOREACH_END();
+    if (lastRow) {
+        zval_ptr_dtor(previous);
+        ZVAL_COPY(previous, lastRow);
+    }
+    if (lastValue) {
+        ZVAL_LONG(value.ptr(), Z_LVAL_P(lastValue));
+        sum = total;
+    }
+    return true;
+}
+
 // The step touches only the temporary accumulator. On a guard miss the
 // original loop starts with all bindings intact, even after a continue.
 template <bool KeyLength = false, typename Step>
 static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::Int &sum,
                                                          php::Variant &target, Step step, php::Variant *key = nullptr) {
+    constexpr bool indexUsed = std::is_invocable_v<Step, php::Int &, php::Int, php::Int>;
     if (!base || Z_TYPE_P(base) != IS_ARRAY || Z_TYPE_P(target.ptr()) > IS_DOUBLE || EG(exception) ||
-        (key && (key == &target || Z_TYPE_P(key->ptr()) > (KeyLength ? IS_STRING : IS_DOUBLE)))) {
+        (key && (key == &target || Z_TYPE_P(key->ptr()) > (KeyLength || !indexUsed ? IS_STRING : IS_DOUBLE)))) {
         return false;
     }
     const auto *table = Z_ARRVAL_P(base);
     const bool packed = HT_IS_PACKED(table);
-    if ((HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND) || (KeyLength ? (!key || packed) : (key && !packed))) {
+    if ((HT_FLAGS(table) & HASH_FLAG_HAS_EMPTY_IND) || (KeyLength ? (!key || packed) : (indexUsed && key && !packed))) {
         return false;
     }
     php::Int total = sum;
@@ -667,6 +728,14 @@ static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::
         if (Z_TYPE_P(slot) != IS_LONG) {
             return false;
         }
+        // A raw numeric string key inserted by an extension can resolve to a
+        // different bucket when used as a PHP offset.
+        if (key && !packed && table->arData[i].key) {
+            zend_ulong numeric;
+            if (ZEND_HANDLE_NUMERIC(table->arData[i].key, numeric)) {
+                return false;
+            }
+        }
         last = i;
         php::detail::IntegerStep result;
         if constexpr (KeyLength) {
@@ -675,7 +744,7 @@ static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::
                 return false;
             }
             result = step(total, Z_LVAL_P(slot), static_cast<php::Int>(ZSTR_LEN(name)));
-        } else if constexpr (std::is_invocable_v<Step, php::Int &, php::Int, php::Int>) {
+        } else if constexpr (indexUsed) {
             result = step(total, Z_LVAL_P(slot), static_cast<php::Int>(i));
         } else {
             result = step(total, Z_LVAL_P(slot));
@@ -688,16 +757,15 @@ static zend_always_inline bool typephp_try_fold_integers(const zval *base, php::
         }
     }
     if (table->nNumUsed) {
-        if constexpr (KeyLength) {
+        if (key) {
             zval_ptr_dtor(key->ptr());
-            ZVAL_STR_COPY(key->ptr(), table->arData[last].key);
-            ZVAL_LONG(target.ptr(), Z_LVAL(table->arData[last].val));
-        } else {
-            if (key) {
-                ZVAL_LONG(key->ptr(), last);
+            if (!packed && table->arData[last].key) {
+                ZVAL_STR_COPY(key->ptr(), table->arData[last].key);
+            } else {
+                ZVAL_LONG(key->ptr(), packed ? last : static_cast<php::Int>(table->arData[last].h));
             }
-            ZVAL_LONG(target.ptr(), packed ? Z_LVAL(table->arPacked[last]) : Z_LVAL(table->arData[last].val));
         }
+        ZVAL_LONG(target.ptr(), packed ? Z_LVAL(table->arPacked[last]) : Z_LVAL(table->arData[last].val));
         sum = total;
     }
     return true;

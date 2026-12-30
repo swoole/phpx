@@ -609,7 +609,7 @@ static zend_always_inline bool typephp_property_contains_int(
 // A strict scalar search never calls user code. For a loose integer
 // comparison, restart in Zend before the first conversion or callback.
 // Reindex counts live entries, including those after holes in a packed array.
-template <bool ReturnKey, bool Strict, bool Reindex, typename Needle, typename Fallback>
+template <bool ReturnKey, bool Strict, bool Reindex, bool DecimalString = false, typename Needle, typename Fallback>
 static zend_always_inline std::conditional_t<ReturnKey, php::Variant, bool> typephp_array_lookup(
     const zval *values, Needle needle, Fallback fallback) {
     if (UNEXPECTED(!values || Z_TYPE_P(values) != IS_ARRAY || EG(exception) ||
@@ -631,6 +631,20 @@ static zend_always_inline std::conditional_t<ReturnKey, php::Variant, bool> type
             } else {
                 continue;
             }
+        } else if constexpr (DecimalString) {
+            // PHP array keys recognize precisely the canonical decimal strings
+            // produced by casting a zend_long. Leading zeroes and '+' do not match.
+            zend_ulong number;
+            match = Z_TYPE_P(item) == IS_STRING && ZEND_HANDLE_NUMERIC(Z_STR_P(item), number)
+                && number == static_cast<zend_ulong>(needle);
+        } else if (!Strict && Z_TYPE_P(item) == IS_STRING) {
+            zend_long number;
+            double decimal;
+            const auto kind = is_numeric_string(Z_STRVAL_P(item), Z_STRLEN_P(item), &number, &decimal, false);
+            if (kind == IS_DOUBLE) {
+                return fallback();
+            }
+            match = kind == IS_LONG && number == needle;
         } else {
             if (!Strict && Z_TYPE_P(item) != IS_LONG) {
                 return fallback();
@@ -1600,9 +1614,11 @@ static zend_always_inline bool tryStoreNestedScalar(zval *root, const Variant &o
 // separation and look up each bucket again after its table changes.
 template <auto CheckedOperation>
 static inline bool typephp_try_update_nested(zval *root, const php::Variant &outer,
-                                              const php::Variant &inner, const php::Variant &step) {
+                                              const php::Variant &inner, const php::Variant &step,
+                                              const php::Variant &source) {
     if (!root || EG(exception) || Z_TYPE_P(root) != IS_ARRAY || !step.isInt() ||
-        (!outer.isInt() && !outer.isString()) || (!inner.isInt() && !inner.isString())) {
+        (!outer.isInt() && !outer.isString()) || (!inner.isInt() && !inner.isString()) ||
+        (!source.isInt() && !source.isString())) {
         return false;
     }
     auto find = [](zval *array, const php::Variant &key) {
@@ -1615,9 +1631,10 @@ static inline bool typephp_try_update_nested(zval *root, const php::Variant &out
         return false;
     }
     auto *slot = find(row, inner);
+    const auto *operand = &source == &inner ? slot : find(row, source);
     php::Int result;
-    if (!slot || Z_TYPE_P(slot) != IS_LONG ||
-        CheckedOperation(Z_LVAL_P(slot), Z_LVAL_P(step.const_ptr()), &result)) {
+    if (!slot || Z_TYPE_P(slot) != IS_LONG || !operand || Z_TYPE_P(operand) != IS_LONG ||
+        CheckedOperation(Z_LVAL_P(operand), Z_LVAL_P(step.const_ptr()), &result)) {
         return false;
     }
     if (!php::detail::exclusiveArray(root)) {
@@ -1630,6 +1647,12 @@ static inline bool typephp_try_update_nested(zval *root, const php::Variant &out
     }
     Z_LVAL_P(slot) = result;
     return true;
+}
+
+template <auto CheckedOperation>
+static inline bool typephp_try_update_nested(zval *root, const php::Variant &outer,
+                                              const php::Variant &inner, const php::Variant &step) {
+    return typephp_try_update_nested<CheckedOperation>(root, outer, inner, step, inner);
 }
 
 template <auto CheckedOperation>

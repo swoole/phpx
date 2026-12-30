@@ -2361,21 +2361,49 @@ class IntegerPropertyCache final {
         return slot && Z_OBJ_HT_P(entry)->has_property == zend_std_has_property ? slot : nullptr;
     }
 
-    zend_always_inline const zval *columnInteger(const zval *entry, const String &member) {
-        const auto *slot = lookup<false>(entry, member);
+    template <int Kind>
+    zend_always_inline const zval *readAt(const zval *entry, const String &member) {
+        const auto *slot = lookup<false, Kind>(entry, member);
         return slot && Z_OBJ_HT_P(entry)->has_property == zend_std_has_property ? slot : nullptr;
     }
 
-    zend_always_inline bool tryStoreIndex(const Array &base, Int key, const String &member,
+    zend_always_inline const zval *columnInteger(const zval *entry, const String &member) {
+        return readAt<IS_LONG>(entry, member);
+    }
+
+    // Both probes are non-reentrant. Pin the new value before releasing the
+    // old string, including when the receiver and source alias each other.
+    zend_always_inline bool tryCopyString(const zval *entry, const String &member, const zval *source) {
+        if (!source) {
+            return false;
+        }
+        auto *target = lookup<true, IS_STRING>(entry, member);
+        if (!target) {
+            return false;
+        }
+        if (Z_STR_P(target) != Z_STR_P(source)) {
+            auto *value = zend_string_copy(Z_STR_P(source));
+            zend_string_release(Z_STR_P(target));
+            ZVAL_STR(target, value);
+        }
+        return true;
+    }
+
+    zend_always_inline const zval *tryStoreIndex(const Array &base, Int key, const String &member,
                                           const detail::ArrayDimAssignment &operands) {
         return tryStoreIndex(detail::probeDim(base.const_ptr(), key), member, operands);
     }
 
-    zend_always_inline bool tryStoreIndex(const zval *entry, const String &member,
+    zend_always_inline const zval *tryStoreIndex(const zval *entry, const String &member,
                                           const detail::ArrayDimAssignment &operands) {
         auto *field = writableArrayAt(entry, member);
-        return field && detail::exclusiveArray(field) &&
-            typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid;
+        // Only a successful non-reentrant store can lend its array to an
+        // immediate scalar read. Never hold this pointer across a statement.
+        if (field && Z_OBJ_HT_P(entry)->has_property == zend_std_has_property && detail::exclusiveArray(field) &&
+            typephp_try_store_scalar_index(field, operands.key.get(), operands.rhs.get()).valid) {
+            return field;
+        }
+        return nullptr;
     }
 
     // Only public, initialized integer fields are safe to copy without a
