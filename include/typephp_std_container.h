@@ -27,6 +27,67 @@ static inline T &toStdContainer(Var &var, uint32_t type_id) {
     return box->container;
 }
 
+// Expression results must keep the owning Box alive across the call boundary.
+template <typename T>
+static inline Var checkedStdContainerBox(Var owner, uint32_t type_id) {
+    if (UNEXPECTED(!owner.isBox())) {
+        throwStdContainerTypeMismatch();
+    }
+    (void) toStdContainer<T>(owner, type_id);
+    return owner;
+}
+
+[[noreturn]] static ZEND_COLD zend_never_inline void throwUninitializedStdContainer(const char *name) {
+    throwError("Uninitialized Std container $%s", name);
+    std::abort();
+}
+
+// A local Box owns the storage. Its rebindable reference uses its own address
+// as the unbound sentinel, so even large fixed arrays need no dummy storage.
+template <typename T>
+class StdContainerRef {
+    void *ptr_ = this;
+
+  public:
+    StdContainerRef() = default;
+    explicit StdContainerRef(T &container) : ptr_(&container) {}
+    StdContainerRef(const StdContainerRef &) = delete;
+    StdContainerRef &operator=(const StdContainerRef &) = delete;
+
+    bool isDefined() const noexcept {
+        return ptr_ != this;
+    }
+
+    T &get(const char *name) const {
+        if (UNEXPECTED(!isDefined())) {
+            throwUninitializedStdContainer(name);
+        }
+        return value();
+    }
+
+    // Only for paths where the compiler proved a successful binding.
+    T &value() const noexcept {
+        ZEND_ASSERT(isDefined());
+        return *static_cast<T *>(ptr_);
+    }
+
+    void reset(Var &owner) {
+        // A destructor may throw. Invalidate the borrow before releasing the Box.
+        ptr_ = this;
+        owner.unset();
+    }
+
+    void bind(Var &owner, Var next, uint32_t type_id) {
+        if (UNEXPECTED(!next.isBox())) {
+            throwStdContainerTypeMismatch();
+        }
+        // Validate before publishing. Moving into the plain local installs
+        // the new Box before destroying the old value (which may throw).
+        ptr_ = &toStdContainer<T>(next, type_id);
+        owner = std::move(next);
+    }
+};
+
 // Several TypePHP element types share Variant storage. Carry the declared
 // type through the reader so a container of Box or stream never accepts any.
 struct StdStreamValue {};

@@ -9,6 +9,36 @@ using namespace php;
 
 // ============ StdContainerBox ============
 
+TEST(std_container_box, checked_binding) {
+    using Pair = StdArray<Int, 2>;
+    static_assert(sizeof(StdContainerRef<StdArray<Int, 1000000>>) == sizeof(void *));
+    Var owner;
+    StdContainerRef<Pair> ref;
+    EXPECT_FALSE(ref.isDefined());
+    try_call([&]() { (void) ref.get("p"); }, "Uninitialized Std container $p");
+    ref.bind(owner, Var(new StdContainerBox<Pair>(42)), 42);
+    ASSERT_TRUE(ref.isDefined());
+    ref.get("p")[0] = 7;
+    Var old = owner;
+    try_call([&]() { ref.bind(owner, Var(1), 42); }, "std container type mismatch");
+    try_call([&]() { ref.bind(owner, Var(new StdContainerBox<Pair>(43)), 42); }, "std container type mismatch");
+    try_call([&]() { ref.bind(owner, Var(new StdContainerBox<StdVector<Int>>(42)), 42); }, "std container type mismatch");
+    EXPECT_EQ(&ref.get("p"), &toStdContainer<Pair>(old, 42));
+    EXPECT_EQ(&ref.get("p"), &toStdContainer<Pair>(owner, 42));
+    ref.bind(owner, Var(new StdContainerBox<Pair>(42)), 42);
+    EXPECT_NE(&ref.get("p"), &toStdContainer<Pair>(old, 42));
+    EXPECT_EQ(toStdContainer<Pair>(old, 42)[0], 7);
+    ref.reset(owner);
+    EXPECT_FALSE(ref.isDefined());
+    EXPECT_FALSE(owner.isBox());
+    ref.reset(owner);
+    try_call([&]() { (void) ref.get("p"); }, "Uninitialized Std container $p");
+    ref.bind(owner, old, 42);
+    EXPECT_EQ(ref.value()[0], 7);
+    ref.reset(owner);
+    EXPECT_EQ(toStdContainer<Pair>(old, 42)[0], 7);
+}
+
 TEST(std_container_box, construct_default) {
     Var v = Var(new StdContainerBox<StdVector<Int>>(42));
     auto *box = v.toBox<StdContainerBox<StdVector<Int>>>();
