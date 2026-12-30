@@ -39,6 +39,40 @@ TEST(std_container_box, checked_binding) {
     EXPECT_EQ(toStdContainer<Pair>(old, 42)[0], 7);
 }
 
+TEST(std_container_box, lazy_binding) {
+    using Vector = StdVector<Int>;
+    LazyStdContainerSlot<Vector> slot(42);
+    try_call([&]() { (void) slot.owner("v"); }, "Uninitialized Std container $v");
+    const auto before = zend_hash_num_elements(&EG(regular_list));
+    slot.emplace(2);
+    auto *original = &slot.get("v");
+    original->offsetSet(0, 7);
+    EXPECT_EQ(zend_hash_num_elements(&EG(regular_list)), before);
+
+    Var first = slot.owner("v");
+    Var second = slot.owner("v");
+    EXPECT_EQ(zend_hash_num_elements(&EG(regular_list)), before + 1);
+    EXPECT_EQ(Z_RES_P(first.unwrap_ptr()), Z_RES_P(second.unwrap_ptr()));
+    EXPECT_EQ(original, &toStdContainer<Vector>(first, 42));
+    try_call([&]() { slot.replace([](Vector &next) { next.offsetGet(0); }); }, "out of bounds");
+    EXPECT_EQ(original, &slot.value());
+
+    slot.replace([&](Vector &next) { next.push_back(slot.value().offsetGet(0) + 1); });
+    EXPECT_EQ(zend_hash_num_elements(&EG(regular_list)), before + 1);
+    EXPECT_EQ(slot.value().offsetGet(0), 8);
+    EXPECT_EQ(toStdContainer<Vector>(second, 42).offsetGet(0), 7);
+    Var current = slot.owner("v");
+    EXPECT_NE(Z_RES_P(first.unwrap_ptr()), Z_RES_P(current.unwrap_ptr()));
+    slot.reset();
+    slot.reset();
+    EXPECT_FALSE(slot.isDefined());
+    EXPECT_EQ(toStdContainer<Vector>(current, 42).offsetGet(0), 8);
+    first.unset();
+    second.unset();
+    current.unset();
+    EXPECT_EQ(zend_hash_num_elements(&EG(regular_list)), before);
+}
+
 TEST(std_container_box, construct_default) {
     Var v = Var(new StdContainerBox<StdVector<Int>>(42));
     auto *box = v.toBox<StdContainerBox<StdVector<Int>>>();

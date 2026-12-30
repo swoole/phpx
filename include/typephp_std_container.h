@@ -90,6 +90,79 @@ class StdContainerRef {
     }
 };
 
+// Conditional escapes need a stable address even while an iterator or a
+// reference to an element is live. Keep ownership in C++ until the first
+// PHP value is requested, then transfer the same allocation to Zend.
+template <typename T>
+class LazyStdContainerSlot {
+    using Storage = StdContainerBox<T>;
+    const uint32_t type_id_;
+    std::unique_ptr<Storage> local_;
+    Var owner_;
+    T *items_ = nullptr;
+
+    void install(std::unique_ptr<Storage> next) {
+        if (owner_.isResource()) {
+            items_ = nullptr;
+            owner_.unset();
+        }
+        items_ = &next->container;
+        local_ = std::move(next);
+    }
+
+  public:
+    explicit LazyStdContainerSlot(uint32_t type_id) : type_id_(type_id) {}
+    LazyStdContainerSlot(const LazyStdContainerSlot &) = delete;
+    LazyStdContainerSlot &operator=(const LazyStdContainerSlot &) = delete;
+
+    bool isDefined() const noexcept {
+        return items_ != nullptr;
+    }
+
+    T &value() const noexcept {
+        ZEND_ASSERT(isDefined());
+        return *items_;
+    }
+
+    T &get(const char *name) const {
+        if (UNEXPECTED(!isDefined())) {
+            throwUninitializedStdContainer(name);
+        }
+        return value();
+    }
+
+    Var owner(const char *name) {
+        if (local_) {
+            owner_ = Var(local_.release());
+        } else if (UNEXPECTED(!isDefined())) {
+            throwUninitializedStdContainer(name);
+        }
+        return owner_;
+    }
+
+    void reset() {
+        items_ = nullptr;
+        if (local_) {
+            local_.reset();
+        } else if (owner_.isResource()) {
+            owner_.unset();
+        }
+    }
+
+    template <typename... Args>
+    void emplace(Args &&...args) {
+        install(std::make_unique<Storage>(type_id_, std::forward<Args>(args)...));
+    }
+
+    template <typename Populate>
+    void replace(Populate populate) {
+        // Even the initializer may publish the previous binding or throw.
+        auto next = std::make_unique<Storage>(type_id_);
+        populate(next->container);
+        install(std::move(next));
+    }
+};
+
 // Keep the container and its GC root at a stable address, even for large
 // fixed arrays. An unbound local owns no storage and registers no root.
 template <typename T, bool Trace = true>
